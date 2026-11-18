@@ -42682,6 +42682,54 @@
           }
         }
       }
+    },
+    "This model is in the shared model store (Hugging Face cache, %@). Other programs, such as Bernardino, may use it and will download it again.": {
+      "localizations": {
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Model leży we wspólnym magazynie modeli (cache Hugging Face, %@). Inne programy, np. Bernardino, mogą z niego korzystać i pobiorą go ponownie."
+          }
+        },
+        "eo": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "La modelo estas en la komuna modelujo (kaŝmemoro de Hugging Face, %@). Aliaj programoj, ekz. Bernardino, eble uzas ĝin kaj elŝutos ĝin denove."
+          }
+        }
+      }
+    },
+    "Another program is downloading this model, waiting…": {
+      "localizations": {
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Inny program pobiera ten model, czekam…"
+          }
+        },
+        "eo": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Alia programo elŝutas ĉi tiun modelon, mi atendas…"
+          }
+        }
+      }
+    },
+    "Downloaded model failed the SHA-256 check": {
+      "localizations": {
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pobrany model nie przeszedł sprawdzenia SHA-256"
+          }
+        },
+        "eo": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "La elŝutita modelo ne trapasis la kontrolon SHA-256"
+          }
+        }
+      }
     }
   },
   "version": "1.1"

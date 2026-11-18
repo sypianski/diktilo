@@ -14,12 +14,22 @@ struct WhisperModelFile: Identifiable {
     var isCoreMLDownloaded: Bool { coreMLEncoderURL != nil }
 
     var downloadURL: String {
-        "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/\(filename)"
+        // TASK-85: przypięty commit, gdy model jest w katalogu PC-012.
+        WhisperModelCatalog.pinned(filename: filename)?.downloadURL.absoluteString
+            ?? "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/\(filename)"
     }
 
     var filename: String {
         "\(name).bin"
     }
+
+    /// TASK-85: plik leży we wspólnym cache HF, a w WhisperModels/ jest tylko alias (symlink).
+    var sharedCacheFile: PinnedHFFile? {
+        guard HFHubCache.isSymlink(url) else { return nil }
+        return WhisperModelCatalog.pinned(filename: filename)
+    }
+
+    var isInSharedCache: Bool { sharedCacheFile != nil }
 
     // Core ML related properties
     var coreMLZipDownloadURL: String? {
@@ -63,7 +73,10 @@ class WhisperModelManager: ObservableObject {
     @Published var isModelLoading = false
 
     let modelsDirectory: URL
+    /// TASK-85: wspólny cache Hugging Face (PC-012).
+    let hfCache: HFHubCache
     let whisperPrompt = WhisperPrompt()
+    private var reconcileTask: Task<Void, Never>?
 
     /// Called when a model is deleted, passing the model name.
     /// TranscriptionModelManager listens to clear currentTranscriptionModel if needed.
@@ -75,8 +88,9 @@ class WhisperModelManager: ObservableObject {
 
     let logger = Logger(subsystem: "cc.sypianski.diktilo", category: "WhisperModelManager")
 
-    init(modelsDirectory: URL) {
+    init(modelsDirectory: URL, hfCache: HFHubCache = .default) {
         self.modelsDirectory = modelsDirectory
+        self.hfCache = hfCache
     }
 
     // MARK: - Model Directory Management
@@ -89,15 +103,96 @@ class WhisperModelManager: ObservableObject {
         }
     }
 
+    /// Lista modeli z WhisperModels/ (pliki i aliasy do cache HF). TASK-85: przed listą sprząta
+    /// wiszące aliasy i dokłada modele z cache już zweryfikowane; potem w tle migruje stare pliki
+    /// i weryfikuje (raz) modele pobrane przez inne programy.
     func loadAvailableModels() {
+        Self.reconcileSharedCache(modelsDirectory: modelsDirectory, cache: hfCache, allowHashing: false)
+        availableModels = scanModelsDirectory()
+        scheduleSharedCacheReconcile()
+    }
+
+    private func scanModelsDirectory() -> [WhisperModelFile] {
         do {
             let fileURLs = try FileManager.default.contentsOfDirectory(at: modelsDirectory, includingPropertiesForKeys: nil)
-            availableModels = fileURLs.compactMap { url in
-                guard url.pathExtension == "bin" else { return nil }
+            return fileURLs.compactMap { url in
+                guard url.pathExtension == "bin", FileManager.default.fileExists(atPath: url.path) else { return nil }
                 return WhisperModelFile(name: url.deletingPathExtension().lastPathComponent, url: url)
             }
         } catch {
             logError("Error loading available models", error)
+            return []
+        }
+    }
+
+    /// TASK-85: migracja WhisperModels/ -> cache HF i adopcja modeli z cache, poza wątkiem głównym.
+    private func scheduleSharedCacheReconcile() {
+        guard reconcileTask == nil else { return }
+        let directory = modelsDirectory
+        let cache = hfCache
+        reconcileTask = Task { [weak self] in
+            await Task.detached(priority: .utility) {
+                WhisperModelManager.reconcileSharedCache(modelsDirectory: directory, cache: cache, allowHashing: true)
+            }.value
+            guard let self else { return }
+            self.reconcileTask = nil
+            let refreshed = self.scanModelsDirectory()
+            if Set(refreshed.map(\.url.path)) != Set(self.availableModels.map(\.url.path)) {
+                let previous = Dictionary(self.availableModels.map { ($0.url.path, $0) }, uniquingKeysWith: { a, _ in a })
+                self.availableModels = refreshed.map { previous[$0.url.path] ?? $0 }
+                self.onModelsChanged?()
+            }
+            // Te same ścieżki: migracja zamienia plik na alias pod tym samym URL, lista bez zmian.
+        }
+    }
+
+    /// TASK-85 (PC-012, „Migracja” i „Odczyt”): idempotentne uzgodnienie WhisperModels/ z cache HF.
+    /// - wiszący alias (blob usunięty przez inny program) -> usunięty;
+    /// - stary plik ggml o znanym rozmiarze i sumie -> przeniesiony do blobs/, w jego miejscu alias;
+    /// - model w cache bez wpisu w WhisperModels/ -> alias (gdy blob zweryfikowany).
+    /// `allowHashing == false`: tylko tanie kroki (bez liczenia SHA-256), do wywołania na starcie.
+    nonisolated static func reconcileSharedCache(
+        modelsDirectory: URL,
+        cache: HFHubCache,
+        allowHashing: Bool,
+        files: [PinnedHFFile] = WhisperModelCatalog.all
+    ) {
+        let fm = FileManager.default
+        let logger = Logger(subsystem: "cc.sypianski.diktilo", category: "WhisperModelManager")
+
+        // 1. Wiszące aliasy.
+        if let entries = try? fm.contentsOfDirectory(atPath: modelsDirectory.path) {
+            for name in entries where name.hasSuffix(".bin") {
+                let url = modelsDirectory.appendingPathComponent(name)
+                if HFHubCache.isSymlink(url) && !fm.fileExists(atPath: url.path) {
+                    try? fm.removeItem(at: url)
+                }
+            }
+        }
+
+        for file in files {
+            let local = modelsDirectory.appendingPathComponent(file.filename)
+            do {
+                if HFHubCache.entryExists(local) {
+                    // 2. Stary plik (nie alias) -> cache.
+                    guard allowHashing, !HFHubCache.isSymlink(local) else { continue }
+                    let outcome = try cache.migrateLegacyFile(at: local, as: file)
+                    if outcome != .skipped {
+                        logger.notice("Migrated \(file.filename, privacy: .public) to shared HF cache (\(String(describing: outcome), privacy: .public))")
+                    }
+                } else {
+                    // 3. Model w cache (Bernardino, hf CLI…) -> alias.
+                    guard cache.blobHasExpectedSize(file) else { continue }
+                    let verified = allowHashing
+                        ? cache.verifiedBlobExists(file)
+                        : cache.verification.isVerified(cache.blobURL(file))
+                    guard verified else { continue }
+                    let snapshot = try cache.ensureSnapshotLink(file)
+                    try HFHubCache.replaceWithAlias(at: local, pointingTo: snapshot)
+                }
+            } catch {
+                logger.error("Shared HF cache reconcile failed for \(file.filename, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            }
         }
     }
 
@@ -199,13 +294,20 @@ class WhisperModelManager: ObservableObject {
 
     private func performModelDownload(_ model: WhisperModel, _ url: URL) async {
         do {
-            var whisperModel = try await downloadMainModel(model, from: url)
+            // TASK-85: modele z katalogu PC-012 idą do wspólnego cache HF; pozostałe — stary tryb.
+            var whisperModel: WhisperModelFile
+            if let pinned = WhisperModelCatalog.pinned(filename: model.filename) {
+                whisperModel = try await downloadPinnedModel(model, pinned)
+            } else {
+                whisperModel = try await downloadMainModel(model, from: url)
+            }
 
             if let coreMLZipURL = whisperModel.coreMLZipDownloadURL,
                let coreMLURL = URL(string: coreMLZipURL) {
                 whisperModel = try await downloadAndSetupCoreMLModel(for: whisperModel, from: coreMLURL)
             }
 
+            availableModels.removeAll { $0.name == whisperModel.name }
             availableModels.append(whisperModel)
             self.downloadProgress.removeValue(forKey: model.name + "_main")
 
@@ -217,6 +319,41 @@ class WhisperModelManager: ObservableObject {
         } catch {
             handleModelDownloadError(model, error)
         }
+    }
+
+    /// TASK-85 (PC-012, „Zapis”): blokada `.locks/…/{sha}.lock`, pobieranie do `blobs/{sha}.incomplete`
+    /// (wznawialne), SHA-256, rename, symlink względny w snapshots/, alias w WhisperModels/.
+    private func downloadPinnedModel(_ model: WhisperModel, _ file: PinnedHFFile) async throws -> WhisperModelFile {
+        let cache = hfCache
+        let progressKey = model.name + "_main"
+        try cache.ensureRootExists()
+
+        let lock = try await HFFileLock.acquire(at: cache.lockURL(file)) {
+            Task { @MainActor in
+                NotificationManager.shared.showNotification(
+                    title: String(localized: "Another program is downloading this model, waiting…"),
+                    type: .info,
+                    duration: 4.0
+                )
+            }
+        }
+        defer { lock.release() }
+
+        // Po wzięciu blokady sprawdź jeszcze raz — mógł go właśnie pobrać inny program.
+        let present = await Task.detached(priority: .userInitiated) { cache.verifiedBlobExists(file) }.value
+        if !present {
+            let downloader = HFBlobDownloader(destination: cache.incompleteURL(file), expectedSize: file.size) { [weak self] value in
+                let rounded = (value * 100).rounded() / 100
+                Task { @MainActor in self?.downloadProgress[progressKey] = rounded }
+            }
+            try await downloader.download(from: file.downloadURL)
+            try await Task.detached(priority: .userInitiated) { try cache.finalizeIncomplete(file) }.value
+        }
+
+        let snapshot = try cache.ensureSnapshotLink(file)
+        let alias = modelsDirectory.appendingPathComponent(file.filename)
+        try HFHubCache.replaceWithAlias(at: alias, pointingTo: snapshot)
+        return WhisperModelFile(name: model.name, url: alias)
     }
 
     private func downloadMainModel(_ model: WhisperModel, from url: URL) async throws -> WhisperModelFile {
@@ -290,11 +427,30 @@ class WhisperModelManager: ObservableObject {
     private func handleModelDownloadError(_ model: WhisperModel, _ error: Error) {
         self.downloadProgress.removeValue(forKey: model.name + "_main")
         self.downloadProgress.removeValue(forKey: model.name + "_coreml")
+        // TASK-85: zła suma SHA-256 nie może przejść po cichu.
+        if case HFCacheError.checksumMismatch = error {
+            NotificationManager.shared.showNotification(
+                title: String(localized: "Downloaded model failed the SHA-256 check"),
+                type: .error,
+                duration: 5.0
+            )
+        }
+        logError("Model download failed: \(model.name)", error)
+    }
+
+    /// TASK-85: usuwa plik modelu; model ze wspólnego cache — alias, symlink w snapshots/ i blob.
+    private func removeModelFiles(_ model: WhisperModelFile) throws {
+        if let shared = model.sharedCacheFile {
+            try FileManager.default.removeItem(at: model.url)
+            try hfCache.delete(shared)
+        } else {
+            try FileManager.default.removeItem(at: model.url)
+        }
     }
 
     func deleteModel(_ model: WhisperModelFile) async {
         do {
-            try FileManager.default.removeItem(at: model.url)
+            try removeModelFiles(model)
 
             if let coreMLURL = model.coreMLEncoderURL {
                 try? FileManager.default.removeItem(at: coreMLURL)
@@ -325,7 +481,7 @@ class WhisperModelManager: ObservableObject {
     func clearDownloadedModels() async {
         for model in availableModels {
             do {
-                try FileManager.default.removeItem(at: model.url)
+                try removeModelFiles(model)
             } catch {
                 logError("Error deleting model during cleanup", error)
             }
