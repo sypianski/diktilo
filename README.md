@@ -92,6 +92,10 @@ Diktilo is in beta. If something breaks, behaves oddly or is missing, tell me:
 
 `make local` builds an unsigned app for your own use (needs Xcode); see [BUILDING.md](BUILDING.md).
 
+## Linux / Steam Deck
+
+The [`linux/`](linux/) directory holds the Linux client (Rust core plus a Tauri window, built for Steam Deck and desktop Linux). It records, sends audio to a speaches (Whisper) server you run yourself and pastes the text. Server address and other settings go in `config.toml`; see [linux/README.md](linux/README.md) and [linux/docs/config.example.toml](linux/docs/config.example.toml). Addresses in the sources are placeholders, so set your own `speaches_url`. Same license as the rest of the repository (GPL-3.0).
+
 ## Credits
 
 Diktilo is a fork of [VoiceInk](https://github.com/Beingpax/VoiceInk) by Pax, licensed under the GNU General Public License v3.0 (see [LICENSE](LICENSE)). It builds on [whisper.cpp](https://github.com/ggerganov/whisper.cpp), [FluidAudio](https://github.com/FluidInference/FluidAudio) (Parakeet), [KeyboardShortcuts](https://github.com/sindresorhus/KeyboardShortcuts), [LaunchAtLogin](https://github.com/sindresorhus/LaunchAtLogin), [MediaRemoteAdapter](https://github.com/ejbills/mediaremote-adapter), [Zip](https://github.com/marmelroy/Zip), [SelectedTextKit](https://github.com/tisfeng/SelectedTextKit) and [Swift Atomics](https://github.com/apple/swift-atomics).

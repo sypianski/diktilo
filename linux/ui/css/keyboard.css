@@ -1,0 +1,33 @@
+/* Wspolna klawiatura ekranowa (js/keyboard.js, TASK-66): style .kbd-* wydzielone z deck.css, zeby ladowal je tez fidbek.html (osobna strona,
+   bez deck.css). Zaleznosci: tokeny z tokens.css (--surface-*, --accent*, --border, --r-control). Klawiatura w oknie pokazuje te same podpowiedzi przyciskow
+   co legenda padnav.js, wiec .pad-hint/.pad-key (wspolne z legenda) leza tutaj. */
+.pad-hint { display: inline-flex; align-items: center; gap: 6px; }
+.pad-sep { font-weight: 700; opacity: .7; }
+.pad-key { display: inline-flex; align-items: center; justify-content: center; min-width: 34px; height: 30px; padding: 0 8px; border-radius: 8px;
+  border: 1px solid var(--border); background: var(--surface-control); color: var(--text); font: 700 16px var(--font-mono); }
+.pad-key + .pad-key { margin-left: -2px; }
+
+/* wspolna klawiatura ekranowa (js/keyboard.js): dolna nakladka na cala szerokosc, na gorze echo pola z kursorem
+   (pole pod nakladka moze byc niewidoczne), 5 rzedow klawiszy po 56 px, pod spodem podpowiedzi przyciskow */
+.kbd-dock { position: fixed; left: 0; right: 0; bottom: 0; z-index: 30; display: flex; flex-direction: column; gap: 8px; padding: 12px 40px 8px;
+  background: var(--surface-window); border-top: 2px solid var(--accent-border); box-shadow: 0 -10px 30px rgba(0, 0, 0, .3); }
+.kbd-preview { min-height: 56px; max-height: 56px; padding: 12px 18px; overflow: hidden; background: var(--surface-card); border: 1px solid var(--border); border-radius: var(--r-control);
+  color: var(--text); font: 500 24px/1.2 var(--font-body); white-space: pre; text-overflow: clip; }
+.kbd-preview.is-multi { max-height: 84px; min-height: 84px; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 22px; }
+.kbd-caret { display: inline-block; width: 3px; height: 1.1em; margin: 0 1px; vertical-align: text-bottom; background: var(--accent); }
+.kbd-grid { display: flex; flex-direction: column; gap: 6px; }
+.kbd-row { display: flex; gap: 6px; justify-content: center; }
+.kbd-key { min-width: 0; height: 56px; padding: 0; border: 1px solid var(--border); border-radius: var(--r-control); background: var(--surface-control); color: var(--text);
+  font: 600 24px var(--font-body); cursor: pointer; }
+.kbd-key:hover { background: var(--accent-fill-subtle); }
+.kbd-key-fn { font-size: 22px; color: var(--text-2); }
+.kbd-key.is-on { background: var(--accent-fill); color: var(--text); border-color: var(--accent-border); }
+.kbd-key-space { font-size: 18px; font-weight: 500; color: var(--text-2); }
+.kbd-key-done { background: var(--accent); border-color: var(--accent); color: var(--on-amber); font-size: 22px; }
+.kbd-hints { display: flex; align-items: center; gap: 22px; min-height: 40px; color: var(--text-2); font: 500 17px var(--font-body); white-space: nowrap; overflow: hidden; }
+:root.deck .kbd-key:focus-visible, :root.deck.padnav .kbd-key:focus { outline-offset: -4px; }
+:root.deck .kbd-key-done:focus-visible, :root.deck.padnav .kbd-key-done:focus { outline-color: var(--on-amber); }
+/* przycisk pada na klawiszu funkcyjnym (js/keyboard.js padOf): zamiast rzędu podpowiedzi pod klawiaturą */
+.kbd-key { position: relative; }
+.kbd-pad { position: absolute; top: 4px; right: 6px; font: 700 13px/1 var(--font-body); color: var(--accent-text); pointer-events: none; }
+.kbd-key-done .kbd-pad { color: var(--on-amber); opacity: .8; }

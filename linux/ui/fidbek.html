@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="pl" class="fb-page">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; font-src 'self'; connect-src 'self' ipc: http://ipc.localhost">
+<meta name="color-scheme" content="light dark">
+<title>Diktilo – uwaga do tiketu</title>
+<link rel="icon" href="assets/icon-128.png">
+<link rel="stylesheet" href="css/fonts.css">
+<link rel="stylesheet" href="css/tokens.css">
+<link rel="stylesheet" href="css/keyboard.css">
+<link rel="stylesheet" href="css/fidbek.css">
+<script src="js/theme-init.js"></script>
+<script src="js/deck-init.js"></script>
+</head>
+<body>
+<!-- tło popupu (TASK-90): na Decku zrzut aplikacji, z której wywołano uwagę, przygaszony — karta leży „nad” nią -->
+<div class="fb-backdrop" id="fb-backdrop" aria-hidden="true"><img id="fb-bg" alt=""></div>
+
+<main class="fb" id="fb" data-state="loading" role="dialog" aria-modal="true" aria-labelledby="fb-title">
+  <header class="fb-head">
+    <h1 class="fb-title" id="fb-title">Uwaga do tiketu</h1>
+    <p class="fb-ctx" id="fb-ctx" hidden></p>
+  </header>
+
+  <!-- stany bez formularza: wysłano (okno zaraz się zamyka), brak oczekującej uwagi; w przeglądzie: czekam, tiket gotowy, błąd -->
+  <section class="fb-result" id="fb-result" aria-live="polite">
+    <h2 class="fb-result-title" id="fb-result-title"></h2>
+    <p class="fb-ticket" id="fb-ticket" hidden></p>
+    <p class="fb-result-detail" id="fb-result-detail"></p>
+    <ol class="fb-tickets" id="fb-tickets" hidden></ol>
+  </section>
+
+  <!-- tryb przeglądu: propozycje tiketów z uwagi wysłanej wcześniej przez demona; odznacz niechciane, ≡ zakłada wybrane -->
+  <section class="fb-proposals" id="fb-proposals" aria-label="Propozycje tiketów">
+    <p class="fb-prop-lead" id="fb-prop-lead"></p>
+    <div class="fb-prop-list" id="fb-prop-list" role="group" aria-label="Tikety do założenia"></div>
+    <p class="fb-msg" id="fb-prop-msg" role="status" aria-live="polite"></p>
+  </section>
+
+  <section class="fb-form" id="fb-form">
+    <div class="fb-field">
+      <textarea class="fb-text" id="fb-text" rows="5" spellcheck="false" autocapitalize="off" aria-label="Treść uwagi"
+        placeholder="Co poprawić albo dodać? Podyktuj (View + ≡) albo wpisz (X)"></textarea>
+      <!-- podgląd dyktowania na żywo: kopia tekstu pola + tekst na żywo szarą kursywą (nad polem, bez zdarzeń myszy) -->
+      <div class="fb-ghost" id="fb-ghost" aria-hidden="true"><span id="fb-ghost-pre"></span><span class="fb-ghost-live" id="fb-ghost-live"></span></div>
+    </div>
+    <p class="fb-msg" id="fb-msg" role="status" aria-live="polite"></p>
+  </section>
+
+  <!-- opcje: zrzut ekranu (miniatura = Y podgląd, przełącznik tak/nie) i sesja Claude w projekcie aplikacji -->
+  <div class="fb-opts" id="fb-opts">
+    <div class="fb-bar" id="fb-bar">
+      <button type="button" class="fb-shot" id="fb-shot" title="Podgląd zrzutu ekranu (Y)">
+        <img id="fb-shot-img" alt="Zrzut ekranu">
+        <span class="fb-shot-none" id="fb-shot-none">Brak zrzutu</span>
+        <span class="fb-shot-zoom" id="fb-shot-zoom"><kbd>Y</kbd>Podgląd</span>
+      </button>
+      <button type="button" class="fb-switch" id="fb-shot-toggle" role="switch" aria-checked="true" title="Załącz zrzut ekranu">
+        <span class="fb-switch-track" aria-hidden="true"><i></i></span>
+        <span class="fb-switch-label">Załącz zrzut ekranu: <b id="fb-shot-state">tak</b></span>
+      </button>
+    </div>
+    <button type="button" class="fb-switch fb-session" id="fb-session" role="switch" aria-checked="false" title="Po założeniu tiketu uruchom sesję Claude Code w repo aplikacji">
+      <span class="fb-switch-track" aria-hidden="true"><i></i></span>
+      <span class="fb-switch-text">
+        <span class="fb-switch-label" id="fb-session-label">Od razu uruchom sesję w projekcie</span>
+        <span class="fb-switch-sub" id="fb-session-sub">Claude zajmie się tym tiketem w repo aplikacji</span>
+      </span>
+    </button>
+  </div>
+
+  <footer class="fb-actions" id="fb-actions">
+    <button type="button" class="fb-btn" id="fb-type" title="Pisz klawiaturą ekranową (X)"><kbd>X</kbd><span>Pisz</span></button>
+    <button type="button" class="fb-btn" id="fb-rec" title="Dyktuj (View + Menu, F2)"><kbd class="kbd-wide">View+≡</kbd><span id="fb-rec-label">Dyktuj</span></button>
+    <button type="button" class="fb-btn fb-primary" id="fb-send" title="Wyślij w tle (Menu, Ctrl + Enter)"><kbd>≡</kbd><span>Wyślij</span></button>
+    <button type="button" class="fb-btn fb-primary" id="fb-approve" title="Załóż tikety (Menu)"><kbd>≡</kbd><span id="fb-approve-label">Załóż tikety</span></button>
+    <button type="button" class="fb-btn" id="fb-cancel" title="Anuluj (B, Esc)"><kbd>B</kbd><span id="fb-cancel-label">Anuluj</span></button>
+  </footer>
+  <p class="fb-hint" id="fb-hint">Wysyłka idzie w tle, wynik przyjdzie w powiadomieniu · Y podgląd zrzutu</p>
+</main>
+
+<p class="fb-pad-diag" id="fb-pad-diag" hidden></p>
+
+<!-- podgląd zrzutu na całym ekranie: A przełącza załączanie, B / Y zamyka -->
+<div class="fb-preview" id="fb-preview" hidden role="dialog" aria-label="Podgląd zrzutu ekranu">
+  <img id="fb-preview-img" alt="Zrzut ekranu z chwili wywołania uwagi">
+  <p class="fb-preview-hint" id="fb-preview-hint"><span class="fb-preview-key"><kbd>A</kbd>Załącz do uwagi: <b id="fb-preview-state">tak</b></span><span class="fb-preview-key"><kbd>B</kbd>Zamknij</span></p>
+</div>
+
+<script src="js/i18n.js"></script>
+<script src="js/mock.js"></script>
+<script src="js/bridge.js"></script>
+<script src="js/theme-follow.js"></script>
+<script src="js/components.js"></script>
+<script src="js/keyboard.js"></script>
+<script src="js/fidbek.js"></script>
+</body>
+</html>

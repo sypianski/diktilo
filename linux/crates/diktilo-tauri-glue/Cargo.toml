@@ -1,0 +1,22 @@
+[package]
+name = "diktilo-tauri-glue"
+version.workspace = true
+edition.workspace = true
+description = "Warstwa komend i zdarzeń okna Tauri dla diktilo-core — bez zależności od Tauri/WebKit (TASK-55)"
+
+# Czysty Rust: tylko rdzeń + serde/tokio z workspace. Powłoka okna (src-tauri/, własny
+# [workspace]) zależy od tego crate'u przez path i sama nie zawiera logiki komend.
+[dependencies]
+diktilo-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+anyhow.workspace = true
+# TASK-65.1: StartUnit/RestartUnit diktilo.service przez D-Bus systemd użytkownika; O_NONBLOCK dla FIFO ctl
+zbus.workspace = true
+libc.workspace = true
+
+[dev-dependencies]
+# test-util: zegar wstrzymany w testach syntetycznego `idle` (tests/glue_events.rs)
+tokio = { workspace = true, features = ["test-util"] }

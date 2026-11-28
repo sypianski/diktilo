@@ -1,0 +1,52 @@
+# Workspace klienta Diktilo dla Linuksa (PC-002, TASK-47).
+#
+#   crates/diktilo-core — biblioteka `diktilo_core`: audio, realtime, enhance, hotkey, paste,
+#                         config, app (demon) + API dla GUI (`api`, `history`, `modes`, `paths`)
+#   crates/diktilo-cli  — binarek `diktilo` (run / record-test / config-path / --version)
+#   crates/diktilo-tauri-glue — komendy/zdarzenia okna bez Tauri (TASK-55; testowalne na VPS)
+#
+# Okno Tauri (`src-tauri/`, TASK-55) ma WŁASNY [workspace] (zależności WebKit/GTK nie wchodzą
+# do tego Cargo.lock) i zależy od `diktilo-tauri-glue` przez path.
+[workspace]
+resolver = "2"
+members = ["crates/diktilo-core", "crates/diktilo-cli", "crates/diktilo-tauri-glue"]
+# src-tauri/ ma własny [workspace] (TASK-46/55) — celowo poza tym workspace'em.
+exclude = ["src-tauri"]
+
+[workspace.package]
+version = "0.2.50"
+edition = "2021"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+thiserror = "1"
+anyhow = "1"
+dirs = "5"
+
+# --- async + sieć (TASK-38; reużywane przez TASK-39/40) ---
+# Bez OpenSSL: TLS wyłącznie przez rustls (VPS aarch64, Steam Deck).
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util", "signal"] }
+tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "multipart", "json"] }
+serde_json = "1"
+base64 = "0.22"
+# --- suma SHA-256 modelu w cache Hugging Face (TASK-84; ta sama linia co Bernardino) ---
+sha2 = "0.10"
+
+# --- globalny skrót (TASK-41) ---
+# Portal GlobalShortcuts przez czysty-Rust D-Bus (bez libdbus); evdev = własny odczyt
+# struct input_event z /dev/input/event* (bez libevdev/udev).
+zbus = { version = "5", default-features = false, features = ["tokio"] }
+
+# --- nakładka stanu pod gamescope (czysty-Rust X11, bez libX11/libxcb; static musl) ---
+libc = "0.2"
+x11rb = { version = "0.13", default-features = false, features = ["shape"] }
+# rysowanie pigułki nakładki (czysty Rust, bez libX11/cairo): wektory + tekst
+tiny-skia = { version = "0.11", default-features = false, features = ["std"] }
+ab_glyph = "0.2"
+
+diktilo-core = { path = "crates/diktilo-core" }

@@ -1,0 +1,816 @@
+//! TASK-43: testy demona push-to-talk na mockach — skrót (`MockHotkey`), audio (fałszywe
+//! narzędzie `sh` wypisujące znane PCM), speaches (mock WS / HTTP batch), LLM (mock
+//! `/v1/chat/completions`), schowek/wklejanie (fałszywe skrypty), powiadomienia
+//! (`MockNotifier`). Zegar `ManualClock` + `hotkey_debounce_ms = 0` — stop zapada od razu.
+
+mod common;
+
+use std::collections::HashMap;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::Duration;
+
+use common::ws::{spawn_batch_server, Script, SpeachesMock};
+use common::{echo, wait_until, LlmMock, Reply};
+use diktilo_core::api::CorePaths;
+use diktilo_core::app::{App, AppDeps, AudioSource, JobReport, MockNotifier, Notification};
+use diktilo_core::audio::CaptureCommand;
+use diktilo_core::config::Config;
+use diktilo_core::enhance::chain::ensure_terminal_punctuation as fin;
+use diktilo_core::enhance::{EnhanceSource, Enhancer, ManualClock};
+use diktilo_core::hotkey::{MockHotkey, MockInjector, StopReason};
+use diktilo_core::paste::{PasteMode, PasteShortcut, Paster};
+use diktilo_core::realtime::{RealtimeConfig, TranscriptSource};
+use tokio::sync::{mpsc, oneshot};
+
+/// Próbek na nagranie: 0,2 s = 5 chunków po 40 ms.
+const N: usize = 4_800;
+const LIVE: &str = "Dzisiaj testujemy demona dyktowania na Steam Decku";
+
+/// Katalog roboczy testu: fałszywe narzędzia, PCM, pliki ratunkowe.
+struct Dir(PathBuf);
+
+impl Dir {
+    fn new(tag: &str) -> Self {
+        let d = std::env::temp_dir().join(format!("diktilo-app-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        for sub in ["bin", "calls", "rescue"] {
+            std::fs::create_dir_all(d.join(sub)).unwrap();
+        }
+        Dir(d)
+    }
+
+    /// Fałszywe narzędzie schowka/wklejania (zapisuje argv i stdin, kończy się `code`).
+    fn tool(&self, name: &str, code: i32) {
+        let script = format!(
+            "#!/bin/sh\nf=\"{}/$(date +%s%N)-{name}\"\nprintf '%s\\0' \"$@\" > \"$f.argv\"\ncat > \"$f.stdin\"\nexit {code}\n",
+            self.0.join("calls").display()
+        );
+        let p = self.0.join("bin").join(name);
+        std::fs::write(&p, script).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// Wywołania narzędzia `name` w kolejności: (argv, stdin).
+    fn calls(&self, name: &str) -> Vec<(Vec<String>, String)> {
+        let mut files: Vec<PathBuf> = std::fs::read_dir(self.0.join("calls"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| {
+                p.extension().is_some_and(|e| e == "argv")
+                    && p.file_stem()
+                        .unwrap()
+                        .to_string_lossy()
+                        .ends_with(&format!("-{name}"))
+            })
+            .collect();
+        files.sort();
+        files
+            .iter()
+            .map(|p| {
+                let raw = std::fs::read(p).unwrap();
+                let mut argv: Vec<String> = raw
+                    .split(|b| *b == 0)
+                    .map(|s| String::from_utf8(s.to_vec()).unwrap())
+                    .collect();
+                argv.pop();
+                (
+                    argv,
+                    std::fs::read_to_string(p.with_extension("stdin")).unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    /// Fałszywe narzędzie audio: wypisuje N znanych próbek, potem `tail` (np. `exec sleep 30`).
+    fn audio(&self, tail: &str) -> AudioSource {
+        let pcm = self.0.join("pcm.raw");
+        let bytes: Vec<u8> = (0..N)
+            .flat_map(|i| (((i % 200) as i16 - 100) * 50).to_le_bytes())
+            .collect();
+        std::fs::write(&pcm, bytes).unwrap();
+        AudioSource::Command {
+            cmd: CaptureCommand {
+                program: "sh".into(),
+                // `{pcm}` w `tail` = ten sam plik PCM (np. drugi fragment mowy, TASK-70)
+                args: vec![
+                    "-c".into(),
+                    format!(
+                        "cat '{}'; {}",
+                        pcm.display(),
+                        tail.replace("{pcm}", &pcm.display().to_string())
+                    ),
+                ],
+                rate: 24_000,
+                channels: 1,
+            },
+            chunk_ms: 40,
+        }
+    }
+}
+
+struct Opts {
+    speaches: String,
+    llm: String,
+    prewarm: bool,
+    tools: Vec<(&'static str, i32)>,
+    audio_tail: &'static str,
+    audio: Option<AudioSource>,
+    max_pending: usize,
+    /// Historia jak w `diktilo run` ([`diktilo_core::api::attach_history`], TASK-65.2).
+    history: bool,
+    /// `hotkey_max_recording_secs` (długość odcinka, TASK-70); `None` = domyślne.
+    max_recording_secs: Option<u64>,
+}
+
+impl Default for Opts {
+    fn default() -> Self {
+        Self {
+            speaches: String::new(),
+            llm: String::new(),
+            prewarm: true,
+            tools: vec![("wl-copy", 0), ("wtype", 0)],
+            audio_tail: "exec sleep 30",
+            audio: None,
+            max_pending: 3,
+            history: false,
+            max_recording_secs: None,
+        }
+    }
+}
+
+struct Harness {
+    inj: MockInjector,
+    notes: MockNotifier,
+    reports: mpsc::UnboundedReceiver<JobReport>,
+    enhancer: Enhancer,
+    dir: Dir,
+    stop: Option<oneshot::Sender<()>>,
+    task: tokio::task::JoinHandle<diktilo_core::error::Result<()>>,
+    history: Option<CorePaths>,
+    /// Zegar demona (maszyna skrótu) — `advance` przesuwa terminy odcinków (TASK-70).
+    clock: ManualClock,
+}
+
+fn start(tag: &str, o: Opts) -> Harness {
+    let dir = Dir::new(tag);
+    for (t, code) in &o.tools {
+        dir.tool(t, *code);
+    }
+    let cfg = Config {
+        speaches_url: o.speaches.clone(),
+        llm_endpoint: o.llm.clone(),
+        llm_model: "mock-model".into(),
+        prewarm_enabled: o.prewarm,
+        hotkey: "F9".into(),
+        hotkey_debounce_ms: 0,
+        language: Some("pl".into()),
+        hotkey_max_recording_secs: o.max_recording_secs.unwrap_or(120),
+        ..Config::default()
+    };
+    let clock = ManualClock::new();
+    let clock_handle = clock.clone();
+    let enhancer = Enhancer::with_clock(&cfg, Arc::new(clock.clone())).unwrap();
+    let mut realtime = RealtimeConfig::new(cfg.speaches_url.clone(), cfg.model.clone());
+    realtime.language = cfg.language.clone();
+    realtime.connect_timeout = Duration::from_secs(5);
+    realtime.finish_timeout = Duration::from_secs(5);
+    realtime.batch_timeout = Duration::from_secs(5);
+    let env: HashMap<String, String> = [("XDG_SESSION_TYPE".to_string(), "wayland".to_string())]
+        .into_iter()
+        .collect();
+    let (hotkey, inj) = MockHotkey::new();
+    let notes = MockNotifier::new();
+    let (rtx, reports) = mpsc::unbounded_channel();
+    let deps = AppDeps {
+        hotkey: Box::new(hotkey),
+        audio: o.audio.unwrap_or_else(|| dir.audio(o.audio_tail)),
+        realtime,
+        enhancer: enhancer.clone(),
+        paster: Paster::new(
+            PasteMode::Type,
+            PasteShortcut::CtrlV,
+            env,
+            vec![dir.0.join("bin")],
+        ),
+        notifier: Arc::new(notes.clone()),
+        clock: Arc::new(clock),
+        poll_interval: Duration::from_millis(10),
+        max_pending: o.max_pending,
+        rescue_dir: Some(dir.0.join("rescue")),
+        shutdown_grace: Duration::from_secs(5),
+        reports: Some(rtx),
+        config: cfg,
+    };
+    let (stop, stop_rx) = oneshot::channel::<()>();
+    let history = o.history.then(|| CorePaths::in_dir(dir.0.join("data")));
+    let app = match &history {
+        Some(p) => diktilo_core::api::attach_history(App::new(deps), p),
+        None => App::new(deps),
+    };
+    let task = tokio::spawn(app.run(async {
+        let _ = stop_rx.await;
+    }));
+    Harness {
+        inj,
+        notes,
+        reports,
+        enhancer,
+        dir,
+        stop: Some(stop),
+        task,
+        history,
+        clock: clock_handle,
+    }
+}
+
+impl Harness {
+    async fn report(&mut self) -> JobReport {
+        tokio::time::timeout(Duration::from_secs(10), self.reports.recv())
+            .await
+            .expect("brak raportu z demona")
+            .unwrap()
+    }
+
+    async fn wait_notes(&self, n: usize) -> Vec<Notification> {
+        let notes = self.notes.clone();
+        wait_until(&format!("{n} powiadomień"), || notes.all().len() >= n).await;
+        self.notes.all()
+    }
+
+    async fn shutdown(mut self) {
+        self.stop.take().unwrap().send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), self.task)
+            .await
+            .expect("demon nie zakończył się po shutdown")
+            .unwrap()
+            .expect("demon zwrócił błąd");
+        let _ = std::fs::remove_dir_all(&self.dir.0);
+    }
+}
+
+async fn wait_samples(mock: &SpeachesMock, n: usize) {
+    let s = mock.samples.clone();
+    wait_until("audio u serwera", || s.load(Ordering::SeqCst) >= n).await;
+}
+
+fn pasted_text(report: &JobReport) -> String {
+    report
+        .enhance
+        .as_ref()
+        .expect("brak wyniku enhance")
+        .text
+        .clone()
+}
+
+/// (a) Pełny potok: wciśnięcie → chunki → podgląd realtime → spekulatywne zapytanie LLM
+/// w trakcie nagrywania → puszczenie → completed → trafienie prewarmu (bez drugiego
+/// zapytania) → schowek + wpisanie dokładnego tekstu → powiadomienia w kolejności.
+#[tokio::test]
+async fn e2e_press_stream_prewarm_paste() {
+    let speaches = SpeachesMock::spawn(vec![Script {
+        live: Some((N, LIVE.into())),
+        final_text: String::new(),
+    }])
+    .await;
+    let mut llm = LlmMock::spawn(|_| Reply::Echo).await;
+    let mut h = start(
+        "e2e",
+        Opts {
+            speaches: speaches.base.clone(),
+            llm: llm.endpoint.clone(),
+            ..Opts::default()
+        },
+    );
+    let for_ai = h.enhancer.text_for_ai(LIVE);
+    let expected = echo(&for_ai);
+
+    h.inj.press().await;
+    wait_samples(&speaches, N).await;
+    // spekulatywne zapytanie podczas nagrywania (klawisz wciąż wciśnięty)
+    let seen = llm.next_request().await;
+    assert_eq!(seen.user, for_ai);
+    assert_eq!(seen.path, "/v1/chat/completions");
+    h.inj.release().await;
+
+    let r = h.report().await;
+    let t = r.transcript.clone().unwrap();
+    assert_eq!(t.source, TranscriptSource::Realtime);
+    assert_eq!(t.text, LIVE);
+    let enh = r.enhance.clone().unwrap();
+    assert!(
+        matches!(
+            enh.source,
+            EnhanceSource::CacheHit | EnhanceSource::InFlight
+        ),
+        "prewarm nie trafił: {:?}",
+        enh.source
+    );
+    assert_eq!(enh.text, expected);
+    let p = r.paste.clone().unwrap().unwrap();
+    assert_eq!(
+        (p.clipboard_tool, p.pasted_with),
+        (Some("wl-copy"), Some("wtype"))
+    );
+    llm.assert_quiet().await; // brak drugiego zapytania przy stopie
+
+    let copy = h.dir.calls("wl-copy");
+    assert_eq!(copy.len(), 1);
+    assert_eq!(copy[0].1, format!("{} ", fin(&expected)));
+    let typed = h.dir.calls("wtype");
+    assert_eq!(typed.len(), 1);
+    assert_eq!(typed[0].0.last().unwrap(), &format!("{} ", fin(&expected)));
+
+    assert_eq!(
+        h.notes.all(),
+        vec![
+            Notification::RecordingStarted { queued: 0 },
+            Notification::Processing {
+                reason: StopReason::User
+            },
+            Notification::Pasted {
+                preview: fin(&expected),
+                tool: "wtype".into(),
+                llm_error: None
+            },
+        ]
+    );
+    assert_eq!(speaches.connections.load(Ordering::SeqCst), 1);
+    h.shutdown().await;
+}
+
+/// (b) Serwer realtime niedostępny (503 na upgrade WS) → fallback batch → tekst wklejony.
+#[tokio::test]
+async fn realtime_down_falls_back_to_batch_and_pastes() {
+    let (base, batch_req) = spawn_batch_server("tekst z fallbacku batch").await;
+    let mut h = start(
+        "batch",
+        Opts {
+            speaches: base,
+            ..Opts::default()
+        },
+    );
+    h.inj.press().await;
+    let notes = h.wait_notes(1).await;
+    assert_eq!(notes[0], Notification::RecordingStarted { queued: 0 });
+    // poczekaj, aż narzędzie audio odda całe PCM (bez serwera nie da się tego zobaczyć
+    // po stronie WS — wystarczy chwila czasu rzeczywistego; 5 chunków to ~ms)
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    h.inj.release().await;
+
+    let r = h.report().await;
+    assert_eq!(
+        r.transcript.as_ref().unwrap().source,
+        TranscriptSource::Batch
+    );
+    let expected = h.enhancer.text_for_ai("tekst z fallbacku batch");
+    assert_eq!(pasted_text(&r), expected);
+    assert_eq!(
+        r.enhance.as_ref().unwrap().source,
+        EnhanceSource::Passthrough
+    );
+    assert_eq!(
+        h.dir.calls("wtype")[0].0.last().unwrap(),
+        &format!("{} ", fin(&expected))
+    );
+    // batch dostał WAV z nagraniem
+    let req = batch_req.await.unwrap();
+    assert!(req.windows(4).any(|w| w == b"RIFF"));
+    h.shutdown().await;
+}
+
+/// TASK-65.2 AC1: demon uruchomiony jak `diktilo run` (bez okna) zapisuje wynik do magazynu
+/// historii w katalogu danych — tym samym pliku, który czyta okno (`Core::history_store`).
+#[tokio::test]
+async fn daemon_without_window_records_result_to_window_history() {
+    let (base, _req) = spawn_batch_server("zapisz mnie w historii").await;
+    let mut h = start(
+        "histwrite",
+        Opts {
+            speaches: base,
+            history: true,
+            ..Opts::default()
+        },
+    );
+    h.inj.press().await;
+    h.wait_notes(1).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    h.inj.release().await;
+    let r = h.report().await;
+    let pasted = pasted_text(&r);
+
+    // okno: osobny Core na tych samych ścieżkach (inna instancja magazynu = inny proces)
+    let paths = h.history.clone().unwrap();
+    let window = diktilo_core::api::Core::new(paths.clone());
+    let page = window.history_store().list(0, 10).unwrap();
+    assert_eq!(page.total, 1, "wynik usługi nie trafił do historii");
+    let rec = &page.items[0];
+    assert_eq!(rec.raw_text, "zapisz mnie w historii");
+    assert_eq!(rec.final_text, fin(&pasted)); // tekst jak wklejony (z kropką końcową)
+    assert_eq!(rec.source, diktilo_core::history::HistorySource::Batch);
+    assert_eq!(
+        rec.mode,
+        window.default_mode_id(),
+        "tryb domyślny jak w oknie"
+    );
+    assert_eq!(paths.history.file_name().unwrap(), "historia.jsonl");
+    h.shutdown().await;
+}
+
+/// (c1) Brak narzędzia wpisywania → tekst w schowku, powiadomienie to mówi.
+#[tokio::test]
+async fn paste_tool_missing_leaves_text_in_clipboard() {
+    let speaches = SpeachesMock::spawn(vec![Script {
+        live: None,
+        final_text: "tekst tylko do schowka".into(),
+    }])
+    .await;
+    let mut h = start(
+        "clip",
+        Opts {
+            speaches: speaches.base.clone(),
+            tools: vec![("wl-copy", 0)],
+            ..Opts::default()
+        },
+    );
+    h.inj.press().await;
+    wait_samples(&speaches, N).await;
+    h.inj.release().await;
+    let r = h.report().await;
+    let expected = h.enhancer.text_for_ai("tekst tylko do schowka");
+    let p = r.paste.clone().unwrap().unwrap();
+    assert!(p.clipboard_only());
+    assert_eq!(h.dir.calls("wl-copy")[0].1, format!("{} ", fin(&expected)));
+    match h.notes.all().last().unwrap() {
+        Notification::ClipboardOnly {
+            preview,
+            reason: Some(reason),
+        } => {
+            assert_eq!(preview, &fin(&expected));
+            assert!(reason.contains("wklejenie"), "{reason}");
+        }
+        n => panic!("oczekiwano ClipboardOnly, jest {n:?}"),
+    }
+    h.shutdown().await;
+}
+
+/// (c2) Ani schowka, ani wpisywania → tekst zapisany do pliku ratunkowego + powiadomienie.
+#[tokio::test]
+async fn no_paste_tools_rescues_text_to_file() {
+    let speaches = SpeachesMock::spawn(vec![Script {
+        live: None,
+        final_text: "tekst do ocalenia".into(),
+    }])
+    .await;
+    let mut h = start(
+        "rescue",
+        Opts {
+            speaches: speaches.base.clone(),
+            tools: vec![],
+            ..Opts::default()
+        },
+    );
+    h.inj.press().await;
+    wait_samples(&speaches, N).await;
+    h.inj.release().await;
+    let r = h.report().await;
+    assert!(r.paste.as_ref().unwrap().is_err());
+    let saved = r.rescued.clone().expect("brak pliku ratunkowego");
+    let expected = h.enhancer.text_for_ai("tekst do ocalenia");
+    assert_eq!(std::fs::read_to_string(&saved).unwrap(), fin(&expected));
+    assert!(matches!(
+        h.notes.all().last().unwrap(),
+        Notification::PasteFailed { saved: Some(p), .. } if p == &saved
+    ));
+    h.shutdown().await;
+}
+
+/// (d) Wciśnięcie w trakcie przetwarzania: nowe nagranie startuje od razu, wklejanie
+/// w kolejności nagrań.
+#[tokio::test]
+async fn press_during_processing_is_queued_and_pasted_in_order() {
+    let speaches = SpeachesMock::spawn(vec![
+        Script {
+            live: None,
+            final_text: "pierwsze nagranie w kolejce".into(),
+        },
+        Script {
+            live: None,
+            final_text: "drugie nagranie w kolejce".into(),
+        },
+    ])
+    .await;
+    let mut llm = LlmMock::spawn(|_| Reply::Hold).await;
+    let mut h = start(
+        "queue",
+        Opts {
+            speaches: speaches.base.clone(),
+            llm: llm.endpoint.clone(),
+            prewarm: false,
+            ..Opts::default()
+        },
+    );
+    let t1 = h.enhancer.text_for_ai("pierwsze nagranie w kolejce");
+    let t2 = h.enhancer.text_for_ai("drugie nagranie w kolejce");
+
+    h.inj.press().await;
+    wait_samples(&speaches, N).await;
+    h.inj.release().await;
+    assert_eq!(llm.next_request().await.user, t1); // wstrzymane — przetwarzanie trwa
+
+    h.inj.press().await;
+    wait_samples(&speaches, 2 * N).await;
+    h.inj.release().await;
+    assert_eq!(llm.next_request().await.user, t2);
+    assert!(h.dir.calls("wtype").is_empty());
+
+    llm.release();
+    llm.release();
+    let r1 = h.report().await;
+    let r2 = h.report().await;
+    assert_eq!(pasted_text(&r1), echo(&t1));
+    assert_eq!(pasted_text(&r2), echo(&t2));
+    let typed: Vec<String> = h
+        .dir
+        .calls("wtype")
+        .into_iter()
+        .map(|(a, _)| a.last().unwrap().clone())
+        .collect();
+    assert_eq!(
+        typed,
+        vec![
+            format!("{} ", fin(&echo(&t1))),
+            format!("{} ", fin(&echo(&t2)))
+        ]
+    );
+
+    let notes = h.notes.all();
+    assert_eq!(notes.len(), 6, "{notes:?}");
+    assert_eq!(notes[0], Notification::RecordingStarted { queued: 0 });
+    assert!(matches!(notes[1], Notification::Processing { .. }));
+    assert_eq!(notes[2], Notification::RecordingStarted { queued: 1 });
+    assert!(matches!(notes[3], Notification::Processing { .. }));
+    assert!(
+        matches!(&notes[4], Notification::Pasted { preview, .. } if preview == &fin(&echo(&t1)))
+    );
+    assert!(
+        matches!(&notes[5], Notification::Pasted { preview, .. } if preview == &fin(&echo(&t2)))
+    );
+    h.shutdown().await;
+}
+
+/// (d2) Pełna kolejka (`max_pending = 1`) → nowe wciśnięcie odrzucone z powiadomieniem;
+/// po opróżnieniu kolejki nagrywanie znowu działa.
+#[tokio::test]
+async fn press_with_full_queue_is_rejected() {
+    let speaches = SpeachesMock::spawn(vec![Script {
+        live: None,
+        final_text: "jedyne nagranie".into(),
+    }])
+    .await;
+    let mut llm = LlmMock::spawn(|_| Reply::Hold).await;
+    let mut h = start(
+        "reject",
+        Opts {
+            speaches: speaches.base.clone(),
+            llm: llm.endpoint.clone(),
+            prewarm: false,
+            max_pending: 1,
+            ..Opts::default()
+        },
+    );
+    h.inj.press().await;
+    wait_samples(&speaches, N).await;
+    h.inj.release().await;
+    llm.next_request().await;
+
+    h.inj.press().await;
+    let notes = h.wait_notes(3).await;
+    assert_eq!(notes[2], Notification::Rejected { queued: 1 });
+    h.inj.release().await; // stop odrzuconego nagrania — ignorowany
+
+    llm.release();
+    h.report().await;
+    h.inj.press().await;
+    let notes = h.wait_notes(5).await;
+    assert!(matches!(notes[3], Notification::Pasted { .. }), "{notes:?}");
+    assert_eq!(notes[4], Notification::RecordingStarted { queued: 0 });
+    assert_eq!(speaches.connections.load(Ordering::SeqCst), 2);
+    h.inj.release().await;
+    llm.release();
+    h.report().await;
+    h.shutdown().await;
+}
+
+/// (e) Brak narzędzia audio → powiadomienie z podpowiedzią, demon działa dalej.
+#[tokio::test]
+async fn missing_audio_tool_notifies_and_daemon_survives() {
+    let speaches = SpeachesMock::spawn(vec![Script::default()]).await;
+    let h = start(
+        "noaudio",
+        Opts {
+            speaches: speaches.base.clone(),
+            audio: Some(AudioSource::Command {
+                cmd: CaptureCommand {
+                    program: Path::new("/nonexistent/diktilo-audio-tool").into(),
+                    args: vec![],
+                    rate: 24_000,
+                    channels: 1,
+                },
+                chunk_ms: 40,
+            }),
+            ..Opts::default()
+        },
+    );
+    for _ in 0..2 {
+        h.inj.press().await;
+        h.inj.release().await;
+    }
+    let notes = h.wait_notes(2).await;
+    for n in &notes {
+        match n {
+            Notification::AudioFailed { error } => {
+                assert!(error.contains("diktilo-audio-tool"), "{error}");
+                assert!(n.body().contains("record-test"));
+            }
+            n => panic!("oczekiwano AudioFailed, jest {n:?}"),
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(h.notes.all().len(), 2, "bez dodatkowych powiadomień");
+    assert!(!h.task.is_finished(), "demon nie może się zakończyć");
+    assert_eq!(speaches.connections.load(Ordering::SeqCst), 0);
+    h.shutdown().await;
+}
+
+/// (e2) Narzędzie audio pada w trakcie nagrania → powiadomienie od razu, a to, co
+/// nagrano, i tak jest transkrybowane i wklejane.
+#[tokio::test]
+async fn audio_tool_crash_mid_recording_still_pastes_recorded_part() {
+    let speaches = SpeachesMock::spawn(vec![Script {
+        live: None,
+        final_text: "zdanie przed awarią".into(),
+    }])
+    .await;
+    let mut h = start(
+        "crash",
+        Opts {
+            speaches: speaches.base.clone(),
+            audio_tail: "echo 'urządzenie zniknęło' >&2; exit 3",
+            ..Opts::default()
+        },
+    );
+    h.inj.press().await;
+    let notes = h.wait_notes(2).await;
+    assert!(
+        matches!(&notes[1], Notification::AudioFailed { error } if error.contains("urządzenie zniknęło")),
+        "{notes:?}"
+    );
+    wait_samples(&speaches, N).await;
+    h.inj.release().await;
+    let r = h.report().await;
+    assert_eq!(
+        pasted_text(&r),
+        h.enhancer.text_for_ai("zdanie przed awarią")
+    );
+    assert!(r.error.is_some());
+    h.shutdown().await;
+}
+
+/// SIGINT/SIGTERM w trakcie nagrania: nagranie jest dokończone i wklejone przed wyjściem.
+#[tokio::test]
+async fn shutdown_while_recording_finishes_the_recording() {
+    let speaches = SpeachesMock::spawn(vec![Script {
+        live: None,
+        final_text: "ostatnie słowa".into(),
+    }])
+    .await;
+    let mut h = start(
+        "shutdown",
+        Opts {
+            speaches: speaches.base.clone(),
+            ..Opts::default()
+        },
+    );
+    h.inj.press().await;
+    wait_samples(&speaches, N).await;
+    let mut reports = std::mem::replace(&mut h.reports, mpsc::unbounded_channel().1);
+    let expected = h.enhancer.text_for_ai("ostatnie słowa");
+    let notes = h.notes.clone();
+    h.shutdown().await; // czeka na zakończenie run()
+    let r = reports
+        .try_recv()
+        .expect("nagranie nie zostało przetworzone");
+    assert_eq!(pasted_text(&r), expected);
+    assert!(matches!(
+        notes.all().last().unwrap(),
+        Notification::Pasted { .. }
+    ));
+}
+
+// ---------------------------------------------------------------- TASK-70
+
+/// Mock batch odpowiadający na KAŻDE zapytanie POST (zwykły `spawn_batch_server` odpowiada raz).
+async fn spawn_batch_server_many(reply: &'static str) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+    use tokio::io::AsyncWriteExt;
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", l.local_addr().unwrap());
+    let posts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let p = posts.clone();
+    tokio::spawn(async move {
+        loop {
+            let (mut tcp, _) = l.accept().await.unwrap();
+            let buf = common::ws::read_request(&mut tcp).await;
+            if buf.starts_with(b"GET ") {
+                let _ = tcp
+                    .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+                continue;
+            }
+            p.fetch_add(1, Ordering::SeqCst);
+            let body = serde_json::json!({ "text": reply }).to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = tcp.write_all(resp.as_bytes()).await;
+        }
+    });
+    (base, posts)
+}
+
+/// TASK-70 AC1/AC5/AC6: syntetyczne nagranie dłuższe niż limit odcinka (1 s na zegarze
+/// demona) — limit NIE kończy dyktowania: pierwszy odcinek jest rozpoznany i wklejony,
+/// nagrywanie trwa bez luki (drugi fragment mowy trafia do drugiego odcinka, suma próbek się
+/// zgadza), puszczenie kończy całość. W historii dwa wpisy z tym samym `utterance`, a każdy
+/// ma swój WAV `0600` w `nagrania/` obok `historia.jsonl`.
+#[tokio::test]
+async fn long_dictation_is_split_into_segments_without_loss() {
+    let (base, posts) = spawn_batch_server_many("odcinek długiej wypowiedzi").await;
+    let mut h = start(
+        "segments",
+        Opts {
+            speaches: base,
+            history: true,
+            max_recording_secs: Some(1),
+            // drugi fragment mowy dopiero po cięciu na odcinki
+            audio_tail: "sleep 1; cat '{pcm}'; exec sleep 30",
+            ..Opts::default()
+        },
+    );
+    h.inj.press().await;
+    let notes = h.wait_notes(1).await;
+    assert_eq!(notes[0], Notification::RecordingStarted { queued: 0 });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // limit odcinka mija w trakcie mówienia
+    h.clock.advance(Duration::from_secs(1));
+    let notes = h.wait_notes(2).await;
+    assert_eq!(notes[1], Notification::SegmentSplit { part: 2 });
+    let first = h.report().await;
+    assert_eq!(
+        first.transcript.as_ref().unwrap().text,
+        "odcinek długiej wypowiedzi"
+    );
+    // nagrywanie trwa: drugi fragment (po `sleep 1`) wpada do drugiego odcinka
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    h.inj.release().await;
+    let second = h.report().await;
+    assert!(second.transcript.is_some(), "{second:?}");
+    assert_eq!(posts.load(Ordering::SeqCst), 2, "każdy odcinek rozpoznany osobno");
+    assert_eq!(h.dir.calls("wtype").len(), 2, "oba odcinki wklejone");
+
+    let notes = h.notes.all();
+    assert!(
+        !notes.iter().any(|n| matches!(n, Notification::Processing { reason: StopReason::Timeout })),
+        "limit odcinka to nie stop: {notes:?}"
+    );
+    assert_eq!(
+        notes.iter().filter(|n| matches!(n, Notification::Pasted { .. })).count(),
+        1,
+        "„gotowe” dopiero po ostatnim odcinku: {notes:?}"
+    );
+    assert!(notes.contains(&Notification::Processing { reason: StopReason::User }));
+
+    let paths = h.history.clone().unwrap();
+    let page = diktilo_core::history::HistoryStore::new(paths.history.clone())
+        .list(0, 10)
+        .unwrap();
+    assert_eq!(page.total, 2);
+    let (p2, p1) = (&page.items[0], &page.items[1]);
+    assert!(p1.utterance.is_some());
+    assert_eq!(p1.utterance, p2.utterance, "jedna wypowiedź");
+    assert_eq!((p1.part, p2.part), (Some(1), Some(2)));
+    // bez luki: oba fragmenty po N próbek, nic nie zginęło między odcinkami
+    let total: f64 = page.items.iter().map(|r| r.duration_secs).sum();
+    assert!((total - 2.0 * N as f64 / 24_000.0).abs() < 1e-9, "{total}");
+    for r in &page.items {
+        let wav = paths.history.parent().unwrap().join("nagrania").join(format!("{}.wav", r.id));
+        let meta = std::fs::metadata(&wav).unwrap_or_else(|e| panic!("{wav:?}: {e}"));
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        let (_, _, pcm) = diktilo_core::audio::parse_wav(&std::fs::read(&wav).unwrap()).unwrap();
+        assert_eq!(pcm.len(), N);
+    }
+    h.shutdown().await;
+}

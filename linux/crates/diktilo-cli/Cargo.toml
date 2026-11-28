@@ -1,0 +1,16 @@
+[package]
+name = "diktilo-cli"
+version.workspace = true
+edition.workspace = true
+description = "Diktilo dla Linuksa (Steam Deck) — dyktowanie przez speaches + LLM"
+
+[[bin]]
+name = "diktilo"
+path = "src/main.rs"
+
+[dependencies]
+diktilo-core.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+anyhow.workspace = true

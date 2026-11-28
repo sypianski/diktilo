@@ -1,0 +1,34 @@
+# Okno Tauri v2 dla diktilo (TASK-46 szkielet, TASK-55 podpięcie rdzenia).
+# Celowo POZA workspace linux/ (pusta sekcja [workspace] niżej): zależności WebKitGTK/GTK
+# nie trafiają do Cargo.lock rdzenia. Cała logika komend/zdarzeń jest w
+# ../crates/diktilo-tauri-glue (testowana na VPS bez okna); tu tylko powłoka:
+# invoke → dispatch, emit zdarzeń, okna, tray, jedna instancja.
+# Budowanie x86_64 dla Decka: ../scripts/build-tauri-x86_64.sh (../docs/budowanie-tauri.md).
+[package]
+name = "diktilo-okno"
+version = "0.2.50"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+# custom-protocol = zasoby z frontendDist (../ui) wbudowane w binarek, bez devUrl.
+# tray-icon = StatusNotifierItem przez libayatana-appindicator3/libappindicator3 (dlopen
+# w czasie działania; brak biblioteki → okno bez traya, patrz src/main.rs).
+tauri = { version = "2", features = ["custom-protocol", "tray-icon"] }
+diktilo-core = { path = "../crates/diktilo-core" }
+diktilo-tauri-glue = { path = "../crates/diktilo-tauri-glue" }
+serde_json = "1"
+tokio = { version = "1", features = ["sync", "time"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# tylko dlopen-sonda biblioteki traya (bez linkowania)
+libc = "0.2"
+
+[profile.release]
+debug = 0
+strip = true

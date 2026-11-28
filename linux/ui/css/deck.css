@@ -1,0 +1,269 @@
+/* Tryb Deck (TASK-65.5): Steam Deck w trybie gry, okno 1280x800 na pełnym ekranie, czytane z odległości ręki.
+   Wszystko pod :root.deck (klasę ustawia js/deck-init.js) — desktop bez zmian. Paleta "Taśma" i czcionki z tokens.css;
+   tu tylko większa typografia, cele >= 48 px (główne 56-64 px) i układ bez przewijania (strony: js/deck.js). */
+:root.deck {
+  --fs-xs: 15px;
+  --fs-sm: 17px;
+  --fs-md: 19px;
+  --fs-lg: 23px;
+  --fs-xl: 32px;
+  --hit: 56px;          /* cel dotyku/fokusu */
+  --hit-sm: 48px;       /* najmniejszy cel w trybie Deck */
+  --sidebar-w: 96px;    /* wąski pasek: ikona nad krótką nazwą (TASK-66.7); treść ma 1128 px */
+  --gap: 16px;
+  --r-control: 16px;
+  --deck-pager-h: 72px;     /* pasek stron (przycisk 56 + odstęp 16) */
+  --deck-pager-sm-h: 64px;  /* pasek stron tekstu */
+}
+
+/* ---------- szkielet: nic się nie przewija ---------- */
+.deck body { overflow: hidden; }
+.deck .app { height: 100vh; overflow: hidden; }
+.deck .content { overflow: hidden; padding: 22px 28px 20px; display: flex; flex-direction: column; }
+.deck .content > .screen { max-width: none; flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 16px; }
+.deck .screen-header { min-height: 48px; }
+.deck .screen-title { font-size: var(--fs-xl); }
+.deck .section-title { font-size: var(--fs-lg); }
+
+/* pasek boczny 96 px: ikona nad krótką nazwą, stan usługi pod logo (kropka + jedno słowo), odznaki L1/R1 nad i pod pozycjami.
+   Kolejność przez order, bo stan usługi stoi w HTML nad "Ustawieniami", a w Decku ma być pod logo. */
+.deck .sidebar { padding: 14px 8px; }
+.deck .brand { order: 0; flex-direction: column; justify-content: center; gap: 6px; padding: 4px 0 8px; }
+.deck .brand img { width: 36px; height: 36px; border-radius: 9px; }
+.deck .brand-name { font-size: 15px; }
+.deck .status-slot { order: 1; margin: 0 0 8px; padding: 6px 2px; border-radius: 12px; background: var(--surface-card); border: .5px solid var(--border); font-size: var(--fs-xs); display: flex; justify-content: center; }
+.deck .status-slot .svc-head { flex-direction: column; gap: 4px; text-align: center; }
+.deck .svc-dot { width: 14px; height: 14px; }
+.deck .nav-badge { align-self: center; margin: 0 0 6px; }
+.deck .nav-badge:first-of-type { order: 2; }
+.deck .nav-badge:last-of-type { order: 6; margin: 6px 0 0; }
+.deck #nav-primary { order: 3; }
+.deck .nav-spacer { order: 4; }
+.deck #nav-secondary { order: 5; }
+.deck .version { order: 7; }
+.deck .nav { gap: 6px; }
+.deck .nav-item { flex-direction: column; justify-content: center; gap: 4px; min-height: 78px; padding: 0 4px; font-size: var(--fs-xs); line-height: 1.15; text-align: center; }
+.deck .nav-item svg { width: 28px; height: 28px; }
+.deck .version { font-size: 11px; padding: 8px 0 0; text-align: center; }
+/* baner usługi nad treścią każdego ekranu (pełny komunikat i "Uruchom usługę"; w pasku jest tylko słowo stanu) */
+.deck .svc-banner { flex: none; display: flex; align-items: center; gap: 16px; margin-bottom: 14px; padding: 12px 18px; border-radius: var(--r-card);
+  background: var(--accent-fill); border: 1px solid var(--accent-border); }
+.deck .svc-banner[hidden] { display: none; }
+.deck .svc-banner-text { flex: 1; min-width: 0; display: grid; gap: 2px; font-size: var(--fs-sm); }
+.deck .svc-banner-text p { margin: 0; }
+.deck .svc-banner .btn { flex: none; }
+
+/* ---------- komponenty: większe cele ---------- */
+.deck .btn { padding: 0 22px; }
+.deck .btn svg { width: 24px; height: 24px; }
+.deck .btn-sm { min-height: var(--hit-sm); padding: 0 16px; font-size: var(--fs-sm); }
+.deck .icon-btn { width: var(--hit); padding: 0; }
+.deck .switch { width: 64px; height: 36px; border-radius: 18px; }
+.deck .switch::after { top: 4px; left: 4px; width: 26px; height: 26px; }
+.deck .switch[aria-checked="true"]::after { transform: translateX(28px); }
+.deck .segmented button { min-height: var(--hit-sm); padding: 0 18px; }
+.deck .segmented button svg { width: 22px; height: 22px; }
+.deck .chip { font-size: 14px; padding: 3px 12px; }
+.deck .chip-btn { min-height: var(--hit-sm); padding: 0 16px; }
+.deck .icon-pick { min-width: var(--hit); font-size: 24px; }
+.deck .card { padding: 16px 20px; }
+.deck .row { min-height: 64px; padding: 10px 18px; }
+.deck .row > svg { width: 22px; height: 22px; }
+.deck .row-meta { font-size: 14px; }
+.deck .label, .deck .field > label { font-size: var(--fs-sm); }
+.deck .setting-row { min-height: 72px; padding: 10px 18px; gap: 20px; }
+.deck .setting-field { width: 340px; }
+.deck .textarea { min-height: 0; }
+.deck .toast { font-size: var(--fs-md); padding: 14px 20px; }
+.deck .feature-toggle { min-height: var(--hit); }
+.deck .feature-summary { font-size: var(--fs-sm); }
+
+/* ---------- strony (Deck.paged) ---------- */
+.deck-paged { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 12px; overflow: hidden; }
+.deck-view { flex: none; overflow: hidden; position: relative; }
+.deck-content { position: relative; }
+.deck-pager { margin-top: auto; display: flex; align-items: center; justify-content: space-between; gap: 16px; flex: none; }
+.deck-pager .btn { min-width: 180px; }
+.deck-page-label { font: 500 var(--fs-sm) var(--font-mono); color: var(--text-2); }
+.deck-pager-sm .btn { min-width: 150px; min-height: var(--hit-sm); }
+
+/* ---------- zakładki (Ustawienia) ---------- */
+.deck .form-stack { flex: 1; min-height: 0; display: flex; }
+.deck-tabs { flex: 1; min-height: 0; display: grid; grid-template-columns: 280px minmax(0, 1fr); gap: 20px; }
+.deck-tablist { display: flex; flex-direction: column; gap: 6px; min-height: 0; }
+.deck-tab { display: flex; align-items: center; min-height: 64px; padding: 6px 16px; border: 1px solid var(--border); border-radius: var(--r-control);
+  background: var(--surface-control); color: var(--text); text-align: left; font: 500 var(--fs-md)/1.2 var(--font-body); cursor: pointer; }
+.deck-tab:hover { background: var(--accent-fill); }
+.deck-tab[aria-selected="true"] { background: var(--accent); border-color: var(--accent); color: var(--on-amber); font-weight: 700; }
+.deck-panels { min-height: 0; display: flex; flex-direction: column; }
+.deck-tabpanel { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.deck-tabpanel > .deck-paged > .deck-view > .form-section > .section-title { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+
+/* ---------- Ustawienia (TASK-66.5) ----------
+   stan zapisu w naglowku; podpowiedz pod przyciskiem "?" przy nazwie (zwinieta, A rozwija pod nazwa); klucze API: stan slowem + Zmien / Usun klucz;
+   Mikrofon: wiersz-przycisk i okienko wyboru; zwijane "Zaawansowane nagrywanie"; podtytuly grupy "Zaawansowane". */
+.deck .save-state { margin-left: auto; font: 600 var(--fs-md) var(--font-body); color: var(--text-2); white-space: nowrap; }
+.deck .save-state.is-bad { color: var(--danger); }
+.deck .setting-titleline { display: flex; align-items: center; gap: 12px; min-width: 0; }
+.deck .setting-titleline .setting-title { min-width: 0; }
+.deck .help-btn { flex: none; width: var(--hit-sm); height: var(--hit-sm); padding: 0; border-radius: 50%; border: 1px solid var(--border); background: var(--surface-control);
+  color: var(--text-2); font: 700 var(--fs-md) var(--font-body); cursor: pointer; }
+.deck .help-btn:hover, .deck .help-btn[aria-expanded="true"] { background: var(--accent-fill); border-color: var(--accent-border); color: var(--text); }
+.deck .setting-hint { margin-top: 2px; }
+.deck .setting-text .setting-hint[hidden] { display: none; }
+.deck .hotkey-label { color: var(--text); font-weight: 500; }
+.deck .secret-group { display: flex; align-items: center; gap: 12px; flex: none; }
+.deck .secret-state { padding: 6px 14px; font: 500 var(--fs-sm) var(--font-body); color: var(--text); background: var(--surface-control); }
+.deck .secret-state.is-set { background: var(--accent-fill); border-color: var(--accent-border); }
+.deck .secret-group .btn[hidden] { display: none; }
+.deck .btn.is-armed { border-color: var(--danger); font-weight: 700; background: var(--surface-card); }
+.deck .mic-btn { width: 340px; min-height: var(--hit); justify-content: space-between; gap: 12px; }
+.deck .mic-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.deck .mic-chev { flex: none; font-size: 26px; line-height: 1; }
+.deck .adv-head { min-height: 0; padding-top: 6px; padding-bottom: 6px; justify-content: flex-start; }
+.deck .adv-toggle { min-height: var(--hit-sm); gap: 12px; }
+.deck .adv-body[hidden] { display: none; }
+.deck .adv-body > .setting-row { border-top: .5px solid var(--border); }
+.deck .sub-title { margin: 20px 0 6px; padding: 0 18px; font: 600 var(--fs-md) var(--font-display); color: var(--text-2); }
+.deck .form-list > .sub-title:first-child { margin-top: 4px; }
+.deck .info-row p { margin: 0 0 8px; font-size: var(--fs-sm); }
+.deck .info-row p:last-child { margin-bottom: 0; }
+.deck .mic-picker { width: 600px; min-width: 0; gap: 8px; }
+.deck .mic-title { margin: 6px 12px 4px; font: 600 var(--fs-lg) var(--font-display); }
+.deck .mic-list { display: grid; gap: 4px; }
+.deck .mic-meter { height: 18px; margin: 8px 12px 0; border-radius: 9px; background: var(--surface-control); border: 1px solid var(--border); overflow: hidden; }
+.deck .mic-meter-fill { height: 100%; width: 0; background: var(--accent); }
+.deck .mic-result { margin: 0 12px; min-height: 28px; color: var(--text-2); font-size: var(--fs-sm); }
+.deck .mic-actions { display: flex; justify-content: flex-end; gap: 12px; padding: 4px 4px 0; }
+
+/* ---------- Tryby (TASK-66.4) ----------
+   naglowek w jednym wierszu: poziome zakladki (Tryby | Cele zapisu; pasek = pierwszy wiersz fokusu), po prawej przelacznik "Wlasne tryby" i "Nowy tryb";
+   kafle trybow 2 w rzedzie, sama informacja (klik/A = edytor); edytor w dwoch kolumnach bez przewijania. */
+.deck .modes-head { gap: 20px; }
+.deck .modes-head-actions { margin-left: auto; display: flex; align-items: center; gap: 22px; }
+.deck .modes-head .switch-inline { gap: 14px; }
+.deck .modes-head .switch-inline .label { font-size: var(--fs-md); color: var(--text); }
+.deck-tabs.is-h { display: flex; flex-direction: column; gap: 0; grid-template-columns: none; }
+.deck-tabs.is-h > .deck-panels { flex: 1; }
+.deck-tablist.is-h { flex-direction: row; gap: 8px; }
+.deck-tablist.is-h .deck-tab { min-height: var(--hit); padding: 0 28px; justify-content: center; text-align: center; }
+.deck .mode-tile { display: grid; gap: 8px; align-content: center; min-height: 124px; padding: 16px 22px; text-align: left; color: var(--text); font: inherit; cursor: pointer; }
+.deck .mode-tile:hover { background: var(--accent-fill-subtle); }
+.deck .mode-tile .mode-head { min-width: 0; }
+.deck .mode-tile .mode-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.deck .tile-out { font-size: var(--fs-md); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.deck .tile-meta { display: flex; align-items: center; gap: 14px; color: var(--text-2); font-size: var(--fs-sm); }
+.deck .chip.is-on { background: var(--accent-fill); border-color: var(--accent-border); color: var(--text); }
+.deck .badge-lg { font-size: var(--fs-sm); padding: 6px 16px; }
+
+.deck .mode-editor .editor-cols { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 28px; align-items: start; }
+.deck .editor-col .setting-row { flex-direction: column; align-items: stretch; gap: 6px; min-height: 0; padding: 10px 6px; }
+.deck .editor-col .setting-text { flex: none; }
+.deck .editor-col .textarea { resize: none; }
+.deck .editor-col .setting-text small:not(.field-error) { display: none; }
+.deck .editor-col .setting-field, .deck .editor-col .input-group.setting-field { width: 100%; }
+.deck .editor-col .setting-row[data-field="enhance"] { flex-direction: row; align-items: center; justify-content: space-between; padding: 8px 6px; }
+.deck .editor-col .setting-row[data-field="id"] { flex-direction: row; align-items: baseline; gap: 10px; padding: 6px 6px 0; border-top: 0; }
+.deck .editor-col .setting-row[data-field="id"] .setting-title { font-size: var(--fs-xs); font-weight: 400; color: var(--text-2); }
+.deck .id-print { font-size: var(--fs-xs); color: var(--text-2); overflow-wrap: anywhere; }
+.deck .icon-grid { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 8px; }
+.deck .icon-grid .icon-pick { min-width: 0; min-height: var(--hit); font-size: 26px; }
+.deck .icon-grid .icon-pick[aria-checked="true"] { background: var(--accent); border-color: var(--accent); }
+.deck .editor-live { display: flex; align-items: center; gap: 14px; padding: 10px 6px; border-top: .5px solid var(--border); }
+.deck .order-slot { display: flex; gap: 6px; margin-left: auto; }
+
+/* ---------- Start: dwie kolumny (TASK-66.1) ----------
+   lewa: zdanie, karta Nagrywaj w jednym wierszu, podpowiedz skrotu, blad jako osobna karta (miejsce na przyszly kafel "Dokoncz konfiguracje");
+   prawa: lista ostatnich na cala wysokosc (4 wiersze po 2 linie). Statystyk i wstepu pod zdaniem na Decku nie ma. */
+.deck .screen.screen-start { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); gap: 24px; align-content: stretch; }
+.deck .start-main { min-width: 0; min-height: 0; display: flex; flex-direction: column; gap: 14px; }
+.deck .hero { padding: 4px 4px 0; }
+.deck .start-main .recorder { display: block; padding: 14px 18px; }
+.deck .rec-row { display: flex; align-items: center; justify-content: space-between; gap: 14px; }
+.deck .rec-row .rec-head { flex: 1; min-width: 0; }
+.deck .rec-row .rec-head strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+.deck .rec-row .hero-actions { flex: none; flex-wrap: nowrap; gap: 10px; }
+.deck .rec-row .btn { padding: 0 18px; }
+.deck #rec-btn { min-height: 64px; padding: 0 28px; font-size: var(--fs-lg); }
+.deck #rec-btn svg { width: 28px; height: 28px; }
+.deck .rec-live { display: grid; gap: 12px; margin-top: 14px; padding-top: 14px; border-top: 1px dashed var(--border); }
+.deck .live-text { min-height: calc(3 * 1.5em); max-height: calc(4 * 1.5em); margin: 0; overflow: hidden; display: flex; flex-direction: column; justify-content: flex-end; }
+.deck .svc-hint { margin: 12px 0 0; }
+.deck .rec-caption { display: grid; gap: 8px; justify-items: start; padding: 0 4px; }
+.deck .rec-caption .shortcut-hint { font-size: var(--fs-sm); }
+.deck .start-error { border: 1px solid var(--danger); }
+.deck .start-error .err-text { margin: 0; color: var(--danger); font-size: var(--fs-md); }
+.deck .start-main .dev-row { margin-top: auto; }
+.deck .start-recent { min-width: 0; min-height: 0; display: flex; flex-direction: column; gap: 8px; }
+.deck .start-recent .section-head { flex: none; }
+.deck .start-recent .section-title { margin: 0; }
+.deck .start-recent .list { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.deck .start-recent .list > li { flex: 1 1 0; min-height: 0; display: flex; }
+.deck .start-recent .list > li > .empty { margin: auto; }
+.deck .start-recent .row { flex: 1; height: auto; min-height: 0; padding: 10px 18px; align-items: center; }
+.deck .start-recent .row-main { align-self: center; }
+.deck .start-recent .row-title { font-size: var(--fs-md); font-weight: 500; line-height: 28px; white-space: normal; overflow: hidden; text-overflow: ellipsis;
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; max-height: 56px; }
+
+/* ---------- Historia: lista stronicowana + podgląd (TASK-66.3) ----------
+   nagłówek w jednym wierszu (tytuł + licznik | pole szukania 460 px), wiersz = 3 linie tekstu bez podpisu i godziny,
+   lista : podgląd = 1 : 1,5, metadane w podglądzie jako jedna linia mono, przyciski w jednym rzędzie z koszem po prawej. */
+.deck .screen.hist { height: auto; min-height: 0; display: grid; grid-template-rows: auto minmax(0, 1fr); gap: 14px; }
+.deck .hist-header { gap: 24px; }
+.deck .hist-header .header-left { flex: 1; }
+.deck .hist-search-wrap { flex: none; width: 460px; }
+.deck .hist-grid { grid-template-columns: minmax(0, 1fr) minmax(0, 1.5fr); }
+.deck .hist-scroll { overflow: hidden; }
+.deck .hist-foot { display: none; }
+.deck .hist-pane > .deck-pager { margin: 0; padding: 8px 10px; border-top: .5px solid var(--border); }
+.deck .hrow { align-items: center; padding: 11px 16px; }
+.deck .hrow[aria-selected="true"] { box-shadow: inset 0 0 0 2px var(--accent); }   /* zaznaczony wiersz: pełna ramka, nie pasek z boku */
+.deck .hrow-text { height: auto; max-height: 78px; line-height: 26px; -webkit-line-clamp: 3; }
+.deck .hist-head { padding: 0 16px 8px; font-size: var(--fs-sm); }
+.deck .hist-detail { overflow: hidden; display: flex; flex-direction: column; gap: 12px; }
+.deck .hist-detail > * { flex: none; }
+.deck .hist-detail > .deck-text { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 10px; }
+.deck .deck-text-frame { flex: none; padding: 12px 16px; background: var(--surface-window); border: .5px solid var(--border); border-radius: var(--r-control); }
+.deck .deck-text-frame > .hist-text { padding: 0; border: 0; border-radius: 0; background: none; max-height: none; overflow: hidden; font-size: 20px; line-height: 30px; }
+.deck .deck-text > .deck-pager { margin-top: 0; }
+.deck .hist-meta-line { margin: 0; font: 400 var(--fs-sm) var(--font-mono); color: var(--text-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.deck .hist-actions { flex-wrap: nowrap; }
+.deck .hist-del { margin-left: auto; width: var(--hit); padding: 0; }
+.deck .hist-del .hist-del-label { display: none; }
+.deck .hist-del.is-armed { width: auto; padding: 0 18px; border-color: var(--danger); background: var(--surface-card); font-weight: 700; }
+.deck .hist-del.is-armed .hist-del-label { display: inline; }
+.deck-page-label { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; text-align: center; }
+.deck .hist-pane > .deck-pager .btn { min-width: 128px; padding: 0 14px; }
+.deck .hist-pane > .deck-pager .deck-page-label { font-size: 15px; }
+.deck .hist-pane > .deck-pager .btn, .deck-pager-sm .btn { min-width: 0; padding: 0 14px; }
+.deck .hist-pane .deck-page-label, .deck-pager-sm .deck-page-label { font: 500 var(--fs-sm) var(--font-body); }
+
+/* ---------- pad (TASK-65.6, js/padnav.js) ---------- */
+/* fokus (TASK-66.7): obrys 4 px w kolorze fokusu Taśmy, 2 px na zewnątrz elementu, bez poświaty; w oknach przycinających (strona Deck.paged,
+   lista Historii, rama tekstu, zakładki, okno listy wyboru) obrys leży w środku (-4 px), żeby go nie ucinały. outline, nie border, więc układ się
+   nie przesuwa. .padnav na <html> = ostatnio pad/klawiatura (programowy focus() też widać). */
+:root.deck :focus-visible, :root.deck.padnav :focus { outline: 4px solid var(--focus-ring); outline-offset: 2px; box-shadow: none; }
+:root.deck .deck-view :focus-visible, :root.deck.padnav .deck-view :focus, :root.deck .hist-scroll :focus-visible, :root.deck.padnav .hist-scroll :focus,
+:root.deck .deck-text-frame :focus-visible, :root.deck.padnav .deck-text-frame :focus, :root.deck .deck-tabpanel :focus-visible, :root.deck.padnav .deck-tabpanel :focus,
+:root.deck .pad-picker :focus-visible, :root.deck.padnav .pad-picker :focus { outline-offset: -4px; }
+:root.deck .btn-primary:focus-visible, :root.deck.padnav .btn-primary:focus,
+:root.deck [aria-selected="true"]:focus-visible, :root.deck.padnav [aria-selected="true"]:focus,
+:root.deck [aria-checked="true"]:focus-visible, :root.deck.padnav [aria-checked="true"]:focus { outline-color: var(--on-amber); }
+:root.deck .hrow:focus, :root.deck .row:focus, :root.deck .segmented button:focus { border-radius: 0; }
+:root.deck .pad-editing, :root.deck.padnav .pad-editing:focus { outline: 4px solid var(--accent); outline-offset: -4px; box-shadow: inset 0 -4px 0 var(--accent); background: var(--accent-fill-subtle); }
+
+/* legendy przycisków na dole okna już nie ma (konstytucja UI Decka §2a pkt 3a): skróty są w ściągawce (css/sciagawka.css, ≡ przytrzymane) */
+.deck .nav-badge.pad-key { min-width: 30px; height: 24px; font-size: 13px; border-radius: 6px; }
+
+/* własna lista wyboru zamiast natywnego <select>: okienko pośrodku na przyciemnionym tle, pozycje 64 px, zaznaczenie znacznikiem ✓
+   (bez paska z boku); fokus = obrys wewnątrz pozycji (TASK-66.7) */
+.pad-picker-wrap { position: fixed; inset: 0; z-index: 29; display: flex; align-items: center; justify-content: center; background: rgba(20, 17, 14, .55); }
+.pad-picker { display: grid; gap: 4px; padding: 10px; min-width: 420px; max-width: calc(100vw - 96px); max-height: calc(100vh - 32px); overflow: hidden;
+  background: var(--surface-card); border: 1px solid var(--accent-border); border-radius: var(--r-card); box-shadow: 0 10px 30px rgba(0, 0, 0, .3); }
+.pad-picker.is-cols { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.pad-option { display: flex; align-items: center; gap: 12px; min-height: 64px; padding: 0 20px; border: 0; border-radius: var(--r-control); background: transparent; color: var(--text);
+  text-align: left; white-space: nowrap; font: 500 var(--fs-md) var(--font-body); cursor: pointer; }
+.pad-option::before { content: ''; width: 22px; flex: none; text-align: center; }
+.pad-option:hover { background: var(--accent-fill-subtle); }
+.pad-option[aria-selected="true"] { background: var(--accent-fill); font-weight: 700; }
+.pad-option[aria-selected="true"]::before { content: '✓'; color: var(--accent-text); }

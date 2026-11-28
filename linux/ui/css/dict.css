@@ -1,0 +1,57 @@
+/* Slownik i zamiany (TASK-59.9, js/dict.js): jedna lista z odznaka rodzaju, wiersz pol dodawania na gorze, slowa wypelniajace pod lista.
+   Tylko tokeny z tokens.css; rozmiary Decka (cele >= 48 px) dziedziczone z :root.deck. */
+.dict { display: grid; gap: 16px; min-width: 0; }
+.dict-sec { display: grid; gap: 12px; min-width: 0; align-content: start; }
+.dict-warn { display: flex; align-items: center; gap: 14px; padding: 12px 18px; border: 1px solid var(--accent-border); background: var(--accent-fill); }
+.dict-warn svg { width: 26px; height: 26px; flex: none; color: var(--accent-text); }
+.dict-warn p { margin: 0; flex: 1; min-width: 0; font-size: var(--fs-sm); }
+.dict-tools { display: flex; align-items: center; gap: 16px; }
+.dict-tools .input-wrap { flex: 1; min-width: 0; }
+.dict-count { flex: none; font: 400 var(--fs-sm) var(--font-mono); white-space: nowrap; }
+.dict-fields { display: flex; align-items: center; gap: 12px; min-width: 0; }
+.dict-fields .dict-input { width: auto; flex: 1 1 0; min-width: 0; }
+.dict-fields .btn { flex: none; }
+.dict-arrow { flex: none; color: var(--text-2); }
+.dict-add, .dict-edit { padding: 10px 12px; }
+.dict-add .field-error, .dict-edit .field-error { display: block; margin: 6px 4px 0; }
+.dict-edit { display: grid; gap: 8px; background: var(--accent-fill-subtle); }
+.dict-edit-actions { display: flex; flex-wrap: wrap; gap: 10px; justify-content: flex-end; }
+.dict-row { display: flex; align-items: center; }
+.dict-main { flex: 1; min-width: 0; }
+.dict-row .icon-btn { flex: none; margin-right: 6px; }
+.dict-row .icon-btn svg { width: 22px; height: 22px; }
+.dict-text { flex: 1; min-width: 0; display: flex; align-items: baseline; gap: 10px; overflow: hidden; }
+.dict-from, .dict-to { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dict-from { font-weight: 500; }
+.dict-kind { flex: none; min-width: 74px; justify-content: center; }
+.dict-kind.is-repl { background: var(--accent-fill); border-color: var(--accent-border); color: var(--text); }
+.dict-sub { margin: 4px 0 0; }
+.dict-sub-hint { margin: -6px 0 0; font-size: var(--fs-sm); }
+.dict-chips { display: flex; flex-wrap: wrap; gap: 8px; padding: 12px; }
+.dict-chips > li { border-top: 0; }
+.dict-chip { display: inline-flex; align-items: center; gap: 8px; border-radius: var(--r-pill); }
+.dict-chip svg { width: 16px; height: 16px; flex: none; color: var(--text-2); }
+.dict-chips-empty { flex-basis: 100%; }
+.dict-chips-empty .empty { padding: 4px 6px; text-align: left; }
+
+/* klawiatura ekranowa zaslania dol okna: edytowane pole (data-zone) zostaje na gorze, reszta ekranu chowa sie do konca edycji (js/dict.js) */
+.dict[data-typing] > .dict-warn { display: none; }
+.dict[data-typing="add"] .dict-tools, .dict[data-typing="add"] .dict-list > li:not(.dict-add), .dict[data-typing="add"] .dict-sec-fill { display: none; }
+.dict[data-typing="search"] .dict-list > .dict-add, .dict[data-typing="search"] .dict-sec-fill { display: none; }
+.dict[data-typing="row"] .dict-tools, .dict[data-typing="row"] .dict-list > li:not(.dict-edit), .dict[data-typing="row"] .dict-sec-fill { display: none; }
+.dict[data-typing="fill"] .dict-sec-main, .dict[data-typing="fill"] .dict-chips, .dict[data-typing="fill"] .dict-sub-hint { display: none; }
+.feature-gate.dict-typing > .feature-head { display: none; }
+
+/* Deck: wieksze cele i czcionka wierszy */
+.deck .dict-row .dict-text, .deck .dict-from, .deck .dict-to { font-size: var(--fs-md); }
+.deck .dict-kind { font-size: 14px; min-width: 84px; }
+.deck .dict-fields .btn { min-height: var(--hit); }
+.deck .dict-chip { min-height: var(--hit-sm); padding: 0 18px; font-size: var(--fs-md); }
+.deck .dict-sub { margin-top: 2px; }
+
+@media (max-width: 900px) {
+  .dict-fields { flex-wrap: wrap; }
+  .dict-fields .dict-input { flex-basis: 100%; }
+  .dict-arrow { display: none; }
+  .dict-warn { flex-wrap: wrap; }
+}

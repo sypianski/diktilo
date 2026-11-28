@@ -1,0 +1,196 @@
+# Przykładowa konfiguracja Diktilo dla Linuksa / Steam Decka (TASK-43; pola z TASK-47–50).
+#
+# Skopiuj do ~/.config/diktilo/config.toml (albo wskaż ścieżkę w $DIKTILO_CONFIG):
+#   mkdir -p ~/.config/diktilo && cp docs/config.example.toml ~/.config/diktilo/config.toml
+# Każde pole jest opcjonalne — brakujące dostają wartości domyślne
+# (podgląd skutecznej konfiguracji: `diktilo run --print-config`).
+# NIE commituj pliku z prawdziwym kluczem API.
+# Klucz API jest związany z adresem (speaches_api_key ↔ speaches_url, llm_api_key ↔
+# llm_endpoint): po zmianie adresu w oknie trzeba wpisać klucz ponownie, a klucza nie da
+# się zapisać z okna dla http:// do hosta spoza localhost/tailnetu (użyj https).
+
+# --- Transkrypcja (speaches, Whisper) ---------------------------------------
+# Serwer speaches (przez Tailscale). Realtime: ws://…/v1/realtime, fallback batch:
+# …/v1/audio/transcriptions — oba wyprowadzane z tego adresu.
+speaches_url = "http://100.64.0.10:8000"
+# Opcjonalny klucz API speaches (Bearer w WS i batch); domyślnie brak.
+# speaches_api_key = "WSTAW-KLUCZ"
+model = "Systran/faster-whisper-small"
+# Język dyktowania ("pl", "en", …); usuń linię albo wpisz "auto" = autodetekcja.
+language = "pl"
+
+# --- Silnik lokalny (whisper.cpp, TASK-48) -------------------------------------
+# "speaches" (serwer powyżej, domyślnie) | "local" (lokalny whisper-server, na Decku GPU).
+engine = "speaches"   # "speaches" | "local" | "auto" (speaches, a gdy nieosiągalny — lokalny)
+# Binarka whisper-server: nazwa bez „/” (szukana w PATH) albo ścieżka /… lub ~/… (bez „..”);
+# brak pliku → szukana w PATH. Pole CHRONIONE: okno go nie zmienia (wskazuje program do
+# uruchomienia) — zmieniaj tylko tutaj, ręcznie.
+# local_server_path = "/home/linuxbrew/.linuxbrew/bin/whisper-server"
+# Model whisper.cpp (ggml-*.bin; ścieżka /… lub ~/…, bez „..”).
+# Pusty / ta stara ścieżka = model domyślny ze wspólnego cache Hugging Face
+# (HF_HUB_CACHE > HF_HOME/hub > ~/.cache/huggingface/hub; TASK-84, PC-012). Starą ścieżkę
+# Diktilo jednorazowo przenosi do cache. Pobranie: `hf download ggerganov/whisper.cpp
+# ggml-large-v3-turbo-q5_0.bin --revision 5359861c739e955e79d9a303bcbc70fb988958b1`.
+# Inna wartość = własny plik .bin, używany wprost.
+# local_model = "~/.local/share/diktilo/ggml-large-v3-turbo-q5_0.bin"
+# Wątki whisper-server (-t).
+# local_threads = 6
+# Port lokalnego serwera: 1024–65535, NIE 8177 (port starej usługi Python na Decku).
+# local_port = 18080
+# Po tylu sekundach bezczynności serwer jest zamykany (następne nagranie go uruchomi).
+# local_idle_secs = 300
+# Bramka ciszy: szczyt próbki (skala 32767) poniżej = cisza, bez zapytania;
+# 0 = tylko odrzucanie nagrań krótszych niż 0,5 s.
+# silence_peak = 600
+# Rozpoznawanie zdalne large-v3 (Mac przez usługę korekto) jako PIERWSZY wybór; plik JSON z
+# `url`, `token`, `transkrypcja` (ten sam co dla klienta Python). Brak sieci/błąd = silnik wyżej,
+# ponowna próba po 60 s. Pole chronione (nie z okna).
+# korekto_file = "~/.config/diktilo/korekto.json"
+
+# --- Nagrywanie --------------------------------------------------------------
+# Ile ms od początku nagrania ucinamy fizycznie: pstryknięcie (~22 ms, pełna skala) przy starcie
+# narzędzia audio i początek dźwięku „start”. Początek mowy zostaje (pierwsze słowo po ~0,3 s).
+# 0–1000.
+# lead_trim_ms = 120
+# Urządzenie wejściowe (nazwa węzła PipeWire z `pw-record --list-targets` /
+# `pw-cli ls Node`); zakomentowane = domyślny mikrofon systemu.
+# Dozwolone (lista dozwolonych, `config::is_safe_audio_device`): nazwa węzła ze znaków
+# A–Z a–z 0–9 . _ @ + - albo urządzenie ALSA z prefiksem hw/plughw/default/sysdefault/
+# front/rear/center_lfe/side/surround40/51/71/iec958/dsnoop/pulse/pipewire/usbstream,
+# np. "hw:CARD=PCH,DEV=0". Wtyczki ALSA tee/file/shm/plug/… są odrzucane — w `arecord -D`
+# zapisują pliki albo uruchamiają polecenia (`tee:null,|polecenie,raw`).
+# audio_device = "alsa_input.pci-0000_04_00.5-platform-acp5x_mach.0.HiFi__hw_acp5x_0__source"
+
+# --- Skrót push-to-talk -------------------------------------------------------
+# "F9", "Ctrl+Alt+Space", "Super+D", "RightCtrl", "KEY_F9"…
+hotkey = "F9"
+# "push_to_talk" (trzymaj = nagrywaj) | "toggle" (naciśnij = start/stop)
+# Przy hotkey_backend = "pad" i "push_to_talk" tryb ustala przyciski.json per aplikacja (sekcja "tryb",
+# TASK-88): wbudowanie View + ≡ = przełącznik (także w Konsole i Herdr, od 0.2.48), "trzymaj" tylko z pliku. "toggle" = wszędzie przełącznik.
+hotkey_mode = "push_to_talk"
+# "auto" (portal GlobalShortcuts → evdev) | "portal" | "evdev" (wymaga grupy input)
+# | "pad" (DualSense / kontroler Decka, tylko jawnie; wtedy `hotkey` jest ignorowany)
+hotkey_backend = "auto"
+# Plik przycisków pada dla hotkey_backend = "pad" (format starego klienta z Decka:
+# {"domyslnie": [...], "aplikacje": {"konsole": ["BTN_NORTH"]}}); zakomentowane =
+# ~/.config/diktilo/przyciski.json (brak pliku → wbudowane L3+R3). Ścieżka /… lub ~/….
+# pad_buttons_file = "~/.config/diktilo/przyciski.json"
+# Przykład na Decku (okno Diktilo w trybie gry obsługuje się padem — przy jego fokusie usługa nie nagrywa
+# z pada, nagrywa się przyciskiem Nagrywaj w oknie; klasa okna = "diktilo-okno"):
+# {"domyslnie": ["BTN_SELECT", "BTN_START"],
+#  "aplikacje": {"diktilo-okno": [], "mpv": []}}
+# Długość odcinka [s] (TASK-70, ciągły bufor): po niej odcinek idzie do rozpoznania i jest
+# wklejany, a nagrywanie trwa dalej bez luki; w historii odcinki mają wspólne "utterance".
+hotkey_max_recording_secs = 120
+# Bezpiecznik całej wypowiedzi [s] (gdy zginie puszczenie klawisza): ~15 s przed końcem
+# sygnał ostrzegawczy, stop z limitu ma inny dźwięk niż zwykły. Równy hotkey_max_recording_secs
+# = dawne zachowanie (bez ciągłego bufora).
+hotkey_max_total_secs = 1800
+# Odporność na drgania styku [ms].
+hotkey_debounce_ms = 30
+# Ostatnie nagrania jako WAV obok historia.jsonl (~/.local/share/diktilo/nagrania/<id>.wav, 0600),
+# do ponownego rozpoznania: `diktilo retranscribe <id>`. 0 = nie zapisuj. Rotacja po liczbie i MB.
+recordings_keep = 10
+recordings_max_mb = 60
+
+# --- Poprawka tekstu przez LLM (OpenAI-compatible) ---------------------------
+# Pusty llm_endpoint = bez LLM (wklejany jest tekst po łańcuchu mechanicznym).
+llm_endpoint = "https://openrouter.ai/api/v1"
+llm_model = "google/gemini-2.5-flash-lite"
+# Klucz API — wpisz własny (albo zostaw zakomentowane dla serwera bez autoryzacji).
+# llm_api_key = "sk-or-v1-WSTAW-SWOJ-KLUCZ"
+# Spekulatywne zapytania LLM w trakcie mówienia (szybszy wynik po puszczeniu skrótu).
+prewarm_enabled = true
+# Własny prompt systemowy; zakomentowane = wbudowany.
+# llm_system_prompt = "Popraw interpunkcję i literówki, nie zmieniaj treści."
+
+# --- Łańcuch mechaniczny (przed LLM) ------------------------------------------
+# Podział na akapity.
+text_formatting = true
+# Słownik zamian: [["warianty, oddzielone przecinkami", "zamiennik"], …]
+replacements = [
+    ["diktilo, dyktilo", "Diktilo"],
+    ["steam dek", "Steam Deck"],
+]
+# Słownik nazw własnych: POPRAWNE zapisy (kolejność = ważność). Początek listy jedzie jako prompt
+# transkrypcji batch (limit ok. 224 tokenów Whispera), cała lista do promptu systemowego LLM, który
+# poprawia fonetycznie bliskie warianty. Inaczej niż `replacements` nie wymaga znania błędnych zapisów.
+vocabulary = ["Herdr", "KOReader", "Steam Deck"]
+# Opcjonalny plik z terminami (jeden na linię, # = komentarz; format dawnego slownik.txt),
+# scalany z `vocabulary` bez duplikatów. Zakomentowane = tylko lista powyżej.
+# vocabulary_file = "~/.config/diktilo/slownik.txt"
+
+# Most dla aplikacji (Ludilo, Spektilo): demon zapisuje stan i wynik dyktowania w
+# <katalog>/stato.json i czyta polecenia z kolejki <katalog>/ctl ("start|toggle <wpisz|plik>",
+# "stop", "cancel"; cel "plik" = tekst nie jest wpisywany, tylko oddawany aplikacji).
+# Katalog starego klienta Python na Decku to ~/.local/state/diktilo — włącz dopiero po
+# wyłączeniu diktilo-deck.service. Zakomentowane = most wyłączony. Pole tylko ręcznie.
+# app_bridge_dir = "~/.local/state/diktilo"
+# Fidbek głosowy (TASK-64): przytrzymanie L4+R4 (Deck, TASK-88; zwykły pad: L2+R2+View+Menu, 8BitDo w przyciski.json: C+Z) przez 0,5 s robi zrzut
+# ekranu i zaczyna nagranie uwagi, kolejne przytrzymanie ją wysyła jako prośbę do <fidbek_root>/.spektilo/
+# (folder Syncthinga biblioteki wideo; serwer zamienia ją w tiket). W oknach mpv demon tylko wysyła
+# skrót ctrl+alt+f. Przyciski, sluga aplikacji i skróty: sekcja "fidbek" w przyciski.json.
+# Domyślnie wyłączony. Pola tylko ręcznie.
+# fidbek = true
+# fidbek_root = "~/video/YouTube"
+# Fidbek z oknem: skrót nie nagrywa na przytrzymanie, tylko robi zrzut i otwiera okno z polem
+# tekstowym (pisanie albo dyktowanie przyciskiem Nagrywaj, przełącznik „załącz zrzut”, Wyślij).
+# Wymaga fidbek = true. fidbek_okno_cmd to polecenie otwierające okno (argv bez powłoki; brak =
+# "diktilo-okno"); na Decku w trybie gry: skrót non-Steam „Diktilo”. Pola tylko ręcznie.
+# fidbek_okno = true
+# Zrzut ekranu przy fidbeku głosowym (bez okna). false = uwaga idzie bez zrzutu, tiket powstaje tak samo. Domyślnie true;
+# w oknie fidbeku decyduje przełącznik „załącz zrzut”. Pole tylko ręcznie.
+# fidbek_zrzut = false
+# Tryb „przełącznik” (TASK-79): stuk skrótu fidbeku (Deck: L4+R4) = start/koniec nagrania uwagi (mały pasek u góry), przytrzymanie 0,7 s =
+# przegląd propozycji tiketów w nakładce demona (bez okna i bez Steama): R5 dalej, L5 zaznacz, przytrzymany R5 zatwierdza, przytrzymany L5 odrzuca.
+# Wymaga fidbek = true; fidbek_okno nie jest potrzebne.
+# fidbek_przelacznik = true
+# fidbek_okno_cmd = "steam steam://rungameid/18061612346266091520"
+# Aplikacja Tikety (TASK-86/87): w trybie przełącznika (fidbek_przelacznik = true) stuk skrótu fidbeku zaczyna/kończy nagranie,
+# a przytrzymanie 0,7 s uruchamia to polecenie (argv bez powłoki; skrót non-Steam „Tikety” w bibliotece Steama) zamiast przeglądu
+# w nakładce. Komunikat po uwadze podpowiada to przytrzymanie. Pole tylko ręcznie.
+# fidbek_tikety_cmd = "steam steam://rungameid/11557812656345710592"
+# Fidbek przez HTTPS po tailnecie (TASK-86.6): prośby fidbek* idą jednym wywołaniem do serwera (tiket w kilka sekund),
+# a pliki w Syncthingu (fidbek_root) zostają zapasem, gdy brak sieci. Token Decka leży w osobnym pliku 0600
+# (chmod 600), nie w tym configu; obejmuje tylko fidbek*, żadnych kluczy modeli na urządzeniu. Pola tylko ręcznie.
+# fidbek_http_url = "https://vps.example.ts.net/api/prosba"
+# fidbek_token_file = "~/.config/diktilo/fidbek-token"
+# Wypełniacze usuwane z transkryptu; zakomentowane = lista domyślna.
+# filler_words = ["um", "uh", "eee", "yyy"]
+
+# --- Wklejanie -----------------------------------------------------------------
+# Tekst zawsze trafia najpierw do schowka, potem:
+# "type" (wpisanie przez wtype/ydotool/xdotool; działa też w terminalach — \n to Enter)
+# | "ctrl_v" (symulacja skrótu wklejania) | "clipboard_only" (tylko schowek)
+# | "xdotool_gamescope" (Deck w trybie Gaming: xdotool type na Xwaylanda z fokusem,
+#   :0 = Steam, :1 = aplikacja; okna z DIKTILO_NO_TYPE, domyślnie mpv, są pomijane)
+paste_mode = "type"
+# Dla "ctrl_v": "ctrl_v" | "ctrl_shift_v" (terminale).
+paste_shortcut = "ctrl_v"
+
+# --- Sygnalizacja ----------------------------------------------------------------
+# "notify" (powiadomienia, domyślnie) | "beep" (melodie: start = dwa tony w górę, koniec
+# nagrywania = w dół, gotowe = krótki + wysoki, błąd = dwa niskie) | "both".
+# Na Decku w trybie Gaming: "beep" albo "both", najlepiej z overlay = true.
+feedback = "notify"
+# Kolorowy znak stanu w rogu ekranu (pod gamescope; czerwony = nagrywanie, pomarańczowy =
+# rozpoznawanie, zielony = gotowe, fioletowy = błąd). Domyślnie wyłączony.
+overlay = false
+# W Konsole z Herdrem pigułka siada na polu tekstowym Claude Code (pane z fokusem) zamiast
+# u góry ekranu. Układ Herdra jedzie z VPS jednym `ssh` (BatchMode, limit 2 s), więc host musi
+# mieć klucz bez hasła; brak odpowiedzi = zwykła pigułka u góry.
+# overlay_herdr_host = "myvps"
+# Przesunięcie chromu Herdra [kolumny, rzędy] (panel boczny, pasek) — domyślnie z różnicy
+# między siatką terminala a obszarem pane'ów; ustaw, gdy pigułka ląduje obok pola.
+# overlay_herdr_chrome = [37, 1]
+# Korekta lewego górnego rogu siatki terminala względem okna, w pikselach [x, y].
+# overlay_grid_origin = [0, 0]
+# Ile milisekund nakładka czeka po zmapowaniu okna, zanim narysuje pierwszą klatkę (domyślnie 300,
+# max 1000). To najwcześniejszy moment jej pojawienia się po wciśnięciu skrótu — Herdr odpowiada
+# szybciej (~100–200 ms). Za mało: pierwsza klatka ginie i nakładki nie widać.
+# overlay_map_settle_ms = 300
+# Na czas dyktowania: odtwarzacze MPRIS (mpv, przeglądarka) dostają pauzę i po nagraniu
+# wznowienie — tylko te, które zatrzymał Diktilo; pozostałe strumienie (gry) są wyciszane.
+pause_media = false
+# Do ilu procent ściszać strumienie bez MPRIS (gry): 0 = wyciszenie, np. 15 = ściszenie.
+duck_percent = 0

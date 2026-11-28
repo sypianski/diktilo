@@ -1,0 +1,416 @@
+//! TASK-47: zdarzenia i komendy API dla GUI na mockach (skrót `MockHotkey`, fałszywe
+//! narzędzie audio, mock speaches WS, fałszywe `wl-copy`/`wtype`).
+
+mod common;
+
+use std::collections::HashMap;
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::Duration;
+
+use common::wait_until;
+use common::ws::{Script, SpeachesMock};
+use diktilo_core::api::{rms, Core, CorePaths, Event, RecordingState, LEVEL_WINDOW_SAMPLES};
+use diktilo_core::app::{App, AppDeps, AudioSource, MockNotifier};
+use diktilo_core::audio::CaptureCommand;
+use diktilo_core::config::Config;
+use diktilo_core::enhance::{Enhancer, ManualClock};
+use diktilo_core::error::CommandError;
+use diktilo_core::history::HistorySource;
+use diktilo_core::hotkey::{MockHotkey, MockInjector};
+use diktilo_core::paste::{PasteMode, PasteShortcut, Paster};
+use diktilo_core::realtime::RealtimeConfig;
+use tokio::sync::{broadcast, oneshot};
+
+/// 0,2 s audio = 4 okna poziomu po 50 ms.
+const N: usize = 4_800;
+const LIVE: &str = "Zażółć gęślą jaźń — test zdarzeń";
+const SECRET: &str = "tajny-klucz-speaches-123";
+
+fn sample(i: usize) -> i16 {
+    ((i % 200) as i16 - 100) * 50
+}
+
+struct Dir(PathBuf);
+
+impl Dir {
+    fn new(tag: &str) -> Self {
+        let d = std::env::temp_dir().join(format!("diktilo-api-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("bin")).unwrap();
+        for name in ["wl-copy", "wtype"] {
+            let p = d.join("bin").join(name);
+            // zapis wywołań do paste.log: test celu „plik” sprawdza, że nic nie trafiło do okna
+            let log = d.join("paste.log");
+            std::fs::write(
+                &p,
+                format!("#!/bin/sh\necho \"$@\" >> '{0}'\ncat >> '{0}'\nexit 0\n", log.display()),
+            )
+            .unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        Dir(d)
+    }
+
+    fn audio(&self) -> AudioSource {
+        let pcm = self.0.join("pcm.raw");
+        let bytes: Vec<u8> = (0..N).flat_map(|i| sample(i).to_le_bytes()).collect();
+        std::fs::write(&pcm, bytes).unwrap();
+        AudioSource::Command {
+            cmd: CaptureCommand {
+                program: "sh".into(),
+                args: vec![
+                    "-c".into(),
+                    format!("cat '{}'; exec sleep 30", pcm.display()),
+                ],
+                rate: 24_000,
+                channels: 1,
+            },
+            chunk_ms: 40,
+        }
+    }
+}
+
+struct Harness {
+    inj: MockInjector,
+    core: Arc<Core>,
+    rx: broadcast::Receiver<Event>,
+    dir: Dir,
+    stop: Option<oneshot::Sender<()>>,
+    task: tokio::task::JoinHandle<diktilo_core::error::Result<()>>,
+}
+
+fn start(tag: &str, speaches: &str, attach: bool) -> Harness {
+    let dir = Dir::new(tag);
+    let cfg = Config {
+        speaches_url: speaches.into(),
+        speaches_api_key: Some(SECRET.into()),
+        hotkey: "F9".into(),
+        hotkey_debounce_ms: 0,
+        language: Some("pl".into()),
+        ..Config::default()
+    };
+    let clock = ManualClock::new();
+    let enhancer = Enhancer::with_clock(&cfg, Arc::new(clock.clone())).unwrap();
+    let mut realtime = RealtimeConfig::new(cfg.speaches_url.clone(), cfg.model.clone());
+    realtime.language = cfg.language.clone();
+    realtime.api_key = cfg.speaches_api_key.clone();
+    realtime.connect_timeout = Duration::from_secs(5);
+    realtime.finish_timeout = Duration::from_secs(5);
+    realtime.batch_timeout = Duration::from_secs(5);
+    let env: HashMap<String, String> = [("XDG_SESSION_TYPE".to_string(), "wayland".to_string())]
+        .into_iter()
+        .collect();
+    let (hotkey, inj) = MockHotkey::new();
+    let deps = AppDeps {
+        hotkey: Box::new(hotkey),
+        audio: dir.audio(),
+        realtime,
+        enhancer,
+        paster: Paster::new(
+            PasteMode::Type,
+            PasteShortcut::CtrlV,
+            env,
+            vec![dir.0.join("bin")],
+        ),
+        notifier: Arc::new(MockNotifier::new()),
+        clock: Arc::new(clock),
+        poll_interval: Duration::from_millis(10),
+        max_pending: 3,
+        rescue_dir: Some(dir.0.join("rescue")),
+        shutdown_grace: Duration::from_secs(5),
+        reports: None,
+        config: cfg,
+    };
+    let core = Arc::new(Core::new(CorePaths::in_dir(dir.0.join("cfg"))));
+    let rx = core.subscribe();
+    let app = App::new(deps);
+    let app = if attach {
+        core.attach(app)
+    } else {
+        app.with_events(core.event_sender())
+    };
+    let (stop, stop_rx) = oneshot::channel::<()>();
+    let task = tokio::spawn(app.run(async {
+        let _ = stop_rx.await;
+    }));
+    Harness {
+        inj,
+        core,
+        rx,
+        dir,
+        stop: Some(stop),
+        task,
+    }
+}
+
+impl Harness {
+    /// Zbiera zdarzenia aż do (włącznie) pierwszego spełniającego `until`.
+    async fn collect_until(&mut self, until: impl Fn(&Event) -> bool) -> Vec<Event> {
+        let mut out = Vec::new();
+        loop {
+            let e = tokio::time::timeout(Duration::from_secs(10), self.rx.recv())
+                .await
+                .unwrap_or_else(|_| panic!("brak zdarzenia; dotąd: {out:?}"))
+                .expect("kanał zdarzeń");
+            let stop = until(&e);
+            out.push(e);
+            if stop {
+                return out;
+            }
+        }
+    }
+
+    async fn shutdown(mut self) {
+        self.stop.take().unwrap().send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), self.task)
+            .await
+            .expect("demon nie zakończył się")
+            .unwrap()
+            .expect("demon zwrócił błąd");
+        let _ = std::fs::remove_dir_all(&self.dir.0);
+    }
+}
+
+fn is_state(e: &Event, s: RecordingState) -> bool {
+    matches!(e, Event::State { state } if *state == s)
+}
+
+fn pos(events: &[Event], f: impl Fn(&Event) -> bool) -> usize {
+    events
+        .iter()
+        .position(f)
+        .unwrap_or_else(|| panic!("brak zdarzenia w {events:?}"))
+}
+
+/// Kolejność zdarzeń pełnego nagrania, poziom RMS, tekst na żywo, wynik; brak klucza API
+/// w serializacji zdarzeń.
+#[tokio::test]
+async fn events_order_rms_live_and_result() {
+    let speaches = SpeachesMock::spawn(vec![Script {
+        live: Some((N, LIVE.into())),
+        final_text: String::new(),
+    }])
+    .await;
+    let mut h = start("order", &speaches.base, false);
+    h.inj.press().await;
+    let s = speaches.samples.clone();
+    wait_until("audio u serwera", || s.load(Ordering::SeqCst) >= N).await;
+    let mut events = h
+        .collect_until(|e| matches!(e, Event::LiveText { .. }))
+        .await;
+    h.inj.release().await;
+    events.extend(h.collect_until(|e| is_state(e, RecordingState::Done)).await);
+
+    // kolejność: Recording → poziomy → Processing → Result → Done
+    assert!(
+        is_state(&events[0], RecordingState::Recording),
+        "{events:?}"
+    );
+    let processing = pos(&events, |e| is_state(e, RecordingState::Processing));
+    let result = pos(&events, |e| matches!(e, Event::Result { .. }));
+    let done = pos(&events, |e| is_state(e, RecordingState::Done));
+    let live = pos(
+        &events,
+        |e| matches!(e, Event::LiveText { text } if text == LIVE),
+    );
+    assert!(
+        live < result && processing < result && result < done,
+        "{events:?}"
+    );
+
+    // RMS: dokładnie N / 1200 pomiarów, wartość = RMS okna znanego sygnału
+    let levels: Vec<f32> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Level { rms } => Some(*rms),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(levels.len(), N / LEVEL_WINDOW_SAMPLES, "{levels:?}");
+    let first_level = pos(&events, |e| matches!(e, Event::Level { .. }));
+    assert!(first_level > 0 && first_level < processing);
+    for (k, v) in levels.iter().enumerate() {
+        let window: Vec<i16> = (k * LEVEL_WINDOW_SAMPLES..(k + 1) * LEVEL_WINDOW_SAMPLES)
+            .map(sample)
+            .collect();
+        assert!((v - rms(&window)).abs() < 1e-4, "okno {k}: {v}");
+        assert!(*v > 0.0 && *v <= 1.0);
+    }
+
+    match &events[result] {
+        Event::Result {
+            raw_text,
+            text,
+            source,
+            duration_secs,
+            language,
+            time,
+            ..
+        } => {
+            assert_eq!(raw_text, LIVE);
+            assert_eq!(text, &format!("{LIVE}.")); // bez LLM: łańcuch nic nie zmienia, dopisywana jest tylko końcowa kropka
+            assert_eq!(*source, HistorySource::Realtime);
+            assert!((duration_secs - N as f64 / 24_000.0).abs() < 1e-9);
+            assert_eq!(language.as_deref(), Some("pl"));
+            assert!(time.ends_with('Z') && time.contains('T'), "{time}");
+        }
+        _ => unreachable!(),
+    }
+
+    // żadne zdarzenie nie niesie klucza API
+    let json = serde_json::to_string(&events).unwrap();
+    assert!(!json.contains(SECRET), "{json}");
+    assert!(json.contains(r#""type":"state""#));
+    h.shutdown().await;
+}
+
+/// Komendy start/stop/anuluj z „okna” + zapis wyniku do historii.
+#[tokio::test]
+async fn core_commands_start_stop_cancel_and_history() {
+    let speaches = SpeachesMock::spawn(vec![Script {
+        live: None,
+        final_text: "tekst z okna".into(),
+    }])
+    .await;
+    let mut h = start("cmds", &speaches.base, true);
+
+    assert_eq!(h.core.current_state(), RecordingState::Idle);
+    h.core.start_recording().await.unwrap();
+    h.collect_until(|e| is_state(e, RecordingState::Recording))
+        .await;
+    // F4 (TASK-57): rdzeń trzyma autorytatywny stan, ustawiany w miejscu emisji `State`.
+    assert_eq!(h.core.current_state(), RecordingState::Recording);
+    let s = speaches.samples.clone();
+    wait_until("audio u serwera", || s.load(Ordering::SeqCst) >= N).await;
+    h.core.stop_recording().await.unwrap();
+    let ev = h.collect_until(|e| is_state(e, RecordingState::Done)).await;
+    assert!(ev.iter().any(|e| is_state(e, RecordingState::Processing)));
+    assert!(ev
+        .iter()
+        .any(|e| matches!(e, Event::Result { text, .. } if text == "tekst z okna.")));
+    assert_eq!(h.core.current_state(), RecordingState::Done);
+
+    let page = h.core.history_list(0, 10).await.unwrap();
+    assert_eq!(page.total, 1);
+    assert_eq!(page.items[0].final_text, "tekst z okna.");
+    assert_eq!(page.items[0].mode.as_deref(), Some("wklej")); // tryb domyślny
+    let mode = std::fs::metadata(&h.core.paths().history)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600);
+
+    // anulowanie: Recording → Idle, bez wyniku i bez wpisu w historii
+    h.core.start_recording().await.unwrap();
+    h.collect_until(|e| is_state(e, RecordingState::Recording))
+        .await;
+    h.core.cancel_recording().await.unwrap();
+    let ev = h.collect_until(|e| is_state(e, RecordingState::Idle)).await;
+    assert!(
+        !ev.iter().any(|e| matches!(e, Event::Result { .. })),
+        "{ev:?}"
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(h.rx.try_recv().is_err(), "po anulowaniu nic więcej");
+    assert_eq!(h.core.history_count().await.unwrap(), 1);
+
+    // skrót nadal działa po komendach z okna. Puszczamy dopiero, gdy demon ma audio
+    // (pierwszy pomiar poziomu): pod obciążeniem fałszywe narzędzie (`sh -c 'cat …'`)
+    // potrafi nie oddać ani próbki przed `kill` przy natychmiastowym puszczeniu — wtedy
+    // demon słusznie kończy „nic nie rozpoznano” (Done bez wyniku), a historia ma 1 wpis.
+    h.inj.press().await;
+    h.collect_until(|e| is_state(e, RecordingState::Recording))
+        .await;
+    h.collect_until(|e| matches!(e, Event::Level { .. })).await;
+    h.inj.release().await;
+    let ev = h.collect_until(|e| is_state(e, RecordingState::Done)).await;
+    assert!(
+        ev.iter()
+            .any(|e| matches!(e, Event::Result { text, .. } if text == "tekst z okna.")),
+        "{ev:?}"
+    );
+    assert_eq!(h.core.history_count().await.unwrap(), 2);
+    h.shutdown().await;
+}
+
+/// Cel „plik” (most dla aplikacji): wynik jest w zdarzeniu `Result`, a nic nie trafia do okna
+/// ani do schowka; zwykły start po nim wkleja jak zawsze.
+#[tokio::test]
+async fn start_file_delivers_result_without_pasting() {
+    let speaches = SpeachesMock::spawn(vec![
+        Script { live: None, final_text: "tekst do pliku".into() },
+        Script { live: None, final_text: "tekst do okna".into() },
+    ])
+    .await;
+    let mut h = start("file", &speaches.base, true);
+    let log = h.dir.0.join("paste.log");
+    let tx = h.core.control_sender().expect("demon podłączony");
+
+    tx.send(diktilo_core::api::ControlCommand::StartFile).unwrap();
+    h.collect_until(|e| is_state(e, RecordingState::Recording)).await;
+    h.collect_until(|e| matches!(e, Event::Level { .. })).await;
+    h.core.stop_recording().await.unwrap();
+    let ev = h.collect_until(|e| is_state(e, RecordingState::Done)).await;
+    assert!(
+        ev.iter()
+            .any(|e| matches!(e, Event::Result { text, .. } if text == "tekst do pliku.")),
+        "{ev:?}"
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        std::fs::read_to_string(&log).unwrap_or_default().is_empty(),
+        "cel plik nie wkleja: {:?}",
+        std::fs::read_to_string(&log)
+    );
+
+    // zwykły start po celu „plik” wkleja
+    h.core.start_recording().await.unwrap();
+    h.collect_until(|e| is_state(e, RecordingState::Recording)).await;
+    h.collect_until(|e| matches!(e, Event::Level { .. })).await;
+    h.core.stop_recording().await.unwrap();
+    h.collect_until(|e| is_state(e, RecordingState::Done)).await;
+    wait_until("wklejenie", || {
+        std::fs::read_to_string(&log).is_ok_and(|t| t.contains("tekst do okna"))
+    })
+    .await;
+    h.shutdown().await;
+}
+
+/// Bez podłączonego demona komendy nagrania zwracają `NotRunning`.
+#[tokio::test]
+async fn commands_without_daemon_are_not_running() {
+    let dir = std::env::temp_dir().join(format!("diktilo-api-nodaemon-{}", std::process::id()));
+    let core = Core::new(CorePaths::in_dir(&dir));
+    assert_eq!(core.start_recording().await, Err(CommandError::NotRunning));
+    assert_eq!(core.stop_recording().await, Err(CommandError::NotRunning));
+    assert_eq!(core.cancel_recording().await, Err(CommandError::NotRunning));
+    assert!(!dir.exists(), "komendy nie tworzą plików");
+}
+
+/// Transkrypcja nieudana (serwer nieosiągalny, batch też) → błąd po polsku + stan Error.
+#[tokio::test]
+async fn transcription_failure_emits_polish_error() {
+    let mut h = start("fail", "http://127.0.0.1:1", false);
+    h.inj.press().await;
+    h.collect_until(|e| is_state(e, RecordingState::Recording))
+        .await;
+    tokio::time::sleep(Duration::from_millis(300)).await; // narzędzie oddaje PCM
+    h.inj.release().await;
+    let ev = h
+        .collect_until(|e| is_state(e, RecordingState::Error))
+        .await;
+    let msg = ev
+        .iter()
+        .find_map(|e| match e {
+            Event::Error { message } => Some(message.clone()),
+            _ => None,
+        })
+        .expect("zdarzenie błędu");
+    assert!(msg.starts_with("błąd transkrypcji"), "{msg}");
+    assert!(!serde_json::to_string(&ev).unwrap().contains(SECRET));
+    h.shutdown().await;
+}

@@ -1,0 +1,73 @@
+/* Motyw C "Taśma": paleta z ikony (bursztynowa płytka, węglowa szczelina, papierowa taśma).
+   Wartości 1:1 z macos/VoiceInk/Views/Common/AppTheme.swift (Palette). */
+:root {
+  color-scheme: light dark;
+
+  /* paleta: jasny = papier */
+  --amber: #FDAE2C;
+  --on-amber: #2B2724;          /* tekst na bursztynie (~7.9:1) */
+  --paper: #FBF4E8;             /* tło okna */
+  --sidebar: #F3EBDD;
+  --raised: #FFFCF5;            /* karty */
+  --chip: #EFE6D6;
+  --rule: #D3C8B5;
+  --ink: #33302C;
+  --ink-2: #675F55;             /* tekst drugorzędny */
+  --amber-ink: #9A5B00;         /* bursztyn jako tekst/glif na papierze */
+  --waveform: #33302C;
+  --danger: #B3261E;
+  --positive: #1F7A3A;
+
+  /* tokeny semantyczne */
+  --surface-window: var(--paper);
+  --surface-sidebar: var(--sidebar);
+  --surface-card: var(--raised);
+  --surface-control: var(--chip);
+  --border: var(--rule);
+  --text: var(--ink);
+  --text-2: var(--ink-2);
+  --accent: var(--amber);
+  --accent-text: var(--amber-ink);
+  --accent-fill-subtle: rgba(253, 174, 44, .10);
+  --accent-fill: rgba(253, 174, 44, .14);
+  --accent-fill-strong: rgba(253, 174, 44, .28);
+  --accent-border: rgba(253, 174, 44, .40);
+  --focus-ring: #9A5B00;
+  --shadow-card: 0 1px 2px rgba(51, 48, 44, .06);
+
+  /* typografia */
+  --font-display: 'Alegreya', Georgia, 'Times New Roman', serif;
+  --font-body: 'Alegreya Sans', system-ui, -apple-system, 'Segoe UI', sans-serif;
+  --font-mono: ui-monospace, 'JetBrains Mono', 'SF Mono', 'DejaVu Sans Mono', Menlo, monospace;
+  --fs-xs: 12px;
+  --fs-sm: 14px;
+  --fs-md: 16px;
+  --fs-lg: 20px;
+  --fs-xl: 28px;   /* nagłówek hero jak w macOS (28pt) */
+
+  /* geometria (macOS: control 14, card 12, pill 22) */
+  --r-control: 14px;
+  --r-card: 12px;
+  --r-pill: 22px;
+  --sidebar-w: 220px;
+  --gap: 16px;
+  --hit: 44px;      /* min. cel dotyku/pada */
+}
+
+/* ciemny = węglowa szczelina */
+:root[data-theme="dark"] {
+  --paper: #1E1B18; --sidebar: #25211D; --raised: #2A2622; --chip: #2D2925; --rule: #3A3531;
+  --ink: #F3ECE0; --ink-2: #B5AA9C; --amber-ink: #FDAE2C; --waveform: #FDAE2C;
+  --danger: #FF8A80; --positive: #6FCF8A;
+  --focus-ring: #FDAE2C; --shadow-card: 0 1px 2px rgba(0, 0, 0, .35);
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --paper: #1E1B18; --sidebar: #25211D; --raised: #2A2622; --chip: #2D2925; --rule: #3A3531;
+    --ink: #F3ECE0; --ink-2: #B5AA9C; --amber-ink: #FDAE2C; --waveform: #FDAE2C;
+    --danger: #FF8A80; --positive: #6FCF8A;
+    --focus-ring: #FDAE2C; --shadow-card: 0 1px 2px rgba(0, 0, 0, .35);
+  }
+}
+:root[data-theme="light"] { color-scheme: light; }
+:root[data-theme="dark"] { color-scheme: dark; }

@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="pl" class="tk-page">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; font-src 'self'; connect-src 'self' ipc: http://ipc.localhost">
+<meta name="color-scheme" content="light dark">
+<title>Tikety</title>
+<link rel="icon" href="assets/icon-128.png">
+<link rel="stylesheet" href="css/fonts.css">
+<link rel="stylesheet" href="css/tokens.css">
+<link rel="stylesheet" href="css/keyboard.css">
+<link rel="stylesheet" href="css/tikety.css">
+<script src="js/theme-init.js"></script>
+<script src="js/deck-init.js"></script>
+</head>
+<body>
+<!-- Aplikacja Tikety (TASK-86, PC-013): przegląd i poprawianie tiketów z fidbeku. 1280x800 bez przewijania.
+     Ekrany: lista uwag z podglądem zaznaczonej (data-screen="list") i edycja jednej propozycji/tiketu (data-screen="edit"). -->
+<main class="tk" id="tk" data-screen="list" data-state="loading">
+  <header class="tk-head">
+    <h1 class="tk-title">Tikety</h1>
+    <p class="tk-src" id="tk-src" role="status" aria-live="polite">Wczytuję…</p>
+    <p class="tk-count" id="tk-count"></p>
+  </header>
+
+  <div class="tk-body" id="tk-body">
+    <ol class="tk-list" id="tk-list" aria-label="Ostatnie uwagi"></ol>
+    <section class="tk-detail" id="tk-detail" aria-label="Zaznaczona uwaga">
+      <div class="tk-meta">
+        <button type="button" class="tk-shot" id="tk-shot" title="Podgląd zrzutu ekranu (Y)">
+          <img id="tk-shot-img" alt="Zrzut ekranu z chwili uwagi" hidden>
+          <span class="tk-shot-none" id="tk-shot-none">Brak zrzutu</span>
+          <span class="tk-shot-zoom" id="tk-shot-zoom" hidden><kbd>Y</kbd>Podgląd</span>
+        </button>
+        <div class="tk-meta-text">
+          <p class="tk-where" id="tk-where"></p>
+          <p class="tk-said" id="tk-said"></p>
+        </div>
+      </div>
+      <p class="tk-lead" id="tk-lead"></p>
+      <div class="tk-entries" id="tk-entries" role="list"></div>
+    </section>
+    <p class="tk-empty" id="tk-empty" hidden>Nie ma jeszcze żadnych uwag z fidbeku.<br>Uwagę nagrasz w dowolnej aplikacji skrótem fidbeku (L4 + R4).</p>
+  </div>
+
+  <section class="tk-edit" id="tk-edit" aria-label="Poprawka">
+    <p class="tk-edit-what" id="tk-edit-what"></p>
+    <label class="tk-label" for="tk-e-title">Tytuł</label>
+    <input class="tk-input" id="tk-e-title" maxlength="100" spellcheck="false" autocapitalize="off" autocomplete="off">
+    <label class="tk-label" for="tk-e-desc">Opis</label>
+    <textarea class="tk-input tk-area" id="tk-e-desc" maxlength="1500" spellcheck="false" autocapitalize="off"></textarea>
+    <p class="tk-live" id="tk-live" aria-live="polite"></p>
+    <div class="tk-edit-actions">
+      <button type="button" class="tk-btn tk-primary" id="tk-save"><kbd>≡</kbd><span id="tk-save-label">Zapisz</span></button>
+      <button type="button" class="tk-btn" id="tk-rec"><kbd>L2</kbd><span id="tk-rec-label">Dyktuj</span></button>
+      <button type="button" class="tk-btn" id="tk-kbd"><kbd>X</kbd><span>Klawiatura</span></button>
+      <button type="button" class="tk-btn" id="tk-back"><kbd class="kbd-wide">View</kbd><span>Wróć</span></button>
+    </div>
+  </section>
+
+  <p class="tk-msg" id="tk-msg" role="status" aria-live="polite"></p>
+  <footer class="tk-hint" id="tk-hint"></footer>
+</main>
+
+<!-- podgląd zrzutu na całym ekranie: Y / View zamyka, B wychodzi z aplikacji jak wszędzie -->
+<div class="tk-preview" id="tk-preview" hidden role="dialog" aria-label="Podgląd zrzutu ekranu">
+  <img id="tk-preview-img" alt="Zrzut ekranu z chwili uwagi">
+  <p class="tk-preview-hint"><span><kbd>Y</kbd>Zamknij podgląd</span><span><kbd>B</kbd>Wstecz</span></p>
+</div>
+
+<!-- odrzucenie błędnie nagranej uwagi (≡ na liście): A = tak, View albo B = nie -->
+<div class="tk-confirm" id="tk-confirm" hidden role="alertdialog" aria-labelledby="tk-confirm-q" aria-describedby="tk-confirm-what">
+  <div class="tk-confirm-box">
+    <h2 class="tk-confirm-q" id="tk-confirm-q">Odrzucić tę uwagę?</h2>
+    <p class="tk-confirm-quote" id="tk-confirm-quote"></p>
+    <p class="tk-confirm-what" id="tk-confirm-what"></p>
+    <div class="tk-confirm-actions">
+      <button type="button" class="tk-btn tk-primary" id="tk-confirm-yes"><kbd>A</kbd><span>Tak, odrzuć</span></button>
+      <button type="button" class="tk-btn" id="tk-confirm-no"><kbd class="kbd-wide">View</kbd><span>Nie, zostaw</span></button>
+    </div>
+    <p class="tk-confirm-status" id="tk-confirm-status" role="status" aria-live="polite"></p>
+  </div>
+</div>
+
+<!-- wyjście z aplikacji = przytrzymanie B (pasek postępu); pojedyncze B tylko cofa o krok -->
+<div class="tk-hold" id="tk-hold" hidden role="status" aria-live="polite">
+  <p class="tk-hold-text"><kbd>B</kbd><span>Trzymaj dalej, żeby wyjść z aplikacji…</span></p>
+  <div class="tk-hold-track"><div class="tk-hold-bar" id="tk-hold-bar"></div></div>
+</div>
+
+<div class="tk-bye" id="tk-bye" hidden><p>Zamykam Tikety…</p></div>
+<p class="tk-pad-diag" id="tk-pad-diag" hidden></p>
+
+<script src="js/i18n.js"></script>
+<script src="js/mock.js"></script>
+<script src="js/bridge.js"></script>
+<script src="js/theme-follow.js"></script>
+<script src="js/components.js"></script>
+<script src="js/keyboard.js"></script>
+<script src="js/tikety.js"></script>
+</body>
+</html>

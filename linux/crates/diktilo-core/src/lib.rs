@@ -1,0 +1,30 @@
+//! Rdzeń Diktilo dla Linuksa (`diktilo-core`): moduły demona + API dla GUI (TASK-47).
+
+pub mod api;
+pub mod app;
+pub mod audio;
+pub mod config;
+pub mod daemon_lock;
+pub mod enhance;
+pub mod error;
+pub mod fidbek;
+pub mod fidbek_http;
+pub mod fidbek_okno;
+pub mod focus;
+pub mod history;
+pub mod hotkey;
+pub mod local_engine;
+pub mod longform;
+pub mod media;
+pub mod model_cache;
+pub mod modes;
+pub mod overlay;
+pub mod paste;
+pub mod paths;
+pub mod realtime;
+pub mod recordings;
+pub mod remote;
+pub mod spawn_util;
+pub mod stato;
+pub mod util;
+pub mod vocabulary;

@@ -1,0 +1,11 @@
+# Dawny klient Pythona (repo steamdeck/diktilo-deck) zastąpiony przez Rusta — chowamy stary wpis.
+[[app]]
+id = "diktilo-deck"
+name = "Diktilo (Python)"
+hidden = true
+source = "git"
+repo = "git@github.com:sypianski/steamdeck.git"
+branch = "master"
+path = "~/src/steamdeck"
+paths = ["diktilo-deck"]
+install = "nakladka.sh"

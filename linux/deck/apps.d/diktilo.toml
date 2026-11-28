@@ -1,0 +1,16 @@
+# Wpis Butiko dla Diktilo (Rust) — kopiuj na Decka do ~/.config/butiko/apps.d/diktilo.toml
+# (apps.d przeżywa samoaktualizację Butiko; wpis nie wymaga nowego wydania Butiko). Przepis jedzie z repo (@deck/butiko.sh).
+[[app]]
+id = "diktilo"
+name = "Diktilo"
+blurb = "Dyktowanie z pada"
+desc = "Naciśnij View + ≡ i mów, naciśnij znowu, by skończyć (tak samo w Konsole): tekst wpisuje się tam, gdzie piszesz. Mowę rozpoznaje Twój serwer. Uwaga głosowa: przytrzymaj L4 + R4."
+color = "#d3869b"
+source = "git"
+repo = "git@github.com:sypianski/diktilo-linux.git"
+branch = "master"
+path = "~/src/diktilo-linux"
+install = "@deck/butiko.sh"
+cover = "deck/cover.png"
+icon = "deck/icon.png"
+launch = "bash ~/.config/butiko/recipes/uruchom.sh Diktilo diktilo-okno-box"
