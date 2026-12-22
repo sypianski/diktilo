@@ -10,6 +10,23 @@
         <link>https://sypian.ski/diktilo/appcast.xml</link>
         <language>en</language>
         <item>
+            <title>2.9.0</title>
+            <description><![CDATA[
+                <ul>
+                    <li>Przeprojektowane ekrany: Pierwsze kroki zamiast statystyk, Tryby, Nagrywanie, Modele AI, Historia, Słownik, Transkrypcja plików, Ustawienia aplikacji, wprowadzenie i przewodnik.</li>
+                    <li>Funkcje zaawansowane (tryby, cele zapisu, wyzwalacze, wyjścia) są domyślnie schowane; włączysz je w Ustawienia → Aplikacja → Zaawansowane.</li>
+                    <li>Menu w pasku: skrót w przycisku nagrywania, podmenu „Ostatnia transkrypcja”, czerwona kropka podczas nagrywania.</li>
+                    <li>Modele Whisper trafiają do wspólnego cache Hugging Face i nie są pobierane drugi raz.</li>
+                    <li>Usunięty kontekst ekranu (nie prosi już o uprawnienie nagrywania ekranu) oraz prywatne integracje spoza wersji publicznej.</li>
+                </ul>
+            ]]></description>
+            <pubDate>Tue, 22 Dec 2026 18:24:42 +0100</pubDate>
+            <sparkle:version>1661</sparkle:version>
+            <sparkle:shortVersionString>2.9.0</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>14.4</sparkle:minimumSystemVersion>
+            <enclosure url="https://github.com/sypianski/diktilo/releases/download/v2.9.0/Diktilo.dmg" sparkle:edSignature="gJBt/KbKui+vo6bsW6yTmje3xH+/W3d40R74MLnUTqVWIYKS3V4Ka76/LVVOe9yCIVG4uo+G71stQdqkjCMrBA==" length="35719748" type="application/octet-stream"/>
+        </item>
+        <item>
             <title>2.8.10</title>
             <description><![CDATA[
                 <ul>
