@@ -211,7 +211,7 @@ struct WhisperModel: TranscriptionModel {
     let provider: ModelProvider = .whisper
 
     var downloadURL: String {
-        // TASK-85: przypięty commit i SHA-256 z PC-012 (WhisperModelCatalog); inne — gałąź main.
+        // TASK-85: pinned commit and SHA-256 from PC-012 (WhisperModelCatalog); others — the main branch.
         WhisperModelCatalog.pinned(filename: filename)?.downloadURL.absoluteString
             ?? "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/\(filename)"
     }

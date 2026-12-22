@@ -3,8 +3,8 @@ import CryptoKit
 import Testing
 @testable import Diktilo
 
-// TASK-85 (PC-012): ścieżki, zapis, migracja i usuwanie we wspólnym cache HF — wyłącznie na
-// katalogach tymczasowych i osobnej domenie UserDefaults (nigdy prawdziwe ~/.cache ani .standard).
+// TASK-85 (PC-012): paths, writing, migration and deletion in the shared HF cache — only on
+// temporary directories and a separate UserDefaults domain (never the real ~/.cache or .standard).
 @Suite(.serialized)
 struct HFModelCacheTests {
     private let base: URL
@@ -42,7 +42,7 @@ struct HFModelCacheTests {
         Data((0..<4096).map { UInt8(truncatingIfNeeded: Int($0) &* 31 &+ Int(seed)) })
     }
 
-    // MARK: Katalog magazynu
+    // MARK: Storage directory
 
     @Test func rootPrecedenceFollowsContract() {
         defer { cleanup() }
@@ -51,7 +51,7 @@ struct HFModelCacheTests {
         #expect(HFHubCache.resolveRoot(environment: ["XDG_CACHE_HOME": "/xdg"], home: home).path == "/xdg/huggingface/hub")
         #expect(HFHubCache.resolveRoot(environment: ["HF_HOME": "/hf", "XDG_CACHE_HOME": "/xdg"], home: home).path == "/hf/hub")
         #expect(HFHubCache.resolveRoot(environment: ["HF_HUB_CACHE": "/hub", "HF_HOME": "/hf"], home: home).path == "/hub")
-        // Pusta zmienna się nie liczy.
+        // An empty variable does not count.
         #expect(HFHubCache.resolveRoot(environment: ["HF_HUB_CACHE": "", "HF_HOME": "/hf"], home: home).path == "/hf/hub")
     }
 
@@ -80,7 +80,7 @@ struct HFModelCacheTests {
         #expect(WhisperModelCatalog.pinned(filename: "ggml-base.bin")?.size == 147_951_465)
     }
 
-    // MARK: Zapis
+    // MARK: Writing
 
     @Test func finalizeCreatesBlobAndRelativeSnapshotLink() throws {
         defer { cleanup() }
@@ -105,7 +105,7 @@ struct HFModelCacheTests {
         defer { cleanup() }
         let file = fakeFile(payload(1))
         try FileManager.default.createDirectory(at: cache.incompleteURL(file).deletingLastPathComponent(), withIntermediateDirectories: true)
-        try payload(2).write(to: cache.incompleteURL(file)) // ten sam rozmiar, inna treść
+        try payload(2).write(to: cache.incompleteURL(file)) // same size, different content
 
         #expect(throws: HFCacheError.self) { try cache.finalizeIncomplete(file) }
         #expect(!HFHubCache.entryExists(cache.incompleteURL(file)))
@@ -122,7 +122,7 @@ struct HFModelCacheTests {
         #expect(try HFFileLock.tryAcquire(at: cache.lockURL(file)) != nil)
     }
 
-    // MARK: Migracja
+    // MARK: Migration
 
     @Test func migrationMovesLegacyFileAndLeavesAlias() throws {
         defer { cleanup() }
@@ -137,7 +137,7 @@ struct HFModelCacheTests {
         #expect(try Data(contentsOf: legacy) == data)
         #expect(cache.blobHasExpectedSize(file))
 
-        // Idempotentnie: drugi przebieg nic nie robi.
+        // Idempotent: the second pass does nothing.
         #expect(try cache.migrateLegacyFile(at: legacy, as: file) == .skipped)
         #expect(try Data(contentsOf: legacy) == data)
     }
@@ -147,7 +147,7 @@ struct HFModelCacheTests {
         let data = payload()
         let file = fakeFile(data)
         try FileManager.default.createDirectory(at: cache.blobURL(file).deletingLastPathComponent(), withIntermediateDirectories: true)
-        try data.write(to: cache.blobURL(file)) // np. pobrane przez Bernardina
+        try data.write(to: cache.blobURL(file)) // e.g. downloaded by Bernardino
         let legacy = models.appendingPathComponent(file.filename)
         try data.write(to: legacy)
 
@@ -168,7 +168,7 @@ struct HFModelCacheTests {
         #expect(!HFHubCache.entryExists(cache.blobURL(file)))
     }
 
-    // MARK: Uzgadnianie WhisperModels/ z cache
+    // MARK: Reconciling WhisperModels/ with the cache
 
     @Test func reconcileAdoptsForeignBlobOnlyAfterHashing() throws {
         defer { cleanup() }
@@ -178,11 +178,11 @@ struct HFModelCacheTests {
         try data.write(to: cache.blobURL(file))
         let alias = models.appendingPathComponent(file.filename)
 
-        // Tani przebieg (start apki): cudzy, niezweryfikowany blob jeszcze niewidoczny.
+        // Cheap pass (app start): a foreign, unverified blob is not visible yet.
         WhisperModelManager.reconcileSharedCache(modelsDirectory: models, cache: cache, allowHashing: false, files: [file])
         #expect(!HFHubCache.entryExists(alias))
 
-        // Przebieg w tle liczy SHA raz i tworzy alias + symlink w snapshots/.
+        // The background pass computes the SHA once and creates an alias + symlink in snapshots/.
         WhisperModelManager.reconcileSharedCache(modelsDirectory: models, cache: cache, allowHashing: true, files: [file])
         #expect(HFHubCache.isSymlink(alias))
         #expect(try Data(contentsOf: alias) == data)
@@ -197,7 +197,7 @@ struct HFModelCacheTests {
 
         WhisperModelManager.reconcileSharedCache(modelsDirectory: models, cache: cache, allowHashing: true, files: [file])
         #expect(!HFHubCache.entryExists(models.appendingPathComponent(file.filename)))
-        // Cudzego pliku nie kasujemy po cichu.
+        // We do not silently delete someone else's file.
         #expect(HFHubCache.entryExists(cache.blobURL(file)))
     }
 
@@ -210,7 +210,7 @@ struct HFModelCacheTests {
         #expect(!HFHubCache.entryExists(alias))
     }
 
-    // MARK: Usuwanie
+    // MARK: Deletion
 
     @Test func deleteRemovesSnapshotBlobAndEmptyRepo() throws {
         defer { cleanup() }
@@ -225,7 +225,7 @@ struct HFModelCacheTests {
         #expect(!HFHubCache.entryExists(cache.snapshotURL(file)))
         #expect(!HFHubCache.entryExists(cache.blobURL(file)))
         #expect(!HFHubCache.entryExists(cache.repoDirectory(file)))
-        // Alias w WhisperModels/ wisi — przy następnym uzgodnieniu znika.
+        // The alias in WhisperModels/ is dangling — it disappears at the next reconciliation.
         WhisperModelManager.reconcileSharedCache(modelsDirectory: models, cache: cache, allowHashing: false, files: [file])
         #expect(!HFHubCache.entryExists(legacy))
     }

@@ -478,7 +478,7 @@ struct ModelManagementView: View {
             format: String(localized: "Are you sure you want to delete the model '%@'?"),
             downloadedModel.name
         )
-        // TASK-85 (PC-012): plik jest wspólny z innymi programami (Bernardino, hf CLI…).
+        // TASK-85 (PC-012): the file is shared with other programs (Bernardino, hf CLI…).
         if downloadedModel.isInSharedCache {
             let cachePath = (whisperModelManager.hfCache.root.path as NSString).abbreviatingWithTildeInPath
             alertMessage += "\n\n" + String(

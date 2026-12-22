@@ -323,8 +323,8 @@ enum DashboardProgressBenchmark {
 
     private struct Milestone {
         let title: LocalizedStringResource
-        // Nazwisko autora w dopełniaczu — dokładnie w formie, w jakiej stoi
-        // przy tytule: „«Lalka» Prusa", „«Nad Niemnem» Orzeszkowej".
+        // The author's surname in the genitive (Polish) — exactly in the form it takes
+        // next to the title: „«Lalka» Prusa" (Prus's «The Doll»), „«Nad Niemnem» Orzeszkowej" (Orzeszkowa's «On the Niemen»).
         let author: String
         // English UI: published English title and the author's surname in
         // the nominative ("The Doll by Prus").
@@ -345,8 +345,8 @@ enum DashboardProgressBenchmark {
         }
     }
 
-    // Polski kanon lektur, rosnąco. Objętości przybliżone (szacunek na bazie
-    // liczby stron × ~250-300 słów/stronę) — gadżet, nie dane bibliograficzne.
+    // The Polish canon of school readings, ascending. Lengths are approximate (an estimate based on
+    // page count × ~250-300 words/page) — a gadget, not bibliographic data.
     private static let repeatBenchmark = Milestone(
         title: "Trylogia",
         author: "Sienkiewicza",

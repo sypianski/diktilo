@@ -2,51 +2,51 @@ import Foundation
 import CryptoKit
 import os
 
-// TASK-85 (PC-012): modele Whisper ggml we wspólnym cache Hugging Face, razem z Bernardinem
-// (jego PC-014/TASK-82), Diktilo Linux, `hf download` i llama.cpp. Kontrakt (układ katalogów,
-// blokady, migracja, usuwanie): diktilo/decyzje/PC-012-…md — ten plik ma się go trzymać dokładnie.
+// TASK-85 (PC-012): Whisper ggml models in the shared Hugging Face cache, together with Bernardino
+// (its PC-014/TASK-82), Diktilo Linux, `hf download` and llama.cpp. The contract (directory layout,
+// locks, migration, deletion): diktilo/decyzje/PC-012-…md — this file must follow it exactly.
 //
-// Układ:
+// Layout:
 //   <cache>/models--ggerganov--whisper.cpp/blobs/{sha256}
 //   <cache>/models--ggerganov--whisper.cpp/blobs/{sha256}.incomplete
-//   <cache>/models--ggerganov--whisper.cpp/snapshots/{commit}/{plik} -> ../../blobs/{sha256}
+//   <cache>/models--ggerganov--whisper.cpp/snapshots/{commit}/{file} -> ../../blobs/{sha256}
 //   <cache>/.locks/models--ggerganov--whisper.cpp/{sha256}.lock
 //
-// W WhisperModels/ zostaje tylko alias `{plik}` -> snapshots/{commit}/{plik} (i encodery CoreML),
-// bo whisper.cpp szuka encodera `<model bez .bin, bez -qX_Y>-encoder.mlmodelc` obok ścieżki,
-// którą dostał (bez rozwiązywania symlinków). Dzięki temu w snapshots/ nie ląduje nic spoza repo HF.
+// In WhisperModels/ only the alias `{file}` -> snapshots/{commit}/{file} remains (plus the CoreML encoders),
+// because whisper.cpp looks for the encoder `<model without .bin, without -qX_Y>-encoder.mlmodelc` next to the path
+// it was given (without resolving symlinks). This way nothing from outside the HF repo ends up in snapshots/.
 
-// MARK: - Przypięty plik z repozytorium HF
+// MARK: - Pinned file from the HF repository
 
 struct PinnedHFFile: Equatable, Sendable {
     let repo: String      // "org/repo"
     let commit: String    // 40 hex
-    let filename: String  // może mieć podkatalogi ("a/b.onnx")
+    let filename: String  // may have subdirectories ("a/b.onnx")
     let size: Int64
-    let sha256: String    // 64 hex, małe litery
+    let sha256: String    // 64 hex, lowercase
 
     var downloadURL: URL {
         URL(string: "https://huggingface.co/\(repo)/resolve/\(commit)/\(filename)")!
     }
 }
 
-// MARK: - Katalog przypiętych modeli Whisper
+// MARK: - Catalogue of pinned Whisper models
 
-/// TASK-85: modele ggml z listy Diktilo, przypięte do commitu ggerganov/whisper.cpp.
-/// Pięć pierwszych sum pochodzi z tabeli PC-012, pozostałe z API HF
-/// (`/api/models/ggerganov/whisper.cpp/tree/<commit>`, pole `lfs.oid`) z 2026-11-18.
+/// TASK-85: ggml models from the Diktilo list, pinned to a commit of ggerganov/whisper.cpp.
+/// The first five checksums come from the PC-012 table, the rest from the HF API
+/// (`/api/models/ggerganov/whisper.cpp/tree/<commit>`, field `lfs.oid`) as of 2026-11-18.
 enum WhisperModelCatalog {
     static let repo = "ggerganov/whisper.cpp"
     static let commit = "5359861c739e955e79d9a303bcbc70fb988958b1"
 
     private static let entries: [(String, Int64, String)] = [
-        // PC-012 (wspólne z Bernardinem)
+        // PC-012 (shared with Bernardino)
         ("ggml-large-v3-turbo-q5_0.bin", 574_041_195, "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2"),
         ("ggml-large-v3-turbo.bin", 1_624_555_275, "1fc70f774d38eb169993ac391eea357ef47c88757ef72ee5943879b7e8e2bc69"),
         ("ggml-large-v3-q5_0.bin", 1_081_140_203, "d75795ecff3f83b5faa89d1900604ad8c780abd5739fae406de19f23ecd98ad1"),
         ("ggml-small.bin", 487_601_967, "1be3a9b2063867b937e64e2ec7483364a79917e157fa98c5d94b5c1fffea987b"),
         ("ggml-base.bin", 147_951_465, "60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe"),
-        // API HF, ten sam commit
+        // HF API, same commit
         ("ggml-tiny.bin", 77_691_713, "be07e048e1e599ad46341c8d2a135645097a538221678b7acdd1b1919c6e1b21"),
         ("ggml-tiny.en.bin", 77_704_715, "921e4cf8686fdd993dcd081a5da5b6c365bfde1162e72b08d75ac75289920b1f"),
         ("ggml-base.en.bin", 147_964_211, "a03779c86df3323075f5e796cb2ce5029f00ec8869eee3fdfb897afe36c6d002"),
@@ -63,9 +63,9 @@ enum WhisperModelCatalog {
     }
 }
 
-// MARK: - Pamięć weryfikacji (ścieżka + rozmiar + mtime -> OK)
+// MARK: - Verification memory (path + size + mtime -> OK)
 
-/// TASK-85: pełne SHA-256 cudzego bloba liczy się raz; wynik zapamiętany w danych apki.
+/// TASK-85: the full SHA-256 of a foreign blob is computed once; the result is remembered in the app's data.
 final class HFVerificationStore: @unchecked Sendable {
     private let defaults: UserDefaults
     private let key: String
@@ -105,15 +105,15 @@ final class HFVerificationStore: @unchecked Sendable {
     }
 }
 
-// MARK: - Blokada (flock)
+// MARK: - Lock (flock)
 
-/// TASK-85: wyłączna blokada `.locks/models--…/{sha}.lock` na czas zapisu bloba.
+/// TASK-85: exclusive lock `.locks/models--…/{sha}.lock` held while a blob is written.
 final class HFFileLock {
     private var fd: Int32
 
     private init(fd: Int32) { self.fd = fd }
 
-    /// Próbuje wziąć blokadę bez czekania; `nil`, gdy trzyma ją inny proces.
+    /// Tries to take the lock without waiting; `nil` when another process holds it.
     static func tryAcquire(at url: URL) throws -> HFFileLock? {
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         let fd = open(url.path, O_RDWR | O_CREAT, 0o644)
@@ -127,7 +127,7 @@ final class HFFileLock {
         return HFFileLock(fd: fd)
     }
 
-    /// Czeka (z możliwością anulowania) na blokadę; `onBusy` woła się raz, gdy trzyma ją ktoś inny.
+    /// Waits (cancellably) for the lock; `onBusy` is called once when someone else holds it.
     static func acquire(at url: URL, onBusy: (() -> Void)? = nil) async throws -> HFFileLock {
         var notified = false
         while true {
@@ -163,7 +163,7 @@ enum HFCacheError: Error, LocalizedError {
     }
 }
 
-// MARK: - Cache HF
+// MARK: - HF cache
 
 struct HFHubCache: Sendable {
     let root: URL
@@ -176,8 +176,8 @@ struct HFHubCache: Sendable {
         self.verification = verification
     }
 
-    /// Katalog magazynu wg PC-012: HF_HUB_CACHE > HF_HOME/hub > XDG_CACHE_HOME/huggingface/hub >
-    /// ~/.cache/huggingface/hub (także na macOS, nie ~/Library/Caches).
+    /// Storage directory per PC-012: HF_HUB_CACHE > HF_HOME/hub > XDG_CACHE_HOME/huggingface/hub >
+    /// ~/.cache/huggingface/hub (also on macOS, not ~/Library/Caches).
     static func resolveRoot(
         environment: [String: String] = ProcessInfo.processInfo.environment,
         home: URL = FileManager.default.homeDirectoryForCurrentUser
@@ -204,7 +204,7 @@ struct HFHubCache: Sendable {
 
     static var `default`: HFHubCache { HFHubCache(root: resolveRoot()) }
 
-    // MARK: Ścieżki
+    // MARK: Paths
 
     static func repoFolderName(_ repo: String) -> String {
         "models--" + repo.replacingOccurrences(of: "/", with: "--")
@@ -234,20 +234,20 @@ struct HFHubCache: Sendable {
             .appendingPathComponent(file.sha256 + ".lock")
     }
 
-    /// Względny cel symlinku w snapshots/: `../../blobs/{sha}` (+1 `../` na każdy podkatalog pliku).
+    /// Relative symlink target in snapshots/: `../../blobs/{sha}` (+1 `../` per subdirectory of the file).
     static func relativeBlobTarget(for file: PinnedHFFile) -> String {
         let depth = file.filename.split(separator: "/").count - 1
         return String(repeating: "../", count: 2 + depth) + "blobs/" + file.sha256
     }
 
-    // MARK: Odczyt
+    // MARK: Reading
 
     func blobHasExpectedSize(_ file: PinnedHFFile) -> Bool {
         Self.fileSize(blobURL(file)) == file.size
     }
 
-    /// Blob jest i ma zgodną sumę (z pamięci weryfikacji albo — raz — liczoną od nowa).
-    /// Zła suma: traktuj jak brak, nie kasuj cudzego pliku (PC-012, „Odczyt” p. 2).
+    /// The blob exists and has a matching checksum (from the verification memory or, once, recomputed).
+    /// Wrong checksum: treat as missing, do not delete someone else's file (PC-012, „Odczyt” (Reading) item 2).
     func verifiedBlobExists(_ file: PinnedHFFile) -> Bool {
         let blob = blobURL(file)
         guard blobHasExpectedSize(file) else { return false }
@@ -261,14 +261,14 @@ struct HFHubCache: Sendable {
         return false
     }
 
-    // MARK: Zapis
+    // MARK: Writing
 
     func ensureRootExists() throws {
         let fm = FileManager.default
         try fm.createDirectory(at: root, withIntermediateDirectories: true)
         let tag = root.appendingPathComponent("CACHEDIR.TAG")
         if !fm.fileExists(atPath: tag.path) {
-            // Ten sam nagłówek co w huggingface_hub.
+            // The same header as in huggingface_hub.
             let body = "Signature: 8a477f597d28d172789f06886806bc55\n"
                 + "# This file is a cache directory tag created by huggingface_hub.\n"
                 + "# For information about cache directory tags, see:\n#\thttps://bford.info/cachedir/\n"
@@ -276,7 +276,7 @@ struct HFHubCache: Sendable {
         }
     }
 
-    /// Tworzy (albo poprawia) względny symlink `snapshots/{commit}/{plik}` -> `../../blobs/{sha}`.
+    /// Creates (or fixes) the relative symlink `snapshots/{commit}/{file}` -> `../../blobs/{sha}`.
     @discardableResult
     func ensureSnapshotLink(_ file: PinnedHFFile) throws -> URL {
         let fm = FileManager.default
@@ -287,15 +287,15 @@ struct HFHubCache: Sendable {
             if existing == target { return link }
             try fm.removeItem(at: link)
         } else if Self.entryExists(link) {
-            // Zwykły plik (np. kopia na systemie bez symlinków) — zostawiamy, nie jest nasz.
+            // A regular file (e.g. a copy on a system without symlinks) — leave it, it is not ours.
             return link
         }
         try fm.createSymbolicLink(atPath: link.path, withDestinationPath: target)
         return link
     }
 
-    /// Kończy pobieranie: sprawdza rozmiar i SHA-256 `.incomplete`, potem atomowy rename na blob.
-    /// Przy niezgodności `.incomplete` jest usuwany. Wołać pod blokadą.
+    /// Finishes the download: checks the size and SHA-256 of `.incomplete`, then an atomic rename to the blob.
+    /// On mismatch `.incomplete` is removed. Call under the lock.
     func finalizeIncomplete(_ file: PinnedHFFile) throws {
         let incomplete = incompleteURL(file)
         guard Self.fileSize(incomplete) == file.size else {
@@ -314,17 +314,17 @@ struct HFHubCache: Sendable {
         try ensureSnapshotLink(file)
     }
 
-    // MARK: Migracja ze starego katalogu
+    // MARK: Migration from the old directory
 
     enum MigrationOutcome: Equatable {
-        case migrated        // plik przeniesiony (rename/kopia) do blobs/
-        case alreadyInCache  // blob już był, stary plik usunięty
-        case skipped         // nie nasz przypadek (brak pliku, alias, zły rozmiar/suma)
+        case migrated        // file moved (rename/copy) to blobs/
+        case alreadyInCache  // blob was already there, old file removed
+        case skipped         // not our case (no file, alias, wrong size/checksum)
     }
 
-    /// TASK-85: przenosi `legacyFile` (stary WhisperModels/{plik}) do cache i zostawia w jego
-    /// miejscu alias -> snapshots/. Idempotentne: alias (symlink) jest pomijany.
-    /// Wołać poza wątkiem głównym (liczy SHA-256).
+    /// TASK-85: moves `legacyFile` (the old WhisperModels/{file}) into the cache and leaves an alias -> snapshots/
+    /// in its place. Idempotent: an alias (symlink) is skipped.
+    /// Call off the main thread (computes SHA-256).
     func migrateLegacyFile(at legacyFile: URL, as file: PinnedHFFile) throws -> MigrationOutcome {
         let fm = FileManager.default
         guard Self.entryExists(legacyFile), !Self.isSymlink(legacyFile) else { return .skipped }
@@ -332,7 +332,7 @@ struct HFHubCache: Sendable {
 
         try ensureRootExists()
         guard let lock = try HFFileLock.tryAcquire(at: lockURL(file)) else {
-            // Inny program właśnie zapisuje ten blob — spróbujemy przy następnym starcie.
+            // Another program is writing this blob right now — we will try on the next start.
             return .skipped
         }
         defer { lock.release() }
@@ -351,7 +351,7 @@ struct HFHubCache: Sendable {
                 guard errno == EXDEV else {
                     throw CocoaError(.fileWriteUnknown, userInfo: [NSUnderlyingErrorKey: POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)])
                 }
-                // Inny wolumen: kopia przez .incomplete, potem rename (atomowo w obrębie cache).
+                // Another volume: copy via .incomplete, then rename (atomic within the cache).
                 let incomplete = incompleteURL(file)
                 try? fm.removeItem(at: incomplete)
                 try fm.copyItem(at: legacyFile, to: incomplete)
@@ -361,7 +361,7 @@ struct HFHubCache: Sendable {
             outcome = .migrated
         }
         let snapshot = try ensureSnapshotLink(file)
-        // Stary plik usuwamy dopiero po sukcesie i od razu zastępujemy aliasem.
+        // The old file is removed only after success and immediately replaced with an alias.
         if Self.entryExists(legacyFile) && !Self.isSymlink(legacyFile) {
             try fm.removeItem(at: legacyFile)
         }
@@ -369,9 +369,9 @@ struct HFHubCache: Sendable {
         return outcome
     }
 
-    // MARK: Usuwanie
+    // MARK: Deletion
 
-    /// Usuwa symlink w snapshots/ i blob (pod blokadą), sprząta puste katalogi.
+    /// Removes the symlink in snapshots/ and the blob (under the lock), cleans up empty directories.
     func delete(_ file: PinnedHFFile) throws {
         let fm = FileManager.default
         let lock = try HFFileLock.tryAcquire(at: lockURL(file))
@@ -391,9 +391,9 @@ struct HFHubCache: Sendable {
         }
     }
 
-    // MARK: Pomocnicze
+    // MARK: Helpers
 
-    /// Alias w WhisperModels/: symlink (ścieżka bezwzględna) do snapshots/{commit}/{plik}.
+    /// Alias in WhisperModels/: a symlink (absolute path) to snapshots/{commit}/{file}.
     static func replaceWithAlias(at alias: URL, pointingTo snapshot: URL) throws {
         let fm = FileManager.default
         if let existing = try? fm.destinationOfSymbolicLink(atPath: alias.path) {
@@ -406,7 +406,7 @@ struct HFHubCache: Sendable {
         try fm.createSymbolicLink(atPath: alias.path, withDestinationPath: snapshot.path)
     }
 
-    /// Istnieje wpis (także wiszący symlink) — w odróżnieniu od `fileExists`, które idzie za linkiem.
+    /// The entry exists (including a dangling symlink) — unlike `fileExists`, which follows the link.
     static func entryExists(_ url: URL) -> Bool {
         var st = stat()
         return lstat(url.path, &st) == 0
@@ -417,7 +417,7 @@ struct HFHubCache: Sendable {
         return lstat(url.path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFLNK
     }
 
-    /// Rozmiar pliku (za symlinkiem); `nil`, gdy go nie ma.
+    /// File size (following the symlink); `nil` when it does not exist.
     static func fileSize(_ url: URL) -> Int64? {
         var st = stat()
         guard stat(url.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { return nil }
@@ -430,7 +430,7 @@ struct HFHubCache: Sendable {
         }
     }
 
-    /// SHA-256 strumieniowo (pliki do ~3 GB), małe litery hex.
+    /// SHA-256 streamed (files up to ~3 GB), lowercase hex.
     static func sha256Hex(of url: URL) throws -> String {
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
@@ -444,9 +444,9 @@ struct HFHubCache: Sendable {
     }
 }
 
-// MARK: - Pobieranie do blobs/{sha}.incomplete (wznawialne)
+// MARK: - Download to blobs/{sha}.incomplete (resumable)
 
-/// TASK-85: pobiera przypięty plik do `.incomplete`, dopisując od bieżącego rozmiaru (`Range`).
+/// TASK-85: downloads the pinned file to `.incomplete`, appending from the current size (`Range`).
 final class HFBlobDownloader: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     private let destination: URL
     private let expectedSize: Int64
@@ -516,7 +516,7 @@ final class HFBlobDownloader: NSObject, URLSessionDataDelegate, @unchecked Senda
         cont?.resume(with: result)
     }
 
-    // Przekierowania HF (CDN) mają zachować nagłówek Range.
+    // HF redirects (CDN) must keep the Range header.
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
         var redirected = request
@@ -541,7 +541,7 @@ final class HFBlobDownloader: NSObject, URLSessionDataDelegate, @unchecked Senda
                 try h.truncate(atOffset: UInt64(rangeStart))
                 handle = h
             case 200:
-                // Serwer zignorował Range: zaczynamy od zera.
+                // The server ignored Range: start from zero.
                 let h = try FileHandle(forWritingTo: destination)
                 try h.truncate(atOffset: 0)
                 written = 0
