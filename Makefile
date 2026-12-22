@@ -33,6 +33,11 @@ TEST_SIGN_LEAF ?= ddb5b7b2
 DEVELOPER_ID_IDENTITY ?= Developer ID Application: Jakub Sypianski (XD8WV8UBUS)
 DEVELOPMENT_TEAM_ID ?= XD8WV8UBUS
 NOTARY_PROFILE ?= diktilo-notary
+# Headless alternative to the keychain profile: an App Store Connect API key
+# (set NOTARY_KEY=/path/AuthKey_<id>.p8, NOTARY_KEY_ID and NOTARY_ISSUER, e.g.
+# `export` them in Scripts/release.env). No app-specific password, and it works
+# over ssh because nothing is read from the login keychain.
+NOTARY_AUTH ?= $(if $(NOTARY_KEY_ID),--key "$(NOTARY_KEY)" --key-id "$(NOTARY_KEY_ID)" --issuer "$(NOTARY_ISSUER)",--keychain-profile "$(NOTARY_PROFILE)")
 DIST_DERIVED_DATA := $(CURDIR)/.dist-build
 DIST_DIR := $(CURDIR)/dist
 
@@ -240,7 +245,7 @@ notarize:
 		echo "No dmg found. Run 'make dmg' first, or pass DMG=path/to/file.dmg"; exit 1; \
 	fi
 	@echo "Submitting $(DMG) for notarization (this can take a few minutes)..."
-	xcrun notarytool submit "$(DMG)" --keychain-profile "$(NOTARY_PROFILE)" --wait
+	xcrun notarytool submit "$(DMG)" $(NOTARY_AUTH) --wait
 	@echo "Stapling ticket..."
 	xcrun stapler staple "$(DMG)"
 	@echo "Verifying Gatekeeper acceptance..."
