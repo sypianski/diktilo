@@ -403,6 +403,68 @@ async fn backend_deck_view_tap_dictates_and_view_menu_chord_is_free() {
     }
 }
 
+/// TASK-100: a pad that disappears while the combo is held ends the recording ("hold and speak").
+#[tokio::test]
+async fn backend_pad_lost_while_held_sends_a_release() {
+    let d = tmpdir("be-lost");
+    let p = d.join("event17");
+    let mut data = key(btn_code("BTN_THUMBL").unwrap(), 1);
+    data.extend(key(btn_code("BTN_THUMBR").unwrap(), 1));
+    std::fs::write(&p, data).unwrap();
+    let dev = PadDevice::Evdev(InputDevice { name: "DualSense".into(), path: p });
+    let map = ButtonMap::from_json(
+        r#"{"domyslnie": ["BTN_THUMBL", "BTN_THUMBR"], "tryb": {"domyslnie": "trzymaj"}}"#,
+    )
+    .unwrap();
+    let b = PadBackend::with_devices(vec![dev], map, HotkeyMode::PushToTalk, || None);
+    assert_eq!(collect_exactly(b, 2).await, vec![HotkeyEvent::Pressed, HotkeyEvent::Released]);
+}
+
+/// TASK-100: View held when the controller disappears is not a tap — nobody released it.
+#[tokio::test]
+async fn backend_pad_lost_with_view_down_does_not_dictate() {
+    let d = tmpdir("be-lost-tap");
+    let p = d.join("hidraw7");
+    std::fs::write(&p, deck_report(&[(9, 4)])).unwrap();
+    let b = PadBackend::with_devices(
+        vec![PadDevice::DeckHidraw(p)],
+        ButtonMap::default(),
+        HotkeyMode::PushToTalk,
+        || None,
+    );
+    assert_eq!(collect_exactly(b, 0).await, vec![]);
+}
+
+/// TASK-100: the same button on two pads is two buttons.
+#[test]
+fn buttons_of_two_pads_do_not_mix() {
+    use diktilo_core::hotkey::pad::{PadKind, PadMatcher, PadMatchers, PadPress};
+    let (l3, r3) = (btn_code("BTN_THUMBL").unwrap(), btn_code("BTN_THUMBR").unwrap());
+    let map = ButtonMap::from_json(
+        r#"{"domyslnie": ["BTN_THUMBL", "BTN_THUMBR"], "tryb": {"domyslnie": "trzymaj"}}"#,
+    )
+    .unwrap();
+    let mut m = PadMatchers::new(PadMatcher::new(map, HotkeyMode::PushToTalk).with_hold(true));
+    let at = std::time::Instant::now();
+    let press = |dev: &str, code: u16, pressed: bool, down: &[u16]| PadPress {
+        device: dev.into(),
+        code,
+        pressed,
+        down: down.iter().copied().collect(),
+        at,
+        kind: PadKind::Pad,
+        lost: false,
+    };
+    assert!(m.feed(&press("a", l3, true, &[l3]), || None).is_empty());
+    assert!(m.feed(&press("b", r3, true, &[r3]), || None).is_empty(), "akord z dwóch padów to nie akord");
+    assert_eq!(m.feed(&press("a", r3, true, &[l3, r3]), || None), [HotkeyEvent::Pressed]);
+    assert!(m.feed(&press("b", l3, true, &[l3, r3]), || None).is_empty(), "nagranie już trwa");
+    assert!(m.feed(&press("b", r3, false, &[l3]), || None).is_empty(), "drugi pad nie kończy nagrania pierwszego");
+    assert!(m.feed(&PadPress { lost: true, ..press("b", l3, false, &[]) }, || None).is_empty());
+    assert_eq!(m.feed(&PadPress { lost: true, ..press("a", l3, false, &[r3]) }, || None), [HotkeyEvent::Released]);
+    assert!(m.feed(&PadPress { lost: true, ..press("a", r3, false, &[]) }, || None).is_empty());
+}
+
 #[tokio::test]
 async fn backend_start_fails_with_hint_on_denied_device() {
     use std::os::unix::fs::PermissionsExt;

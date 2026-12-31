@@ -20,11 +20,11 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
-use futures_util::StreamExt;
+use futures_util::{Stream, StreamExt};
 use tokio::sync::mpsc;
 use zbus::proxy::CacheProperties;
 use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
-use zbus::{Connection, Proxy};
+use zbus::{Connection, Message, Proxy};
 
 use super::spec::HotkeySpec;
 use super::{BoxFuture, HotkeyBackend, HotkeyEvent, HotkeyStream};
@@ -34,6 +34,7 @@ pub const PORTAL_DEST: &str = "org.freedesktop.portal.Desktop";
 pub const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
 pub const GLOBAL_SHORTCUTS_IFACE: &str = "org.freedesktop.portal.GlobalShortcuts";
 pub const REQUEST_IFACE: &str = "org.freedesktop.portal.Request";
+pub const SESSION_IFACE: &str = "org.freedesktop.portal.Session";
 /// Shortcut identifier within the portal session.
 pub const SHORTCUT_ID: &str = "diktilo-ptt";
 /// The app-id registered with the portal — it must match the file name `diktilo.desktop`
@@ -224,6 +225,55 @@ struct Established {
     session: String,
     activated: zbus::proxy::SignalStream<'static>,
     deactivated: zbus::proxy::SignalStream<'static>,
+    /// `Session.Closed`: the portal ended the session (also when the user removed the shortcut).
+    closed: zbus::proxy::SignalStream<'static>,
+    /// The portal's bus name changed its owner: it crashed or was restarted, and the session went with it.
+    owner: zbus::proxy::OwnerChangedStream<'static>,
+}
+
+/// Forwards the shortcut signals as [`HotkeyEvent`]s until the receiver disappears or the shortcut session is lost
+/// (`closed` or `owner` yields anything, or a stream ends). Returning drops `tx`: the daemon then finishes the recording
+/// in progress, reports that the shortcut does not work and exits, and systemd starts it again with a new session.
+/// Without this it would wait forever for a shortcut that nobody sends.
+async fn forward_signals(
+    mut activated: impl Stream<Item = Message> + Unpin,
+    mut deactivated: impl Stream<Item = Message> + Unpin,
+    closed: impl Stream,
+    owner: impl Stream,
+    session: &str,
+    tx: mpsc::Sender<HotkeyEvent>,
+) {
+    let mut closed = std::pin::pin!(closed);
+    let mut owner = std::pin::pin!(owner);
+    loop {
+        let (member, msg) = tokio::select! {
+            biased;
+            m = activated.next() => ("Activated", m),
+            m = deactivated.next() => ("Deactivated", m),
+            _ = closed.next() => {
+                tracing::error!("portal: sesja skrótu została zamknięta");
+                return;
+            }
+            _ = owner.next() => {
+                tracing::error!("portal: xdg-desktop-portal zniknął albo wystartował ponownie, sesja skrótu przepadła");
+                return;
+            }
+        };
+        let Some(msg) = msg else {
+            tracing::error!("portal: koniec sygnałów (połączenie z D-Bus zerwane)");
+            return;
+        };
+        type Sig = (OwnedObjectPath, String, u64, HashMap<String, OwnedValue>);
+        let Ok((sess, id, _ts, _)) = msg.body().deserialize::<Sig>() else {
+            tracing::warn!(member, "portal: niepoprawne ciało sygnału");
+            continue;
+        };
+        if let Some(ev) = signal_to_event(member, sess.as_str(), session, &id) {
+            if tx.send(ev).await.is_err() {
+                return;
+            }
+        }
+    }
 }
 
 pub struct PortalBackend {
@@ -337,6 +387,19 @@ impl PortalBackend {
             .await?;
         let session = session_handle_from(&res)?;
         let session_path = ObjectPath::try_from(session.as_str()).map_err(portal_err)?;
+        let closed = zbus::proxy::Builder::<Proxy>::new(&self.conn)
+            .destination(PORTAL_DEST)
+            .and_then(|b| b.path(session.clone()))
+            .and_then(|b| b.interface(SESSION_IFACE))
+            .map_err(portal_err)?
+            .cache_properties(CacheProperties::No)
+            .build()
+            .await
+            .map_err(portal_err)?
+            .receive_signal("Closed")
+            .await
+            .map_err(portal_err)?;
+        let owner = proxy.receive_owner_changed().await.map_err(portal_err)?;
 
         let token = new_token("b");
         let opts = HashMap::from([("handle_token", Value::from(token.as_str()))]);
@@ -353,6 +416,8 @@ impl PortalBackend {
             session,
             activated,
             deactivated,
+            closed,
+            owner,
         });
         Ok(())
     }
@@ -370,8 +435,10 @@ impl HotkeyBackend for PortalBackend {
             }
             let Some(Established {
                 session,
-                mut activated,
-                mut deactivated,
+                activated,
+                deactivated,
+                closed,
+                owner,
             }) = self.established.take()
             else {
                 return Err(portal_err("brak sesji po establish"));
@@ -381,25 +448,45 @@ impl HotkeyBackend for PortalBackend {
             let conn = self.conn.clone();
             let task = tokio::spawn(async move {
                 let _conn = conn; // the portal session lives with the connection
-                loop {
-                    let (member, msg) = tokio::select! {
-                        m = activated.next() => ("Activated", m),
-                        m = deactivated.next() => ("Deactivated", m),
-                    };
-                    let Some(msg) = msg else { return };
-                    type Sig = (OwnedObjectPath, String, u64, HashMap<String, OwnedValue>);
-                    let Ok((sess, id, _ts, _)) = msg.body().deserialize::<Sig>() else {
-                        tracing::warn!(member, "portal: niepoprawne ciało sygnału");
-                        continue;
-                    };
-                    if let Some(ev) = signal_to_event(member, sess.as_str(), &session, &id) {
-                        if tx.send(ev).await.is_err() {
-                            return;
-                        }
-                    }
-                }
+                forward_signals(activated, deactivated, closed, owner, &session, tx).await;
             });
             Ok(HotkeyStream::new(rx, task))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_util::stream;
+
+    const SESSION: &str = "/org/freedesktop/portal/desktop/session/1_42/s";
+
+    fn signal(member: &'static str) -> Message {
+        let opts: HashMap<&str, Value> = HashMap::new();
+        Message::signal(PORTAL_PATH, GLOBAL_SHORTCUTS_IFACE, member)
+            .unwrap()
+            .build(&(ObjectPath::try_from(SESSION).unwrap(), SHORTCUT_ID, 0u64, opts))
+            .unwrap()
+    }
+
+    /// Events delivered before the stream closed; fails when it stays open.
+    async fn events(closed: impl Stream, owner: impl Stream) -> Vec<HotkeyEvent> {
+        let (tx, mut rx) = mpsc::channel(8);
+        let pressed = stream::iter([signal("Activated")]).chain(stream::pending());
+        let run = forward_signals(pressed, stream::pending(), closed, owner, SESSION, tx);
+        tokio::time::timeout(Duration::from_secs(5), run).await.expect("utrata sesji kończy strumień");
+        let mut out = Vec::new();
+        while let Some(ev) = rx.recv().await {
+            out.push(ev);
+        }
+        out
+    }
+
+    /// TASK-106: a session closed by the portal and a restart of the portal end the event stream.
+    #[tokio::test]
+    async fn lost_session_closes_the_event_stream() {
+        assert_eq!(events(stream::iter([()]), stream::pending::<()>()).await, [HotkeyEvent::Pressed]);
+        assert_eq!(events(stream::pending::<()>(), stream::iter([()])).await, [HotkeyEvent::Pressed]);
     }
 }

@@ -453,6 +453,7 @@ async fn paste_tool_missing_leaves_text_in_clipboard() {
         Notification::ClipboardOnly {
             preview,
             reason: Some(reason),
+            partial: false,
         } => {
             assert_eq!(preview, &fin(&expected));
             assert!(reason.contains("wklejenie"), "{reason}");
@@ -802,6 +803,40 @@ async fn spawn_batch_server_many(reply: &'static str) -> (String, Arc<std::sync:
         }
     });
     (base, posts)
+}
+
+/// TASK-101: a segment that could not be typed is reported although recording continues, and its text goes to a file,
+/// because the next segment replaces it in the clipboard.
+#[tokio::test]
+async fn segment_that_was_not_typed_is_reported_and_saved() {
+    let (base, _posts) = spawn_batch_server_many("odcinek długiej wypowiedzi").await;
+    let mut h = start(
+        "segment-fail",
+        Opts {
+            speaches: base,
+            tools: vec![("wl-copy", 0), ("wtype", 1)],
+            max_recording_secs: Some(1),
+            audio_tail: "sleep 1; cat '{pcm}'; exec sleep 30",
+            ..Opts::default()
+        },
+    );
+    h.inj.press().await;
+    h.wait_notes(1).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    h.clock.advance(Duration::from_secs(1));
+    let first = h.report().await;
+    let saved = first.rescued.clone().expect("odcinek w pliku ratunkowym");
+    assert_eq!(std::fs::read_to_string(&saved).unwrap(), "odcinek długiej wypowiedzi");
+    let notes = h.notes.all();
+    let failed = notes.iter().find(|n| matches!(n, Notification::SegmentFailed { .. })).expect("powiadomienie");
+    assert!(matches!(failed, Notification::SegmentFailed { saved: Some(p), .. } if *p == saved));
+    assert!(!failed.body().contains("wypowiedzi"), "bez treści dyktanda: {}", failed.body());
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    h.inj.release().await;
+    let last = h.report().await;
+    assert!(last.rescued.is_none(), "ostatni odcinek zostaje w schowku");
+    assert!(matches!(h.notes.all().last().unwrap(), Notification::ClipboardOnly { partial: false, .. }));
+    h.shutdown().await;
 }
 
 /// TASK-70 AC1/AC5/AC6: a synthetic recording longer than the segment limit (1 s on the daemon

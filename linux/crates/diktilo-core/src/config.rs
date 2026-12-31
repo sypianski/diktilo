@@ -1063,9 +1063,9 @@ fn expand_home_path(p: &str) -> PathBuf {
     }
 }
 
-/// HTTP(S) address for feedback: `https://…` or `http://` solely to loopback; no whitespace,
+/// HTTP(S) address that receives a token (feedback, korekto): `https://…` or `http://` solely to loopback; no whitespace,
 /// no credentials in the address, up to 512 characters.
-fn http_url_problem(u: &str) -> Option<&'static str> {
+pub(crate) fn http_url_problem(u: &str) -> Option<&'static str> {
     if u.chars().count() > 512 || u.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Some("do 512 znaków, bez spacji i znaków sterujących");
     }

@@ -58,6 +58,8 @@ pub enum Notification {
     ClipboardOnly {
         preview: String,
         reason: Option<String>,
+        /// Typing was interrupted: the window may have a part of the text.
+        partial: bool,
     },
     /// Recording empty or nothing recognised.
     NothingRecognized,
@@ -84,6 +86,9 @@ pub enum Notification {
     /// Continuous buffer (TASK-70 AC1): segment `part - 1` went to recognition, recording
     /// continues without a gap as segment `part`. No sound and no state change.
     SegmentSplit { part: u32 },
+    /// A segment of the continuous buffer was not recognised or not typed, and recording continues: no state change.
+    /// `saved` = the file with the recording or the text (the clipboard will be overwritten by the next segment).
+    SegmentFailed { error: String, saved: Option<PathBuf> },
 }
 
 impl Notification {
@@ -96,6 +101,9 @@ impl Notification {
             Notification::ClipboardOnly { reason: None, .. } => {
                 tr("skopiowano do schowka", "copied to the clipboard")
             }
+            Notification::ClipboardOnly { partial: true, .. } => {
+                tr("wpisano tylko część tekstu", "only a part of the text was typed")
+            }
             Notification::ClipboardOnly { .. } => tr("tekst jest w schowku", "the text is in the clipboard"),
             Notification::NothingRecognized => tr("nic nie rozpoznano", "nothing recognised"),
             Notification::Rejected { .. } => tr("nagranie odrzucone", "recording rejected"),
@@ -105,6 +113,9 @@ impl Notification {
             Notification::HotkeyFailed { .. } => tr("skrót nie działa", "the shortcut does not work"),
             Notification::LimitApproaching { .. } => tr("limit nagrania blisko", "recording limit is near"),
             Notification::SegmentSplit { .. } => tr("nagrywam dalej", "still recording"),
+            Notification::SegmentFailed { .. } => {
+                tr("część dyktanda nie została wpisana", "a part of the dictation was not typed")
+            }
         };
         format!("Diktilo: {text}")
     }
@@ -153,11 +164,30 @@ impl Notification {
             },
             Notification::ClipboardOnly {
                 preview,
+                partial: true,
+                reason,
+            } => {
+                let r = reason.as_deref().unwrap_or("timeout");
+                tr(
+                    format!(
+                        "{preview}\nWpisywanie przerwano ({r}); w oknie może być tylko początek tekstu. \
+                         Całość jest w schowku: usuń wpisany fragment i wklej ręcznie, Ctrl+V."
+                    ),
+                    format!(
+                        "{preview}\nTyping was interrupted ({r}); the window may have only the beginning of the text. \
+                         All of it is in the clipboard: delete the typed part and paste it yourself, Ctrl+V."
+                    ),
+                )
+            }
+            Notification::ClipboardOnly {
+                preview,
                 reason: None,
+                ..
             } => format!("{preview}\n{}", tr("Wklej ręcznie: Ctrl+V.", "Paste it yourself: Ctrl+V.")),
             Notification::ClipboardOnly {
                 preview,
                 reason: Some(r),
+                ..
             } => tr(
                 format!(
                     "{preview}\nNie udało się wpisać tekstu ({r}). Wklej ręcznie: Ctrl+V. \
@@ -229,6 +259,13 @@ impl Notification {
                 format!("Poprzedni odcinek idzie do rozpoznania; nagrywam odcinek {part}."),
                 format!("The previous segment is being recognised; recording segment {part}."),
             ),
+            Notification::SegmentFailed { error, saved } => {
+                let mut s = format!("{error}\n{}", tr("Nagrywanie trwa dalej.", "Recording continues."));
+                if let Some(p) = saved {
+                    s.push_str(&format!("\n{}: {}", tr("Zapisano w pliku", "Saved to a file"), p.display()));
+                }
+                s
+            }
         }
     }
 
@@ -441,6 +478,7 @@ impl BeepNotifier {
             Notification::Cancelled => Some(Sound::Cancel),
             Notification::LimitApproaching { .. } => Some(Sound::Warn),
             Notification::SegmentSplit { .. } => None,
+            Notification::ClipboardOnly { partial: true, .. } => Some(Sound::Error),
             Notification::Pasted { .. } | Notification::ClipboardOnly { .. } => Some(Sound::Done),
             Notification::Rejected { .. } => None,
             Notification::NothingRecognized => Some(Sound::Error),
@@ -619,8 +657,15 @@ mod tests {
         let b = Notification::ClipboardOnly {
             preview: "ala".into(),
             reason: Some("brak wtype".into()),
+            partial: false,
         }
         .body();
         assert!(b.contains("Ctrl+V") && b.contains("brak wtype"));
+        let n = Notification::ClipboardOnly {
+            preview: "ala".into(),
+            reason: Some("timeout".into()),
+            partial: true,
+        };
+        assert!(n.summary().contains("część") && n.body().contains("Całość jest w schowku"));
     }
 }

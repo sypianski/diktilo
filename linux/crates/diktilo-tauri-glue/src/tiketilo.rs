@@ -156,6 +156,10 @@ pub struct ViewTap {
 impl ViewTap {
     /// Feeds the machine a button change; `true` = a View tap has just finished.
     pub fn feed(&mut self, p: &PadPress, now: Instant) -> bool {
+        if p.lost {
+            *self = Self::default(); // the pad is gone, nobody released View
+            return false;
+        }
         if p.code == BTN_VIEW {
             if p.pressed {
                 self.since = Some(now);
@@ -224,7 +228,20 @@ mod tests {
             down: down.iter().copied().collect::<BTreeSet<_>>(),
             at,
             kind: PadKind::Deck,
+            lost: false,
         }
+    }
+
+    #[test]
+    fn disconnected_pad_is_not_a_view_tap() {
+        let t0 = Instant::now();
+        let mut tap = ViewTap::default();
+        assert!(!tap.feed(&press(BTN_VIEW, true, &[BTN_VIEW], t0), t0));
+        let lost = PadPress { lost: true, ..press(BTN_VIEW, false, &[], t0) };
+        assert!(!tap.feed(&lost, t0 + Duration::from_millis(50)));
+        // after reconnecting an ordinary tap works
+        assert!(!tap.feed(&press(BTN_VIEW, true, &[BTN_VIEW], t0), t0));
+        assert!(tap.feed(&press(BTN_VIEW, false, &[], t0), t0 + Duration::from_millis(50)));
     }
 
     #[test]

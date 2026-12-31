@@ -196,6 +196,33 @@ async fn backend_reads_synthetic_device_file() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// TASK-100: keys held on a keyboard that disappears are released, those on another one stay.
+#[test]
+fn lost_keyboard_releases_only_its_own_keys() {
+    let mut m = KeyMatcher::new(HotkeySpec::parse("Ctrl+F9").unwrap());
+    assert_eq!(m.feed_from(0, key(KEY_LEFTCTRL, 1)), None);
+    assert_eq!(m.feed_from(1, key(KEY_F9, 1)), Some(HotkeyEvent::Pressed), "Ctrl z innej klawiatury");
+    assert_eq!(m.feed_from(0, key(KEY_F9, 0)), None, "to nie ten klawisz jest trzymany");
+    assert_eq!(m.device_lost(0), None);
+    assert_eq!(m.device_lost(1), Some(HotkeyEvent::Released));
+    assert_eq!(m.device_lost(1), None);
+    // the lost Ctrl is no longer held
+    assert_eq!(m.feed_from(2, key(KEY_F9, 1)), None);
+}
+
+#[tokio::test]
+async fn keyboard_unplugged_while_the_shortcut_is_held_sends_a_release() {
+    let dir = std::env::temp_dir().join(format!("diktilo-evdev-lost-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("event98");
+    std::fs::write(&path, key(KEY_F9, 1).to_bytes()).unwrap();
+    let backend = EvdevBackend::with_devices(vec![InputDevice { name: "fake".into(), path }]);
+    let mut stream = Box::new(backend).start(HotkeySpec::parse("F9").unwrap()).await.unwrap();
+    assert_eq!(stream.recv().await, Some(HotkeyEvent::Pressed));
+    assert_eq!(stream.recv().await, Some(HotkeyEvent::Released));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 #[tokio::test]
 async fn backend_missing_device_gives_error() {
     let backend = EvdevBackend::with_devices(vec![InputDevice {

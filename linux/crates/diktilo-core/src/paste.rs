@@ -21,7 +21,7 @@
 //! tokio does not have the `process` feature, so subprocesses go through `std::process`
 //! in `spawn_blocking`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -32,7 +32,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
 use crate::error::{Error, Result};
-use crate::focus::{CommandRunner, MissingAtom};
+use crate::focus::{capture, CommandError, CommandRunner, MissingAtom};
 
 /// Variable overriding (instead of `PATH`) the list of directories where we look for tools.
 pub const TOOL_PATH_ENV: &str = "DIKTILO_PASTE_TOOL_PATH";
@@ -131,6 +131,9 @@ pub struct PasteOutcome {
     pub clipboard_tool: Option<&'static str>,
     /// The tool that typed/pasted the text (`None` = not typed).
     pub pasted_with: Option<&'static str>,
+    /// Typing was interrupted (`pasted_with` is then `None`): the window may already have a part of the text, so no
+    /// other tool was tried.
+    pub partial: bool,
     /// All failed attempts, in order.
     pub failures: Vec<PasteFailure>,
 }
@@ -342,13 +345,38 @@ fn paste_invocations(
     }
 }
 
-/// Default time limit of a single paste subprocess (B6).
+/// Default time limit of a single paste subprocess (B6); typing gets more ([`typing_timeout`]).
 pub const DEFAULT_TOOL_TIMEOUT: Duration = Duration::from_secs(20);
 
 use crate::spawn_util::spawn_retry;
 
+/// Time limit of typing `chars` characters one by one: `base` plus a few times the default delay of the tool
+/// (xdotool 8–12 ms per character, ydotool 40 ms). With a constant limit a long text was cut off halfway.
+fn typing_timeout(tool: Tool, chars: usize, base: Duration) -> Duration {
+    let per_char = match tool {
+        Tool::Ydotool => Duration::from_millis(120),
+        Tool::Xdotool => Duration::from_millis(40),
+        _ => Duration::from_millis(10),
+    };
+    base + per_char.saturating_mul(u32::try_from(chars).unwrap_or(u32::MAX))
+}
+
+/// A failed run of a tool.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ToolError {
+    message: String,
+    /// Killed after the time limit: a part (or all) of its work may be done.
+    timed_out: bool,
+}
+
+impl ToolError {
+    fn failed(message: impl Into<String>) -> Self {
+        Self { message: message.into(), timed_out: false }
+    }
+}
+
 /// Runs the tool, passes stdin, waits for completion for at most `timeout`.
-/// After the limit is exceeded the process is killed, and the result is an error containing "timeout".
+/// After the limit is exceeded the process is killed, and the result is an error with `timed_out`.
 /// `quiet` — stdout/stderr to `/dev/null` (clipboard tools fork a daemon that
 /// holds these descriptors, so waiting for their EOF would hang the call).
 fn run(
@@ -356,7 +384,7 @@ fn run(
     inv: &Invocation,
     quiet: bool,
     timeout: Duration,
-) -> std::result::Result<(), String> {
+) -> std::result::Result<(), ToolError> {
     run_env(exe, inv, quiet, timeout, &[])
 }
 
@@ -367,7 +395,7 @@ fn run_env(
     quiet: bool,
     timeout: Duration,
     envs: &[(&str, &str)],
-) -> std::result::Result<(), String> {
+) -> std::result::Result<(), ToolError> {
     let mut cmd = Command::new(exe);
     cmd.args(&inv.args)
         .envs(envs.iter().copied())
@@ -378,7 +406,7 @@ fn run_env(
         })
         .stdout(Stdio::null())
         .stderr(if quiet { Stdio::null() } else { Stdio::piped() });
-    let mut child = spawn_retry(&mut cmd).map_err(|e| format!("uruchomienie: {e}"))?;
+    let mut child = spawn_retry(&mut cmd).map_err(|e| ToolError::failed(format!("uruchomienie: {e}")))?;
     let deadline = Instant::now() + timeout;
 
     // stdin in a separate thread: a tool that does not read cannot block us
@@ -404,15 +432,15 @@ fn run_env(
         match child.try_wait() {
             Ok(Some(st)) => break st,
             Ok(None) => {}
-            Err(e) => return Err(format!("oczekiwanie: {e}")),
+            Err(e) => return Err(ToolError::failed(format!("oczekiwanie: {e}"))),
         }
         if Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(format!(
-                "timeout po {} s (proces zabity)",
-                timeout.as_secs_f32()
-            ));
+            return Err(ToolError {
+                message: format!("timeout po {} s (proces zabity)", timeout.as_secs_f32()),
+                timed_out: true,
+            });
         }
         std::thread::sleep(Duration::from_millis(5));
     };
@@ -421,7 +449,7 @@ fn run_env(
         // BrokenPipe = the tool closed its input early; the status decides the result.
         if let Ok(Err(e)) = w.join() {
             if e.kind() != std::io::ErrorKind::BrokenPipe && status.success() {
-                return Err(format!("zapis na stdin: {e}"));
+                return Err(ToolError::failed(format!("zapis na stdin: {e}")));
             }
         }
     }
@@ -434,11 +462,11 @@ fn run_env(
             .unwrap_or_default();
         let err = String::from_utf8_lossy(&raw);
         let err = err.trim();
-        Err(if err.is_empty() {
+        Err(ToolError::failed(if err.is_empty() {
             format!("kod wyjścia: {status}")
         } else {
             format!("kod wyjścia: {status} ({err})")
-        })
+        }))
     }
 }
 
@@ -472,47 +500,18 @@ struct ToolDirsRunner<'a> {
 impl CommandRunner for ToolDirsRunner<'_> {
     fn run(&self, program: &str, args: &[&str], display: Option<&str>) -> Option<String> {
         let exe = find_in_dirs(program, self.dirs)?;
+        capture(&exe, args, display, PROBE_TIMEOUT).ok()
+    }
+
+    fn run_checked(
+        &self,
+        program: &str,
+        args: &[&str],
+        display: Option<&str>,
+    ) -> std::result::Result<String, CommandError> {
+        let exe = find_in_dirs(program, self.dirs).ok_or(CommandError::Failed)?;
         capture(&exe, args, display, PROBE_TIMEOUT)
     }
-}
-
-/// Runs the tool and returns stdout (None = no tool, error, exit code != 0 or timeout).
-fn capture(exe: &Path, args: &[&str], display: Option<&str>, timeout: Duration) -> Option<String> {
-    let mut cmd = Command::new(exe);
-    cmd.args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    if let Some(d) = display {
-        cmd.env("DISPLAY", d);
-    }
-    let mut child = spawn_retry(&mut cmd).ok()?;
-    let mut so = child.stdout.take()?;
-    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
-    std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = std::io::Read::read_to_end(&mut so, &mut buf);
-        let _ = tx.send(buf);
-    });
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break st,
-            Ok(None) => {}
-            Err(_) => return None,
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            return None;
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    };
-    if !status.success() {
-        return None;
-    }
-    let raw = rx.recv_timeout(Duration::from_millis(500)).ok()?;
-    Some(String::from_utf8_lossy(&raw).into_owned())
 }
 
 /// The focused display for `xdotool_gamescope` ([`crate::focus::gamescope_display_with`]:
@@ -546,7 +545,47 @@ pub const DEFAULT_DBUS_SEND: &str = "konsole";
 /// Longer text does not safely fit in a single `busctl` argument; that goes through `xdotool`.
 const DBUS_SEND_MAX_BYTES: usize = 60 * 1024;
 
-/// D-Bus service and path of the current Konsole session with focus on `display`
+/// Ids of the direct children of `parent` in the output of `busctl --list tree` (`/Windows/2` → 2).
+fn object_ids(tree: &str, parent: &str) -> BTreeSet<u32> {
+    tree.lines()
+        .filter_map(|l| l.trim().strip_prefix(parent)?.parse().ok())
+        .collect()
+}
+
+/// D-Bus path of the Konsole window with focus on `display`. One process may have several windows, and nothing on
+/// `/Windows/<n>` says which X11 window it is; `/konsole/MainWindow_<m>` does (`winId`). Main windows take the
+/// lowest free number and `/Windows` ids only grow, so the same set of numbers means the same windows. After some
+/// windows were closed the sets may differ — then it is not known which window it is (`Err`).
+fn konsole_window(runner: &dyn CommandRunner, display: &str, service: &str) -> std::result::Result<String, String> {
+    let tree = runner
+        .run("busctl", &["--user", "--list", "tree", service], None)
+        .ok_or("Konsole nie podała listy okien (D-Bus niedostępny)")?;
+    let windows = object_ids(&tree, "/Windows/");
+    if windows.len() == 1 {
+        return Ok(format!("/Windows/{}", windows.first().unwrap()));
+    }
+    let main = object_ids(&tree, "/konsole/MainWindow_");
+    if windows.is_empty() || windows != main {
+        return Err("nie wiem, które okno Konsole ma fokus".into());
+    }
+    let focused: u64 = runner
+        .run("xdotool", &["getwindowfocus"], Some(display))
+        .and_then(|o| o.trim().parse().ok())
+        .ok_or("nie znam okna z fokusem")?;
+    main.iter()
+        .find(|n| {
+            let path = format!("/konsole/MainWindow_{n}");
+            runner
+                .run("busctl", &["--user", "--", "call", service, &path, "org.kde.KMainWindow", "winId"], None)
+                // reply: `x 4194311`
+                .and_then(|o| o.split_whitespace().nth(1)?.parse::<u64>().ok())
+                == Some(focused)
+        })
+        .map(|n| format!("/Windows/{n}"))
+        .ok_or_else(|| "żadne okno Konsole nie ma fokusu".into())
+}
+
+/// D-Bus service and path of the current session in the Konsole window with focus on `display`
 /// (`org.kde.konsole-<pid>`, `/Sessions/<n>`). The overlay uses this too, to ask about the profile.
 pub(crate) fn konsole_session(runner: &dyn CommandRunner, display: &str) -> std::result::Result<(String, String), String> {
     let pid: u32 = runner
@@ -554,10 +593,11 @@ pub(crate) fn konsole_session(runner: &dyn CommandRunner, display: &str) -> std:
         .and_then(|o| o.trim().parse().ok())
         .ok_or("nie znam pid okna z fokusem")?;
     let service = format!("org.kde.konsole-{pid}");
+    let window = konsole_window(runner, display, &service)?;
     let session: u32 = runner
         .run(
             "busctl",
-            &["--user", "--", "call", &service, "/Windows/1", "org.kde.konsole.Window", "currentSession"],
+            &["--user", "--", "call", &service, &window, "org.kde.konsole.Window", "currentSession"],
             None,
         )
         // reply: `i 1`
@@ -569,21 +609,30 @@ pub(crate) fn konsole_session(runner: &dyn CommandRunner, display: &str) -> std:
 /// Inserts the whole `text` into the Konsole session with focus on `display` (`Session.sendText` over D-Bus).
 /// Konsole refuses by default ("Security sensitive DBus API is disabled") — you have to enable
 /// `EnableSecuritySensitiveDBusAPI=true` in the `[KonsoleWindow]` group in `konsolerc` and restart it.
-/// `Err` = nothing was inserted, the caller falls back to typing character by character.
-fn konsole_send_text(runner: &dyn CommandRunner, display: &str, text: &str) -> std::result::Result<(), String> {
+/// `Err` without `timed_out` = nothing was inserted, the caller falls back to typing character by character.
+/// `Err` with `timed_out` = Konsole did not answer in time and may still insert the text.
+fn konsole_send_text(runner: &dyn CommandRunner, display: &str, text: &str) -> std::result::Result<(), ToolError> {
     if text.len() > DBUS_SEND_MAX_BYTES {
-        return Err("tekst za długi na jeden argument".into());
+        return Err(ToolError::failed("tekst za długi na jeden argument"));
     }
-    let (service, path) = konsole_session(runner, display)?;
+    let (service, path) = konsole_session(runner, display).map_err(ToolError::failed)?;
     // `--` after `--user`: text starting with `-` must not be taken as a busctl option
     runner
-        .run(
+        .run_checked(
             "busctl",
             &["--user", "--", "call", &service, &path, "org.kde.konsole.Session", "sendText", "s", text],
             None,
         )
         .map(|_| ())
-        .ok_or_else(|| "Konsole odmówiła sendText (włącz EnableSecuritySensitiveDBusAPI w konsolerc)".into())
+        .map_err(|e| match e {
+            CommandError::TimedOut => ToolError {
+                message: "timeout: Konsole nie odpowiedziała na sendText".into(),
+                timed_out: true,
+            },
+            CommandError::Failed => {
+                ToolError::failed("Konsole odmówiła sendText (włącz EnableSecuritySensitiveDBusAPI w konsolerc)")
+            }
+        })
 }
 
 /// The `xdotool type` call for gamescope: the text ONLY via stdin (`--file -`),
@@ -718,13 +767,30 @@ impl Paster {
                     out.pasted_with = Some("konsole-dbus");
                     return;
                 }
-                Err(e) => tracing::info!("wstawienie naraz przez D-Bus nie wyszło ({e}) — wpisuję znak po znaku"),
+                // the whole text may still appear in the terminal — typing it again would double it
+                Err(e) if e.timed_out => {
+                    out.partial = true;
+                    out.failures.push(PasteFailure {
+                        step: PasteStep::Paste,
+                        tool: Some("konsole-dbus"),
+                        error: e.message,
+                    });
+                    return;
+                }
+                Err(e) => tracing::info!(
+                    "wstawienie naraz przez D-Bus nie wyszło ({}) — wpisuję znak po znaku",
+                    e.message
+                ),
             }
         }
         let inv = gamescope_type_invocation(text);
-        match run_env(xdotool, &inv, false, self.timeout, &[("DISPLAY", display)]) {
+        let limit = typing_timeout(Tool::Xdotool, text.chars().count(), self.timeout);
+        match run_env(xdotool, &inv, false, limit, &[("DISPLAY", display)]) {
             Ok(()) => out.pasted_with = Some(Tool::Xdotool.name()),
-            Err(e) => fail(out, format!("{display}: {e}")),
+            Err(e) => {
+                out.partial = e.timed_out;
+                fail(out, format!("{display}: {}", e.message));
+            }
         }
     }
 
@@ -775,10 +841,10 @@ impl Paster {
                     out.clipboard_tool = Some(tool.name());
                     break;
                 }
-                Err(error) => out.failures.push(PasteFailure {
+                Err(e) => out.failures.push(PasteFailure {
                     step: PasteStep::Clipboard,
                     tool: Some(tool.name()),
-                    error,
+                    error: e.message,
                 }),
             }
         }
@@ -800,13 +866,23 @@ impl Paster {
             }
             'tools: for tool in cands {
                 let Some(path) = exe(tool) else { continue };
-                for inv in paste_invocations(tool, self.mode, self.shortcut, text) {
-                    if let Err(error) = run(&path, &inv, false, self.timeout) {
+                let limit = match self.mode {
+                    PasteMode::Type => typing_timeout(tool, text.chars().count(), self.timeout),
+                    _ => self.timeout,
+                };
+                for (i, inv) in paste_invocations(tool, self.mode, self.shortcut, text).iter().enumerate() {
+                    if let Err(e) = run(&path, inv, false, limit) {
                         out.failures.push(PasteFailure {
                             step: PasteStep::Paste,
                             tool: Some(tool.name()),
-                            error,
+                            error: e.message,
                         });
+                        // a part of the text may be in the window already (`i` > 0: earlier pieces surely are):
+                        // another tool would type the beginning for the second time
+                        if e.timed_out || i > 0 {
+                            out.partial = true;
+                            break 'tools;
+                        }
                         continue 'tools;
                     }
                 }
@@ -846,23 +922,100 @@ mod tests {
         pid: Option<&'static str>,
         session: Option<&'static str>,
         send_ok: bool,
+        /// Output of `busctl --list tree`.
+        tree: &'static str,
+        /// X11 id of the focused window; `winId` of `MainWindow_<n>` is 100 + n.
+        focused: &'static str,
+        send_times_out: bool,
         calls: std::cell::RefCell<Vec<Vec<String>>>,
     }
 
     impl CommandRunner for FakeRunner {
         fn run(&self, program: &str, args: &[&str], _display: Option<&str>) -> Option<String> {
             self.calls.borrow_mut().push(std::iter::once(program).chain(args.iter().copied()).map(String::from).collect());
-            match (program, args.contains(&"sendText")) {
-                ("xdotool", _) => self.pid.map(String::from),
-                ("busctl", false) => self.session.map(String::from),
-                ("busctl", true) => self.send_ok.then(String::new),
+            match program {
+                "xdotool" if args.contains(&"getwindowpid") => self.pid.map(String::from),
+                "xdotool" => Some(self.focused.into()),
+                "busctl" if args.contains(&"tree") => Some(self.tree.into()),
+                "busctl" if args.contains(&"sendText") => self.send_ok.then(String::new),
+                "busctl" if args.contains(&"winId") => {
+                    let n = args.iter().find_map(|a| a.strip_prefix("/konsole/MainWindow_"))?;
+                    Some(format!("x {}\n", 100 + n.parse::<u32>().unwrap()))
+                }
+                "busctl" => self.session.map(String::from),
                 _ => None,
             }
+        }
+
+        fn run_checked(
+            &self,
+            program: &str,
+            args: &[&str],
+            display: Option<&str>,
+        ) -> std::result::Result<String, CommandError> {
+            if self.send_times_out && args.contains(&"sendText") {
+                return Err(CommandError::TimedOut);
+            }
+            self.run(program, args, display).ok_or(CommandError::Failed)
         }
     }
 
     fn fake(pid: Option<&'static str>, session: Option<&'static str>, send_ok: bool) -> FakeRunner {
-        FakeRunner { pid, session, send_ok, calls: Default::default() }
+        FakeRunner {
+            pid,
+            session,
+            send_ok,
+            tree: "/\n/Sessions/1\n/Windows\n/Windows/1\n/konsole/MainWindow_1\n/konsole/MainWindow_1/actions\n",
+            focused: "101\n",
+            send_times_out: false,
+            calls: Default::default(),
+        }
+    }
+
+    /// The window that was asked about its current session (`None` = the text goes the slow way).
+    fn asked_window(tree: &'static str, focused: &'static str) -> Option<String> {
+        let r = FakeRunner { tree, focused, ..fake(Some("3551"), Some("i 7"), true) };
+        konsole_session(&r, ":1").ok()?;
+        let calls = r.calls.borrow();
+        let call = calls.iter().find(|c| c.iter().any(|a| a == "currentSession"))?;
+        call.iter().find(|a| a.starts_with("/Windows/")).cloned()
+    }
+
+    #[test]
+    fn konsole_text_goes_to_the_focused_window() {
+        let two = "/Windows/1\n/Windows/2\n/konsole/MainWindow_1\n/konsole/MainWindow_2\n/konsole/MainWindow_2/actions\n";
+        assert_eq!(asked_window(two, "102").as_deref(), Some("/Windows/2"));
+        assert_eq!(asked_window(two, "101").as_deref(), Some("/Windows/1"));
+        // the first window was closed: the only one left has another number
+        assert_eq!(asked_window("/Windows/3\n/konsole/MainWindow_1\n", "101").as_deref(), Some("/Windows/3"));
+    }
+
+    #[test]
+    fn unknown_konsole_window_is_not_guessed() {
+        // window 1 closed and a new one opened: `MainWindow_1` is now `/Windows/3`
+        let reused = "/Windows/2\n/Windows/3\n/konsole/MainWindow_1\n/konsole/MainWindow_2\n";
+        assert_eq!(asked_window(reused, "101"), None);
+        let two = "/Windows/1\n/Windows/2\n/konsole/MainWindow_1\n/konsole/MainWindow_2\n";
+        assert_eq!(asked_window(two, "999"), None, "fokus ma inne okno");
+        assert_eq!(asked_window("/\n/Sessions/1\n", "101"), None, "brak okien na liście");
+    }
+
+    #[test]
+    fn unanswered_send_text_is_a_timeout_not_a_refusal() {
+        let r = FakeRunner { send_times_out: true, ..fake(Some("3551"), Some("i 1"), true) };
+        assert!(konsole_send_text(&r, ":1", "tekst").unwrap_err().timed_out);
+        let r = fake(Some("3551"), Some("i 1"), false);
+        assert!(!konsole_send_text(&r, ":1", "tekst").unwrap_err().timed_out);
+    }
+
+    #[test]
+    fn typing_limit_grows_with_the_text() {
+        let base = DEFAULT_TOOL_TIMEOUT;
+        assert_eq!(typing_timeout(Tool::Xdotool, 0, base), base);
+        // 5000 characters at 8 ms (gamescope) and 12 ms (default) take 40 s and 60 s
+        assert!(typing_timeout(Tool::Xdotool, 5_000, base) > Duration::from_secs(120));
+        assert!(typing_timeout(Tool::Ydotool, 5_000, base) > Duration::from_secs(400));
+        assert!(typing_timeout(Tool::Ydotool, usize::MAX, base) > base);
     }
 
     #[test]

@@ -256,9 +256,15 @@ fn notification_to_sound_mapping() {
     assert_eq!(
         m(&Notification::ClipboardOnly {
             preview: "x".into(),
-            reason: None
+            reason: None,
+            partial: false
         }),
         Some(Sound::Done)
+    );
+    // a failed segment is heard although recording continues
+    assert_eq!(
+        m(&Notification::SegmentFailed { error: "x".into(), saved: None }),
+        Some(Sound::Error)
     );
 }
 

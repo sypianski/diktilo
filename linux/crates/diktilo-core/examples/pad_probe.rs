@@ -98,6 +98,11 @@ fn main() -> anyhow::Result<()> {
     let mut matcher = PadMatcher::new(map, HotkeyMode::PushToTalk).with_hold(true);
     for p in rx {
         let mut class = None;
+        if p.lost {
+            println!("{}: odłączony, puszczam {}", p.device.display(), btn_name(p.code).unwrap_or("?"));
+            matcher.on_release(p.code);
+            continue;
+        }
         if !p.pressed {
             let events = matcher.on_release_at(p.code, p.at, p.kind);
             if events.contains(&HotkeyEvent::Released) {

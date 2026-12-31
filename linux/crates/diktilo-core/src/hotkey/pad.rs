@@ -534,8 +534,11 @@ pub struct PadPress {
         /// The moment of reading from the device (the chord window counts from it, not from the match, which may
         /// wait for the focus query).
     pub at: std::time::Instant,
-        /// Deck controller or regular pad (different default combos, PC-020).
+    /// Deck controller or regular pad (different default combos, PC-020).
     pub kind: PadKind,
+    /// A release made up by the reader because the device is gone ([`spawn_reader`] sends one for every button
+        /// that was held). It ends a hold, but the user released nothing: it must never count as a tap.
+    pub lost: bool,
 }
 
 /// A pending (not yet decided) tap of the dictation button (PC-020).
@@ -776,6 +779,62 @@ impl PadMatcher {
                     .get(c)
                     .is_some_and(|t| now.saturating_duration_since(*t) <= self.window)
             })
+    }
+}
+
+/// One [`PadMatcher`] per device: the same button on two pads is two buttons, and a disconnected pad leaves nothing
+/// behind. Only one device at a time holds the recording ("hold and speak").
+#[derive(Debug, Clone)]
+pub struct PadMatchers {
+    template: PadMatcher,
+    devices: HashMap<PathBuf, PadMatcher>,
+    /// The device whose combo is held (`Pressed` sent, `Released` not yet).
+    holder: Option<PathBuf>,
+}
+
+impl PadMatchers {
+    /// `template` = a matcher in its initial state, copied for every device.
+    pub fn new(template: PadMatcher) -> Self {
+        Self { template, devices: HashMap::new(), holder: None }
+    }
+
+    pub fn feed(&mut self, p: &PadPress, focus: impl FnOnce() -> Option<String>) -> Vec<HotkeyEvent> {
+        if p.lost {
+            self.devices.remove(&p.device);
+            if self.holder.as_ref() == Some(&p.device) {
+                self.holder = None;
+                tracing::info!(device = %p.device.display(), "pad: odłączony w trakcie trzymania — koniec nagrania");
+                return vec![HotkeyEvent::Released];
+            }
+            return Vec::new();
+        }
+        let matcher = self
+            .devices
+            .entry(p.device.clone())
+            .or_insert_with(|| self.template.clone());
+        let events = if p.pressed {
+            matcher.on_press_from(p.kind, p.code, &p.down, p.at, focus)
+        } else {
+            matcher.on_release_at(p.code, p.at, p.kind)
+        };
+        if !self.template.holds() {
+            return events; // `toggle`: Pressed + Released at once, nothing is held
+        }
+        events
+            .into_iter()
+            .filter(|ev| match ev {
+                HotkeyEvent::Pressed if self.holder.is_none() => {
+                    self.holder = Some(p.device.clone());
+                    true
+                }
+                HotkeyEvent::Released if self.holder.as_ref() == Some(&p.device) => {
+                    self.holder = None;
+                    true
+                }
+                HotkeyEvent::Pressed | HotkeyEvent::Released => false,
+                HotkeyEvent::Tap => true,
+            })
+            .collect()
     }
 }
 
@@ -1035,7 +1094,8 @@ pub fn check_readable(devices: Vec<PadDevice>) -> Result<Vec<PadDevice>> {
 
 /// A thread reading one device; sends [`PadPress`] for every fresh press.
 /// Ends on a read error (disconnect), a closed receiver or `stop`
-/// (checked after each read; hidraw sends ~250 reports/s). `on_exit` is always called
+/// (checked after each read; hidraw sends ~250 reports/s). After a disconnect it sends a release of every
+/// button that was held ([`PadPress::lost`]). `on_exit` is always called
 /// on exit (freeing the slot for re-detection).
 pub fn spawn_reader(
     dev: PadDevice,
@@ -1049,7 +1109,7 @@ pub fn spawn_reader(
     std::thread::Builder::new()
         .name(format!("pad-{}", path.display()))
         .spawn(move || {
-            let send = |code: u16, pressed: bool, down: BTreeSet<u16>| {
+            let press = |code: u16, pressed: bool, down: BTreeSet<u16>, lost: bool| {
                 tx.send(PadPress {
                     device: path.clone(),
                     code,
@@ -1057,8 +1117,19 @@ pub fn spawn_reader(
                     down,
                     at: std::time::Instant::now(),
                     kind,
+                    lost,
                 })
                 .is_ok()
+            };
+            let send = |code: u16, pressed: bool, down: BTreeSet<u16>| press(code, pressed, down, false);
+            let release_held = |held: &BTreeSet<u16>| {
+                let mut down = held.clone();
+                for &code in held {
+                    down.remove(&code);
+                    if !press(code, false, down.clone(), true) {
+                        return;
+                    }
+                }
             };
             match dev {
                 PadDevice::Evdev(_) => {
@@ -1067,6 +1138,7 @@ pub fn spawn_reader(
                     loop {
                         if let Err(e) = file.read_exact(&mut buf) {
                             tracing::info!(path = %path.display(), %e, "pad odłączony");
+                            release_held(st.down());
                             break;
                         }
                         if stop.load(Ordering::Relaxed) {
@@ -1087,6 +1159,7 @@ pub fn spawn_reader(
                         let n = match file.read(&mut buf) {
                             Ok(0) | Err(_) => {
                                 tracing::info!(path = %path.display(), "pad odłączony: kontroler Decka");
+                                release_held(st.down());
                                 break;
                             }
                             Ok(n) => n,
@@ -1258,7 +1331,7 @@ impl HotkeyBackend for PadBackend {
             }
 
                         // Matching in a separate thread: the focus query means subprocesses (up to 2 × 3 s).
-            let mut matcher = PadMatcher::new(self.map, self.mode).with_hold(true);
+            let mut matchers = PadMatchers::new(PadMatcher::new(self.map, self.mode).with_hold(true));
             let focus = self.focus;
             std::thread::Builder::new()
                 .name("pad-matcher".into())
@@ -1268,14 +1341,10 @@ impl HotkeyBackend for PadBackend {
                             button = btn_name(p.code).unwrap_or("?"),
                             code = p.code,
                             pressed = p.pressed,
+                            lost = p.lost,
                             "pad: zmiana przycisku"
                         );
-                        let events = if p.pressed {
-                            matcher.on_press_from(p.kind, p.code, &p.down, p.at, || focus())
-                        } else {
-                            matcher.on_release_at(p.code, p.at, p.kind)
-                        };
-                        for ev in events {
+                        for ev in matchers.feed(&p, || focus()) {
                             if tx.blocking_send(ev).is_err() {
                                 return;
                             }

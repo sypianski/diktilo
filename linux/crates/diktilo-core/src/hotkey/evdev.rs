@@ -123,8 +123,10 @@ fn bit_set(words: &[u64], bit: usize) -> bool {
 #[derive(Debug, Clone)]
 pub struct KeyMatcher {
     spec: HotkeySpec,
-    held: HashSet<u16>,
-    active: bool,
+    /// Held modifiers: (device, code).
+    held: HashSet<(usize, u16)>,
+    /// The device on which the shortcut is held (the last one that pressed it).
+    active: Option<usize>,
 }
 
 impl KeyMatcher {
@@ -132,12 +134,12 @@ impl KeyMatcher {
         Self {
             spec,
             held: HashSet::new(),
-            active: false,
+            active: None,
         }
     }
 
     fn held_modifiers(&self) -> Modifiers {
-        let any = |codes: &[u16; 2]| codes.iter().any(|c| self.held.contains(c));
+        let any = |codes: &[u16; 2]| self.held.iter().any(|(_, c)| codes.contains(c));
         Modifiers {
             ctrl: any(&CTRL_CODES),
             alt: any(&ALT_CODES),
@@ -149,18 +151,33 @@ impl KeyMatcher {
         /// value: 0 = release, 1 = press, 2 = auto-repeat (passed on as
         /// `Pressed`; the state machine will filter it out).
     pub fn feed(&mut self, ev: InputEvent) -> Option<HotkeyEvent> {
+        self.feed_from(0, ev)
+    }
+
+    /// The device is gone, so its keys will never be released: forgets them, and when the shortcut was held
+    /// on it, returns `Released`.
+    pub fn device_lost(&mut self, device: usize) -> Option<HotkeyEvent> {
+        self.held.retain(|(d, _)| *d != device);
+        (self.active == Some(device)).then(|| {
+            self.active = None;
+            HotkeyEvent::Released
+        })
+    }
+
+    /// Like [`Self::feed`], for one of several keyboards.
+    pub fn feed_from(&mut self, device: usize, ev: InputEvent) -> Option<HotkeyEvent> {
         if ev.type_ != EV_KEY {
             return None;
         }
         if ev.code == self.spec.key_code {
             return match ev.value {
                 1 if self.held_modifiers() == self.spec.modifiers => {
-                    self.active = true;
+                    self.active = Some(device);
                     Some(HotkeyEvent::Pressed)
                 }
-                2 if self.active => Some(HotkeyEvent::Pressed),
-                0 if self.active => {
-                    self.active = false;
+                2 if self.active == Some(device) => Some(HotkeyEvent::Pressed),
+                0 if self.active == Some(device) => {
+                    self.active = None;
                     Some(HotkeyEvent::Released)
                 }
                 _ => None,
@@ -169,15 +186,22 @@ impl KeyMatcher {
         if HotkeySpec::is_modifier_code(ev.code) {
             match ev.value {
                 0 => {
-                    self.held.remove(&ev.code);
+                    self.held.remove(&(device, ev.code));
                 }
                 _ => {
-                    self.held.insert(ev.code);
+                    self.held.insert((device, ev.code));
                 }
             }
         }
         None
     }
+}
+
+/// What a reader thread reports.
+enum Raw {
+    Key(usize, InputEvent),
+    /// End of reading (the device was disconnected).
+    Lost(usize),
 }
 
 pub struct EvdevBackend {
@@ -254,8 +278,8 @@ impl HotkeyBackend for EvdevBackend {
 
     fn start(self: Box<Self>, spec: HotkeySpec) -> BoxFuture<'static, Result<HotkeyStream>> {
         Box::pin(async move {
-            let (raw_tx, mut raw_rx) = mpsc::channel::<InputEvent>(256);
-            for dev in &self.devices {
+            let (raw_tx, mut raw_rx) = mpsc::channel::<Raw>(256);
+            for (id, dev) in self.devices.iter().enumerate() {
                 let mut file = std::fs::File::open(&dev.path).map_err(|e| {
                     let hint = if e.kind() == std::io::ErrorKind::PermissionDenied {
                         format!(" — {PERMISSION_HINT}")
@@ -278,10 +302,12 @@ impl HotkeyBackend for EvdevBackend {
                         loop {
                             if let Err(e) = file.read_exact(&mut buf) {
                                 tracing::warn!(path = %path.display(), %e, "evdev: koniec odczytu");
+                                // keys held on this device will not send a release any more
+                                let _ = tx.blocking_send(Raw::Lost(id));
                                 return;
                             }
                             if let Some(ev) = InputEvent::parse(&buf) {
-                                if ev.type_ == EV_KEY && tx.blocking_send(ev).is_err() {
+                                if ev.type_ == EV_KEY && tx.blocking_send(Raw::Key(id, ev)).is_err() {
                                     return;
                                 }
                             }
@@ -292,8 +318,12 @@ impl HotkeyBackend for EvdevBackend {
             let (tx, rx) = mpsc::channel(64);
             let mut matcher = KeyMatcher::new(spec);
             let task = tokio::spawn(async move {
-                while let Some(ev) = raw_rx.recv().await {
-                    if let Some(h) = matcher.feed(ev) {
+                while let Some(raw) = raw_rx.recv().await {
+                    let event = match raw {
+                        Raw::Key(id, ev) => matcher.feed_from(id, ev),
+                        Raw::Lost(id) => matcher.device_lost(id),
+                    };
+                    if let Some(h) = event {
                         if tx.send(h).await.is_err() {
                             return;
                         }

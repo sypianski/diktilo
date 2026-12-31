@@ -274,11 +274,10 @@ async fn long_text_passes_through_intact() {
     assert_eq!(typed, text);
 }
 
-/// B6: a hung tool must not block pasting forever — after the limit
-/// it is killed, the error contains "timeout", the clipboard stays set, and the next
-/// tool in the chain (ydotool) is still tried.
+/// B6 + TASK-101: a hung typing tool must not block pasting forever — after the limit it is killed and the clipboard
+/// stays set. It may have typed a part of the text, so no other tool types the whole text again.
 #[tokio::test]
-async fn hanging_wtype_times_out_clipboard_kept_ydotool_tried() {
+async fn hanging_wtype_times_out_clipboard_kept_ydotool_not_tried() {
     let f = Fake::new("hang");
     f.tool("wl-copy", 0);
     f.hanging_tool("wtype");
@@ -286,25 +285,53 @@ async fn hanging_wtype_times_out_clipboard_kept_ydotool_tried() {
     let t0 = std::time::Instant::now();
     let o = f
         .paster(WL, PasteMode::Type, PasteShortcut::CtrlV)
-        .with_timeout(std::time::Duration::from_millis(600))
+        .with_timeout(std::time::Duration::from_millis(300))
         .paste(NASTY)
         .await
         .unwrap();
-    assert!(
-        t0.elapsed() < std::time::Duration::from_millis(1800),
-        "trwało {:?}",
-        t0.elapsed()
-    );
-    assert!(o.clipboard);
-    assert_eq!(o.pasted_with, Some("ydotool"));
+    assert!(t0.elapsed() < std::time::Duration::from_secs(10), "trwało {:?}", t0.elapsed());
+    assert!(o.clipboard && o.partial && o.pasted_with.is_none(), "{o:?}");
     assert_eq!(o.failures.len(), 1, "{:?}", o.failures);
     assert_eq!(o.failures[0].tool, Some("wtype"));
     assert!(o.failures[0].error.contains("timeout"), "{:?}", o.failures);
     let c = f.calls();
-    assert_eq!(
-        c.iter().map(|c| c.tool.as_str()).collect::<Vec<_>>(),
-        ["wl-copy", "ydotool"]
-    );
+    assert_eq!(c.iter().map(|c| c.tool.as_str()).collect::<Vec<_>>(), ["wl-copy"]);
+}
+
+/// TASK-101: a tool that types slower than the base limit finishes a long text.
+#[tokio::test]
+async fn long_text_gets_more_time_than_the_base_limit() {
+    let f = Fake::new("slow");
+    f.tool("xclip", 0);
+    let p = f.dir.join("bin/xdotool");
+    std::fs::write(&p, "#!/bin/sh\ncat > /dev/null\nsleep 1\n").unwrap();
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let paster = f
+        .paster(X11, PasteMode::Type, PasteShortcut::CtrlV)
+        .with_timeout(std::time::Duration::from_millis(200));
+    let o = paster.paste(&"a".repeat(1_000)).await.unwrap();
+    assert_eq!(o.pasted_with, Some("xdotool"), "{o:?}");
+    let o = paster.paste("krótki").await.unwrap();
+    assert!(o.pasted_with.is_none() && o.partial, "{o:?}");
+}
+
+/// TASK-101: `wtype` gets a long text in pieces; when a later piece fails, the beginning is already in the window.
+#[tokio::test]
+async fn failure_after_the_first_piece_does_not_start_over_with_another_tool() {
+    let f = Fake::new("piece");
+    f.tool("wl-copy", 0);
+    f.tool("ydotool", 0);
+    let p = f.dir.join("bin/wtype");
+    let mark = f.dir.join("first");
+    std::fs::write(&p, format!("#!/bin/sh\n[ -e '{0}' ] && exit 1\n: > '{0}'\n", mark.display())).unwrap();
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let o = f
+        .paster(WL, PasteMode::Type, PasteShortcut::CtrlV)
+        .paste(&"a".repeat(100_000))
+        .await
+        .unwrap();
+    assert!(o.clipboard && o.partial && o.pasted_with.is_none(), "{o:?}");
+    assert!(f.calls().iter().all(|c| c.tool != "ydotool"));
 }
 
 /// B6: when the only paste tool hangs, the result is `Ok` with the clipboard alone

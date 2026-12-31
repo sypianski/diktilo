@@ -62,6 +62,9 @@ const FIELD_WAIT: Duration = Duration::from_millis(2500);
 /// a check is xdotool + a query to Herdr over a live session, ~0.1–0.3 s).
 const RECHECK: Duration = Duration::from_millis(300);
 
+/// Interval between focus checks during a recording that started over a window silencing the pill.
+const FOCUS_CHECK: Duration = Duration::from_secs(1);
+
 /// Result of a field check during recording: does the overlay still stand where the field is.
 #[derive(Debug, Clone, PartialEq)]
 enum Recheck {
@@ -234,7 +237,22 @@ fn apply_recheck(
             model.drop_field();
             model.theme = book.for_class_live(class.as_deref(), terminal);
             model.suppressed = Model::is_own_window(class.as_deref());
+            model.follow_focus |= model.suppressed;
         }
+    }
+}
+
+/// Applies the class of the window that has focus now (`None` = unknown) to a recording whose pill was silenced
+/// (TASK-99): the window that ordered the recording lost focus or is gone, and the microphone is still on.
+fn apply_focus(
+    model: &mut Model,
+    class: Option<String>,
+    book: &ThemeBook,
+    terminal: &dyn Fn() -> Option<theme::Theme>,
+) {
+    if model.focus_changed(class.as_deref()) && !model.suppressed {
+        tracing::info!("nakładka: fokus ma inne okno ({class:?}), pokazuję pigułkę");
+        model.theme = book.for_class_live(class.as_deref(), terminal);
     }
 }
 
@@ -276,6 +294,9 @@ fn worker(
     // field check during recording: a background task and the deadline of the next one
     let mut checking: Option<mpsc::Receiver<Recheck>> = None;
     let mut next_recheck = Instant::now();
+    // the same for the focus, while the pill is (or was) silenced
+    let mut focus_check: Option<mpsc::Receiver<Option<String>>> = None;
+    let mut next_focus_check = Instant::now();
     loop {
         let now = Instant::now();
         // messages before events: the feedback panel announces the recording before it starts
@@ -300,6 +321,9 @@ fn worker(
                     if starts {
                         // the Diktilo window shows live text itself (the form field) — the pill would cover it
                         model.suppressed = started.as_ref().is_some_and(|c| Model::is_own_window(c.as_deref()));
+                        model.follow_focus = model.suppressed;
+                        focus_check = None;
+                        next_focus_check = now + FOCUS_CHECK;
                     }
                     if starts {
                         // a late check of the previous recording has no right to move the new field
@@ -380,6 +404,26 @@ fn worker(
                 });
                 checking = Some(rx);
             }
+        }
+        if let Some(rx) = &focus_check {
+            match rx.try_recv() {
+                Ok(class) => {
+                    apply_focus(&mut model, class, book, terminal);
+                    focus_check = None;
+                    next_focus_check = now + FOCUS_CHECK;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    focus_check = None;
+                    next_focus_check = now + FOCUS_CHECK;
+                }
+            }
+        } else if now >= next_focus_check && model.tracks_focus() {
+            let (tx, rx) = mpsc::channel();
+            let _ = std::thread::Builder::new().name("diktilo-overlay-focus".into()).spawn(move || {
+                let _ = tx.send(focus::focused_app_class_with(&focus::SystemRunner));
+            });
+            focus_check = Some(rx);
         }
         model.tick(now);
 
@@ -552,6 +596,36 @@ mod tests {
         let book = ThemeBook::builtin();
         apply_recheck(&mut m, Recheck::Lost { class: Some("diktilo-okno".into()) }, &book, &|| None);
         assert!(m.suppressed && !m.visible());
+    }
+
+    /// TASK-99: recording ordered from the Diktilo window, then another application gets the focus.
+    #[test]
+    fn pill_appears_once_the_window_that_silenced_it_loses_focus() {
+        let t0 = Instant::now();
+        let book = ThemeBook::builtin();
+        let mut m = Model::new(t0);
+        m.apply(&Event::State { state: RecordingState::Recording }, t0);
+        m.suppressed = true;
+        m.follow_focus = true;
+        apply_focus(&mut m, Some("diktilo-okno".into()), &book, &|| None);
+        assert!(!m.visible(), "okno dalej ma fokus");
+        apply_focus(&mut m, None, &book, &|| None);
+        assert!(!m.visible(), "nieudane pytanie o fokus niczego nie zmienia");
+        apply_focus(&mut m, Some("vivaldi-stable".into()), &book, &|| None);
+        assert!(m.visible(), "mikrofon włączony, a okna nie widać");
+        assert_eq!(m.theme, book.for_class(Some("vivaldi-stable")));
+        apply_focus(&mut m, Some("diktilo-okno".into()), &book, &|| None);
+        assert!(!m.visible(), "powrót do okna znów wycisza");
+    }
+
+    #[test]
+    fn focus_is_followed_only_for_a_silenced_recording_in_progress() {
+        let mut m = recording_over_field();
+        assert!(!m.tracks_focus());
+        apply_recheck(&mut m, Recheck::Lost { class: Some("mpv".into()) }, &ThemeBook::builtin(), &|| None);
+        assert!(m.suppressed && m.tracks_focus());
+        m.phase = model::Phase::Hidden;
+        assert!(!m.tracks_focus());
     }
 
     #[test]

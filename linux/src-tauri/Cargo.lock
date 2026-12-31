@@ -672,7 +672,7 @@ dependencies = [
 
 [[package]]
 name = "diktilo-core"
-version = "0.2.58"
+version = "0.2.59"
 dependencies = [
  "ab_glyph",
  "base64 0.22.1",
@@ -695,7 +695,7 @@ dependencies = [
 
 [[package]]
 name = "diktilo-okno"
-version = "0.2.58"
+version = "0.2.59"
 dependencies = [
  "diktilo-core",
  "diktilo-tauri-glue",
@@ -710,7 +710,7 @@ dependencies = [
 
 [[package]]
 name = "diktilo-tauri-glue"
-version = "0.2.58"
+version = "0.2.59"
 dependencies = [
  "anyhow",
  "diktilo-core",

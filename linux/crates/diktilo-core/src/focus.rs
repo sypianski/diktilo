@@ -34,6 +34,21 @@ pub const COMMAND_TIMEOUT: Duration = Duration::from_secs(3);
 /// error, timeout exceeded).
 pub trait CommandRunner {
     fn run(&self, program: &str, args: &[&str], display: Option<&str>) -> Option<String>;
+
+    /// Like [`Self::run`], but tells a timeout from a failure: after a timeout the command may have had its
+    /// effect already, so it must not be replaced by another one that does the same.
+    fn run_checked(&self, program: &str, args: &[&str], display: Option<&str>) -> Result<String, CommandError> {
+        self.run(program, args, display).ok_or(CommandError::Failed)
+    }
+}
+
+/// Why a command gave no output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandError {
+    /// No program, exit code != 0 or unreadable output.
+    Failed,
+    /// Killed after the time limit; its effect is unknown.
+    TimedOut,
 }
 
 /// Real system commands (with the [`COMMAND_TIMEOUT`] limit).
@@ -42,33 +57,60 @@ pub struct SystemRunner;
 
 impl CommandRunner for SystemRunner {
     fn run(&self, program: &str, args: &[&str], display: Option<&str>) -> Option<String> {
-        let mut cmd = Command::new(program);
-        cmd.args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        if let Some(d) = display {
-            cmd.env("DISPLAY", d);
-        }
-        let mut child = cmd.spawn().ok()?;
-        let deadline = Instant::now() + COMMAND_TIMEOUT;
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(s)) => break s,
-                Ok(None) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(10))
-                }
-                _ => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return None;
-                }
-            }
-        };
-        let mut out = String::new();
-        child.stdout.take()?.read_to_string(&mut out).ok()?;
-        status.success().then_some(out)
+        self.run_checked(program, args, display).ok()
     }
+
+    fn run_checked(&self, program: &str, args: &[&str], display: Option<&str>) -> Result<String, CommandError> {
+        capture(program, args, display, COMMAND_TIMEOUT)
+    }
+}
+
+/// Largest accepted stdout of a command; a program that prints more fails (closed pipe).
+const MAX_OUTPUT_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Runs `program` for at most `timeout` and returns its stdout. Stdout is read in
+/// a separate thread while the program runs: with more than a pipe buffer (64 KiB) of output it would otherwise
+/// wait for us forever. Spawning is retried on ETXTBSY.
+pub(crate) fn capture(
+    program: impl AsRef<std::ffi::OsStr>,
+    args: &[&str],
+    display: Option<&str>,
+    timeout: Duration,
+) -> Result<String, CommandError> {
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    if let Some(d) = display {
+        cmd.env("DISPLAY", d);
+    }
+    let mut child = crate::spawn_util::spawn_retry(&mut cmd).map_err(|_| CommandError::Failed)?;
+    let stdout = child.stdout.take().ok_or(CommandError::Failed)?;
+    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.take(MAX_OUTPUT_BYTES).read_to_end(&mut buf);
+        let _ = tx.send(buf);
+    });
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
+            other => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(if other.is_ok() { CommandError::TimedOut } else { CommandError::Failed });
+            }
+        }
+    };
+    if !status.success() {
+        return Err(CommandError::Failed);
+    }
+    // a daemon forked by the program may keep stdout open: wait briefly, not until EOF
+    let raw = rx.recv_timeout(Duration::from_millis(500)).map_err(|_| CommandError::Failed)?;
+    Ok(String::from_utf8_lossy(&raw).into_owned())
 }
 
 /// Display with focus under gamescope: `Some(":0")` (Steam has focus), `Some(":1")`
@@ -174,6 +216,26 @@ pub fn focused_app_class_with(runner: &dyn CommandRunner) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn output_larger_than_the_pipe_buffer_is_read_whole() {
+        let started = Instant::now();
+        let out = SystemRunner
+            .run("sh", &["-c", "head -c 300000 /dev/zero | tr '\\0' x"], None)
+            .expect("the program must not hang on a full pipe");
+        assert_eq!(out.len(), 300_000);
+        assert!(started.elapsed() < COMMAND_TIMEOUT);
+    }
+
+    #[test]
+    fn failing_missing_and_hanging_programs_give_none() {
+        assert_eq!(SystemRunner.run("sh", &["-c", "echo x; exit 3"], None), None);
+        assert_eq!(SystemRunner.run("/nonexistent/diktilo-tool", &[], None), None);
+        assert_eq!(
+            capture("sleep", &["30"], None, Duration::from_millis(100)),
+            Err(CommandError::TimedOut)
+        );
+    }
 
     #[test]
     fn parses_xprop_output() {

@@ -123,6 +123,9 @@ pub struct Model {
     /// and the overlay pill would be drawn above the form and cover it — so we do not draw it at all.
     /// Set when recording starts (see [`Model::is_own_window`]); does not apply to feedback panel messages.
     pub suppressed: bool,
+    /// This recording started (or continued) over a window that silences the pill, so the focus must be followed:
+    /// once another window has it, nothing else shows that the microphone is on (see [`Self::focus_changed`]).
+    pub follow_focus: bool,
     epoch: Instant,
 }
 
@@ -139,6 +142,7 @@ impl Model {
             note: None,
             review: None,
             suppressed: false,
+            follow_focus: false,
             epoch: now,
         }
     }
@@ -180,6 +184,22 @@ impl Model {
     /// (after the result the field disappears within a fraction of a second, and the pill is no longer worth redrawing).
     pub fn tracks_field(&self) -> bool {
         self.field.is_some() && matches!(self.phase, Phase::Recording { .. } | Phase::Processing)
+    }
+
+    /// Whether to check which window has focus now ([`Self::follow_focus`], only while recording or processing).
+    pub fn tracks_focus(&self) -> bool {
+        self.follow_focus && matches!(self.phase, Phase::Recording { .. } | Phase::Processing)
+    }
+
+    /// The window with focus during the recording has the class `class`: silences the pill over a window that shows the
+    /// state itself, shows it over any other. `None` (the check failed) changes nothing. `true` = a change.
+    pub fn focus_changed(&mut self, class: Option<&str>) -> bool {
+        let own = Self::is_own_window(class);
+        if class.is_none() || !self.tracks_focus() || own == self.suppressed {
+            return false;
+        }
+        self.suppressed = own;
+        true
     }
 
     /// Returns to the regular pill at the top of the screen: the field stopped being certain (another application focused,

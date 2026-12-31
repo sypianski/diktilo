@@ -371,14 +371,16 @@ impl HoldMachine {
         Self { hold, armed: None, fired: None, down_at: None, progress_sent: false, down_edge: false, tapped: false }
     }
 
-    /// The combination has just closed. One already armed or held stays as it is.
-    pub fn press(&mut self, combo: BTreeSet<u16>, now: Instant) {
+    /// The combination has just closed. One already armed or held stays as it is (`false`).
+    pub fn press(&mut self, combo: BTreeSet<u16>, now: Instant) -> bool {
         if self.armed.is_none() && self.fired.is_none() {
             self.armed = Some((combo, now + self.hold));
             self.down_at = Some(now);
             self.progress_sent = false;
             self.down_edge = true;
+            return true;
         }
+        false
     }
 
     /// `true` once after the combination closes (toggle mode: immediate end of an ongoing recording).
@@ -423,6 +425,14 @@ impl HoldMachine {
             return true;
         }
         false
+    }
+
+    /// The device is gone: like [`Self::release`] of the whole combination, but never a tap.
+    pub fn cancel(&mut self) -> bool {
+        self.armed = None;
+        self.down_at = None;
+        self.down_edge = false;
+        self.fired.take().is_some()
     }
 
     pub fn poll(&mut self, now: Instant) -> Poll {
@@ -552,6 +562,8 @@ pub struct Matcher {
     map: Arc<FidbekMap>,
     candidates: BTreeSet<u16>,
     machine: HoldMachine,
+    /// The device on which the current combination was pressed; the same button on another one does not release it.
+    holder: Option<PathBuf>,
     kinds: HashMap<PathBuf, PadKind>,
 }
 
@@ -561,6 +573,7 @@ impl Matcher {
             candidates: map.candidates(),
             map,
             machine: HoldMachine::new(hold),
+            holder: None,
             kinds: HashMap::new(),
         }
     }
@@ -573,7 +586,10 @@ impl Matcher {
     /// `true` = the held (fired) combination was released.
     pub fn on_change(&mut self, p: &PadPress, now: Instant, focus: impl FnOnce() -> Option<String>) -> bool {
         if !p.pressed {
-            return self.machine.release(p.code);
+            if self.holder.as_ref() != Some(&p.device) {
+                return false;
+            }
+            return if p.lost { self.machine.cancel() } else { self.machine.release(p.code) };
         }
         if !self.candidates.contains(&p.code) {
             return false;
@@ -587,7 +603,9 @@ impl Matcher {
             .find(|combo| combo.contains(&p.code) && combo.is_subset(&p.down))
             .cloned();
         if let Some(combo) = hit {
-            self.machine.press(combo, now);
+            if self.machine.press(combo, now) {
+                self.holder = Some(p.device.clone());
+            }
         }
         false
     }
@@ -701,7 +719,10 @@ fn watch(map: Arc<FidbekMap>, hits: mpsc::UnboundedSender<PadEvent>, toggle: boo
                 // review in the overlay: presses go to the list control, not to shortcut recognition
                 // (releases still reach the machine, so that the hold that opened the review gets closed)
                 if review_active.load(Ordering::Relaxed) {
-                    let key = if p.pressed {
+                    let key = if p.lost {
+                        review_pad.reset(); // a disconnected pad has not chosen anything
+                        None
+                    } else if p.pressed {
                         review_pad.press(p.code, Instant::now());
                         None
                     } else {
@@ -2225,6 +2246,7 @@ mod tests {
             down: set(down),
             at: Instant::now(),
             kind: if device.contains("hidraw") { PadKind::Deck } else { PadKind::Pad },
+            lost: false,
         }
     }
 
@@ -2346,6 +2368,27 @@ mod tests {
     }
 
     // ── hold ──
+
+    /// TASK-100: a pad that disappears while its shortcut is held ends the note; released early it is not a tap.
+    #[test]
+    fn disconnected_pad_ends_the_hold_but_does_not_tap() {
+        let lost = |code, device: &str| PadPress { lost: true, ..press(code, false, &[], device) };
+        let t0 = Instant::now();
+        let mut m = Matcher::new(Arc::new(FidbekMap::default()), HOLD);
+        m.set_kind("/dev/hidraw2".into(), PadKind::Deck);
+        let focus = || Some("konsole".to_string());
+        m.on_change(&press(R4, true, &[L4, R4], "/dev/hidraw2"), t0, focus);
+        assert_eq!(m.poll(t0 + HOLD), Poll::Fire);
+        assert!(!m.on_change(&press(R4, false, &[], "/dev/input/event9"), t0 + HOLD, focus), "inny pad");
+        assert!(m.on_change(&lost(L4, "/dev/hidraw2"), t0 + HOLD, focus));
+        assert!(!m.on_change(&lost(R4, "/dev/hidraw2"), t0 + HOLD, focus), "koniec tylko raz");
+        // lost before the hold time
+        let t1 = t0 + HOLD * 3;
+        m.on_change(&press(R4, true, &[L4, R4], "/dev/hidraw2"), t1, focus);
+        assert!(!m.on_change(&lost(L4, "/dev/hidraw2"), t1, focus));
+        assert!(!m.take_tap() && !m.take_down());
+        assert_eq!(m.poll(t1 + HOLD), Poll::Idle);
+    }
 
     #[test]
     fn hold_fires_once_after_deadline() {

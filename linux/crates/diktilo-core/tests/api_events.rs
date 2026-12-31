@@ -79,6 +79,7 @@ struct Harness {
     rx: broadcast::Receiver<Event>,
     dir: Dir,
     notes: MockNotifier,
+    clock: ManualClock,
     stop: Option<oneshot::Sender<()>>,
     task: tokio::task::JoinHandle<diktilo_core::error::Result<()>>,
 }
@@ -94,6 +95,7 @@ fn start(tag: &str, speaches: &str, attach: bool) -> Harness {
         ..Config::default()
     };
     let clock = ManualClock::new();
+    let clock_handle = clock.clone();
     let enhancer = Enhancer::with_clock(&cfg, Arc::new(clock.clone())).unwrap();
     let mut realtime = RealtimeConfig::new(cfg.speaches_url.clone(), cfg.model.clone());
     realtime.language = cfg.language.clone();
@@ -145,6 +147,7 @@ fn start(tag: &str, speaches: &str, attach: bool) -> Harness {
         rx,
         dir,
         notes,
+        clock: clock_handle,
         stop: Some(stop),
         task,
     }
@@ -389,6 +392,69 @@ async fn start_file_delivers_result_without_pasting() {
         std::fs::read_to_string(&log).is_ok_and(|t| t.contains("tekst do okna"))
     })
     .await;
+    h.shutdown().await;
+}
+
+/// TASK-99: a recording started by a command (`ctl`, window, feedback) has the same time limit as one started with the
+/// shortcut, although the shortcut machine knows nothing about it. It stays one recording: its receiver waits for one
+/// result.
+#[tokio::test]
+async fn recording_started_by_a_command_ends_at_the_limit() {
+    use diktilo_core::app::Notification;
+    use diktilo_core::hotkey::StopReason;
+    let speaches = SpeachesMock::spawn(vec![Script { live: None, final_text: "tekst do limitu".into() }]).await;
+    let mut h = start("limit", &speaches.base, true);
+    let tx = h.core.control_sender().expect("demon podłączony");
+    tx.send(diktilo_core::api::ControlCommand::StartFile).unwrap();
+    h.collect_until(|e| is_state(e, RecordingState::Recording)).await;
+    h.collect_until(|e| matches!(e, Event::Level { .. })).await;
+
+    h.clock.advance(Duration::from_secs(1700));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(h.notes.all().len(), 1, "przed limitem nic: {:?}", h.notes.all());
+    h.clock.advance(Duration::from_secs(90));
+    let notes = h.notes.clone();
+    wait_until("ostrzeżenie", || {
+        notes.all().iter().any(|n| matches!(n, Notification::LimitApproaching { .. }))
+    })
+    .await;
+    assert_eq!(h.core.current_state(), RecordingState::Recording);
+    h.clock.advance(Duration::from_secs(10));
+    let ev = h.collect_until(|e| is_state(e, RecordingState::Done)).await;
+    assert!(
+        ev.iter().any(|e| matches!(e, Event::Result { text, .. } if text == "tekst do limitu.")),
+        "{ev:?}"
+    );
+    let notes = h.notes.all();
+    assert_eq!(notes.iter().filter(|n| matches!(n, Notification::LimitApproaching { .. })).count(), 1);
+    assert!(notes.contains(&Notification::Processing { reason: StopReason::Timeout }), "{notes:?}");
+    assert!(!notes.iter().any(|n| matches!(n, Notification::SegmentSplit { .. })), "{notes:?}");
+    h.shutdown().await;
+}
+
+/// The shortcut pressed during a recording started by a command ends it (it used to be ignored, and the shortcut
+/// machine then cut that recording into segments); the next press starts a new recording.
+#[tokio::test]
+async fn shortcut_ends_a_recording_started_by_a_command() {
+    let speaches = SpeachesMock::spawn(vec![
+        Script { live: None, final_text: "z polecenia".into() },
+        Script { live: None, final_text: "ze skrótu".into() },
+    ])
+    .await;
+    let mut h = start("cmd-key", &speaches.base, true);
+    h.core.start_recording().await.unwrap();
+    h.collect_until(|e| is_state(e, RecordingState::Recording)).await;
+    h.collect_until(|e| matches!(e, Event::Level { .. })).await;
+    h.inj.press().await;
+    let ev = h.collect_until(|e| is_state(e, RecordingState::Done)).await;
+    assert!(ev.iter().any(|e| matches!(e, Event::Result { text, .. } if text == "z polecenia.")), "{ev:?}");
+    h.inj.release().await;
+    h.inj.press().await;
+    h.collect_until(|e| is_state(e, RecordingState::Recording)).await;
+    h.collect_until(|e| matches!(e, Event::Level { .. })).await;
+    h.inj.release().await;
+    let ev = h.collect_until(|e| is_state(e, RecordingState::Done)).await;
+    assert!(ev.iter().any(|e| matches!(e, Event::Result { text, .. } if text == "ze skrótu.")), "{ev:?}");
     h.shutdown().await;
 }
 

@@ -38,7 +38,7 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
@@ -328,6 +328,43 @@ struct Recording {
     /// Punkt kontroli pola przy starcie (TASK-94, tryb cienia); odcinki ciągłego bufora dzielą
     /// go z pierwszym odcinkiem.
     pole: Option<crate::pole::StartPola>,
+    /// Start of the whole utterance (daemon clock); segments share it.
+    started: Instant,
+    /// Started by a command (window, `ctl`, feedback), so the shortcut machine does not measure its time.
+    by_command: bool,
+    /// The approaching limit was already signalled (only for `by_command`; otherwise the machine does it).
+    warned: bool,
+}
+
+/// How much later than the shortcut machine the main loop stops a recording started with the shortcut: the machine is
+/// the first to do it, the loop only makes sure that no recording is endless.
+const LIMIT_GRACE: Duration = Duration::from_secs(5);
+
+/// What the time limit requires now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LimitStep {
+    Warn,
+    Stop,
+}
+
+impl Recording {
+    /// Hard limit of every recording (TASK-99), whatever started it. `segments.max_total` counts from the start of the
+    /// utterance. A recording started by a command is not split into segments (its receiver waits for one result), but
+    /// it has the same limit and the same warning.
+    fn limit_step(&mut self, now: Instant, segments: &Segments) -> Option<LimitStep> {
+        let elapsed = now.saturating_duration_since(self.started);
+        if !self.by_command {
+            return (elapsed >= segments.max_total + LIMIT_GRACE).then_some(LimitStep::Stop);
+        }
+        if elapsed >= segments.max_total {
+            return Some(LimitStep::Stop);
+        }
+        if !self.warned && elapsed + segments.warn_before >= segments.max_total {
+            self.warned = true;
+            return Some(LimitStep::Warn);
+        }
+        None
+    }
 }
 
 /// Recognition while speaking (pipelining): once a recording exceeds 30 s, the first full
@@ -527,7 +564,7 @@ impl App {
         let machine_task = tokio::spawn(machine::run_with_feedback(
             events,
             PttMachine::new(PttConfig::from_config(&config)).with_segments(segments),
-            clock,
+            clock.clone(),
             actions_tx,
             Some(feedback_rx),
         ));
@@ -580,8 +617,16 @@ impl App {
                 }
                 action = actions.recv() => match action {
                     Some(PttAction::Start) => {
-                        if recording.is_none() {
-                            recording = start_recording(&ctx, &audio, &enhancer, max_pending, false);
+                        if recording.as_ref().is_some_and(|r| r.by_command) {
+                            // the shortcut during a recording started by a command ends it; the machine must not
+                            // think that it records (it would cut this recording into segments)
+                            if let Some(rec) = recording.take() {
+                                submit(&ctx, &job_tx, rec, StopReason::User);
+                            }
+                            let _ = feedback_tx.send(PttFeedback::StartRejected);
+                        } else if recording.is_none() {
+                            recording =
+                                start_recording(&ctx, &audio, &enhancer, max_pending, false, clock.now());
                             if recording.is_none() {
                                 // the machine must know that nothing is recording (toggle: A12)
                                 let _ = feedback_tx.send(PttFeedback::StartRejected);
@@ -621,7 +666,8 @@ impl App {
                         if recording.is_none() {
                             let file_only = cmd == ControlCommand::StartFile;
                             recording =
-                                start_recording(&ctx, &audio, &enhancer, max_pending, file_only);
+                                start_recording(&ctx, &audio, &enhancer, max_pending, file_only, clock.now())
+                                    .map(|rec| Recording { by_command: true, ..rec });
                         }
                     }
                     Some(ControlCommand::Stop) => {
@@ -679,6 +725,18 @@ impl App {
                             ctx.emit(Event::LiveText { text: rec.last_live.clone() });
                         }
                     }
+                    match recording.as_mut().and_then(|r| r.limit_step(clock.now(), &segments)) {
+                        Some(LimitStep::Warn) => ctx.notify(Notification::LimitApproaching {
+                            remaining_secs: segments.warn_before.as_secs(),
+                        }),
+                        Some(LimitStep::Stop) => {
+                            if let Some(rec) = recording.take() {
+                                submit(&ctx, &job_tx, rec, StopReason::Timeout);
+                                let _ = feedback_tx.send(PttFeedback::StartRejected);
+                            }
+                        }
+                        None => {}
+                    }
                 }
             }
         };
@@ -708,6 +766,7 @@ fn start_recording(
     enhancer: &Enhancer,
     max_pending: usize,
     file_only: bool,
+    started: Instant,
 ) -> Option<Recording> {
     let queued = ctx.pending.load(Ordering::SeqCst);
     if queued >= max_pending {
@@ -746,6 +805,9 @@ fn start_recording(
         continues: false,
         pipe: ChunkPipe::default(),
         pole,
+        started,
+        by_command: false,
+        warned: false,
     })
 }
 
@@ -782,6 +844,9 @@ fn split(
         continues: false,
         pipe: ChunkPipe::default(),
         pole: rec.pole.clone(),
+        started: rec.started,
+        by_command: rec.by_command,
+        warned: rec.warned,
     };
     rec.continues = true;
     tracing::info!(
@@ -857,6 +922,8 @@ enum Processed {
     Failed {
         error: String,
         saved: Option<PathBuf>,
+        /// Recording continues (segment of the continuous buffer).
+        continues: bool,
     },
 }
 
@@ -975,6 +1042,7 @@ async fn process(ctx: Arc<Ctx>, id: u64, mut rec: Recording) -> Processed {
             return Processed::Failed {
                 error: e.to_string(),
                 saved,
+                continues,
             };
         }
     };
@@ -1173,6 +1241,7 @@ async fn paste_worker(ctx: Arc<Ctx>, mut jobs: mpsc::UnboundedReceiver<Job>) {
         let processed = handle.await.unwrap_or_else(|e| Processed::Failed {
             error: format!("wewnętrzny błąd przetwarzania: {e}"),
             saved: None,
+            continues: false,
         });
         let report = deliver(&ctx, processed).await;
         ctx.untrack(id);
@@ -1185,10 +1254,17 @@ async fn paste_worker(ctx: Arc<Ctx>, mut jobs: mpsc::UnboundedReceiver<Job>) {
 
 async fn deliver(ctx: &Ctx, processed: Processed) -> JobReport {
     match processed {
-        Processed::Failed { error, saved } => {
-            ctx.notify(Notification::TranscriptionFailed {
-                error: error.clone(),
-                saved: saved.clone(),
+        Processed::Failed { error, saved, continues } => {
+            ctx.notify(if continues {
+                Notification::SegmentFailed {
+                    error: format!("{}: {error}", tr("błąd transkrypcji", "transcription error")),
+                    saved: saved.clone(),
+                }
+            } else {
+                Notification::TranscriptionFailed {
+                    error: error.clone(),
+                    saved: saved.clone(),
+                }
             });
             JobReport {
                 error: Some(error),
@@ -1284,9 +1360,20 @@ async fn deliver(ctx: &Ctx, processed: Processed) -> JobReport {
                             preview,
                             reason: (ctx.paste_mode != PasteMode::ClipboardOnly)
                                 .then(|| o.failure_summary()),
+                            partial: o.partial,
                         },
                     };
-                    if continues {
+                    let not_typed = o.pasted_with.is_none() && ctx.paste_mode != PasteMode::ClipboardOnly;
+                    if continues && not_typed {
+                        // the next segment will replace this one in the clipboard, hence also a file
+                        tracing::warn!("odcinek nie został wpisany: {}", o.failure_summary());
+                        let saved = rescue(ctx, "tekst", "txt", text.as_bytes());
+                        ctx.notify(Notification::SegmentFailed {
+                            error: segment_not_typed(&o),
+                            saved: saved.clone(),
+                        });
+                        report.rescued = saved;
+                    } else if continues {
                         // segment of the continuous buffer: recording continues, no "ready"
                         tracing::info!("odcinek wklejony — nagrywanie trwa dalej");
                     } else {
@@ -1297,10 +1384,14 @@ async fn deliver(ctx: &Ctx, processed: Processed) -> JobReport {
                 Err(e) => {
                     tracing::warn!(chars = text.chars().count(), "nie udało się wkleić ani skopiować: {e}");
                     let saved = rescue(ctx, "tekst", "txt", text.as_bytes());
-                    ctx.notify(Notification::PasteFailed {
-                        error: e.to_string(),
-                        preview,
-                        saved: saved.clone(),
+                    ctx.notify(if continues {
+                        Notification::SegmentFailed { error: e.to_string(), saved: saved.clone() }
+                    } else {
+                        Notification::PasteFailed {
+                            error: e.to_string(),
+                            preview,
+                            saved: saved.clone(),
+                        }
                     });
                     report.paste = Some(Err(e.to_string()));
                     report.rescued = saved;
@@ -1309,6 +1400,16 @@ async fn deliver(ctx: &Ctx, processed: Processed) -> JobReport {
             report
         }
     }
+}
+
+/// Why a segment is not (wholly) in the window; without the dictated text.
+fn segment_not_typed(o: &crate::paste::PasteOutcome) -> String {
+    let what = if o.partial {
+        tr("wpisano tylko część odcinka", "only a part of the segment was typed")
+    } else {
+        tr("nie udało się wpisać odcinka", "the segment could not be typed")
+    };
+    format!("{what} ({})", o.failure_summary())
 }
 
 /// Result for the GUI ([`Event::Result`]) and history — before pasting, so the text is not
@@ -1375,6 +1476,16 @@ fn events_for(n: &Notification) -> Vec<Event> {
         Notification::RecordingStarted { .. } => vec![state(RecordingState::Recording)],
         Notification::Processing { .. } => vec![state(RecordingState::Processing)],
         Notification::Cancelled => vec![state(RecordingState::Idle)],
+        Notification::ClipboardOnly { partial: true, .. } => vec![
+            error(
+                tr(
+                    "wpisano tylko część tekstu, całość jest w schowku",
+                    "only a part of the text was typed; all of it is in the clipboard",
+                )
+                .into(),
+            ),
+            state(RecordingState::Error),
+        ],
         Notification::Pasted { .. }
         | Notification::ClipboardOnly { .. }
         | Notification::NothingRecognized => vec![state(RecordingState::Done)],
@@ -1396,7 +1507,9 @@ fn events_for(n: &Notification) -> Vec<Event> {
             state(RecordingState::Error),
         ],
         // recording continues — no state change (signalled only by sound / notification)
-        Notification::LimitApproaching { .. } | Notification::SegmentSplit { .. } => Vec::new(),
+        Notification::LimitApproaching { .. }
+        | Notification::SegmentSplit { .. }
+        | Notification::SegmentFailed { .. } => Vec::new(),
     }
 }
 

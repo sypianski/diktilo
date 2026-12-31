@@ -45,7 +45,8 @@ pub struct RemoteTranscriber {
     down_until: Mutex<Option<Instant>>,
     /// One client for the whole lifetime of the daemon: subsequent chunks ride the same connection
     /// (keep-alive), without a new TCP + TLS over the tailnet on every request (~0.1–0.3 s).
-    client: reqwest::Client,
+    /// `None` = the client could not be built (then remote transcription is simply off).
+    client: Option<reqwest::Client>,
 }
 
 impl std::fmt::Debug for RemoteTranscriber {
@@ -67,13 +68,17 @@ impl RemoteTranscriber {
                 .connect_timeout(CONNECT_TIMEOUT)
                 .pool_idle_timeout(Duration::from_secs(120))
                 .tcp_keepalive(Duration::from_secs(30))
+                // the token and the recording do not follow a redirect to another address
+                .redirect(reqwest::redirect::Policy::none())
                 .build()
-                .unwrap_or_else(|_| reqwest::Client::new()),
+                .map_err(|e| tracing::warn!("korekto: brak klienta HTTP: {e}"))
+                .ok(),
         }
     }
 
     /// Loads the korekto file. `None` = no file / not a regular file / bad JSON / the address is not
-    /// http(s) / `transkrypcja` disabled (remote transcription is an add-on, not an error).
+    /// https (http only to loopback: the token and the voice would travel in the clear) / `transkrypcja`
+    /// disabled (remote transcription is an add-on, not an error).
     pub fn from_file(path: &Path) -> Option<Self> {
         use std::io::Read;
         let meta = std::fs::metadata(path).ok()?;
@@ -92,8 +97,14 @@ impl RemoteTranscriber {
 
     pub fn from_json(text: &str) -> Option<Self> {
         let f: KorektoFile = serde_json::from_str(text).ok()?;
-        let url_ok = f.url.starts_with("https://") || f.url.starts_with("http://");
-        (f.transkrypcja && url_ok && !f.token.is_empty()).then(|| Self::new(&f.url, &f.token))
+        if !f.transkrypcja || f.token.is_empty() {
+            return None;
+        }
+        if let Some(why) = crate::config::http_url_problem(&f.url) {
+            tracing::warn!("korekto: adres odrzucony ({why}) — bez rozpoznawania zdalnego");
+            return None;
+        }
+        Some(Self::new(&f.url, &f.token))
     }
 
     /// `true` when no pause after a previous error is in effect.
@@ -113,11 +124,11 @@ impl RemoteTranscriber {
         if !self.available() {
             return None;
         }
+        let client = self.client.as_ref()?;
         let seconds = pcm.len() as f64 / f64::from(crate::audio::TARGET_RATE);
         let wav = crate::audio::wav_bytes(pcm, crate::audio::TARGET_RATE, 1);
         let t0 = Instant::now();
-        let res = self
-            .client
+        let res = client
             .post(&self.endpoint)
             .header("Content-Type", "audio/wav")
             .bearer_auth(&self.token)
@@ -127,6 +138,8 @@ impl RemoteTranscriber {
             .await
             .and_then(|r| r.error_for_status());
         let body = match res {
+            // `error_for_status` lets 3xx through
+            Ok(r) if !r.status().is_success() => Err(format!("HTTP {}, bez podążania za przekierowaniem", r.status())),
             Ok(r) => r.text().await.map_err(|e| e.to_string()),
             Err(e) => Err(e.without_url().to_string()),
         };
@@ -185,11 +198,16 @@ mod tests {
             r#"{"url":"https://x","token":"t"}"#,
             r#"{"url":"https://x","token":"t","transkrypcja":false}"#,
             r#"{"url":"ftp://x","token":"t","transkrypcja":true}"#,
+            r#"{"url":"http://korekto.example.ts.net","token":"t","transkrypcja":true}"#,
+            r#"{"url":"http://100.64.0.10:8080","token":"t","transkrypcja":true}"#,
+            r#"{"url":"http://127.0.0.1@example.com","token":"t","transkrypcja":true}"#,
             r#"{"url":"https://x","token":"","transkrypcja":true}"#,
             "nie json",
         ] {
             assert!(RemoteTranscriber::from_json(bad).is_none(), "{bad}");
         }
+        let local = r#"{"url":"http://127.0.0.1:8178","token":"t","transkrypcja":true}"#;
+        assert!(RemoteTranscriber::from_json(local).is_some(), "loopback");
     }
 
     #[test]
@@ -294,6 +312,36 @@ mod tests {
         assert!(!r.available(), "przerwa po błędzie");
         assert!(r.transcribe(&vec![1000i16; 24_000]).await.is_none());
         assert_eq!(hits.load(Ordering::SeqCst), 1, "w przerwie nie pytamy ponownie");
+    }
+
+    /// The token and the recording must not reach the address from a redirect.
+    #[tokio::test]
+    async fn redirect_is_not_followed() {
+        let (target, target_hits, _) = mock(200, r#"{"tekst":"z innego adresu"}"#).await;
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut s, _) = l.accept().await.unwrap();
+            let mut buf = vec![0u8; 1 << 16];
+            let mut got = Vec::new();
+            // 1000 samples of WAV follow the headers; read until the client has sent everything
+            while !got.windows(4).any(|w| w == b"\r\n\r\n") || got.len() < 2_000 {
+                let n = s.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                got.extend_from_slice(&buf[..n]);
+            }
+            let resp = format!(
+                "HTTP/1.1 307 X\r\nLocation: {target}/transkrypcja\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            s.write_all(resp.as_bytes()).await.unwrap();
+            let _ = s.shutdown().await;
+        });
+        let r = RemoteTranscriber::new(&url, "TOK");
+        assert!(r.transcribe(&vec![1000i16; 1_000]).await.is_none());
+        assert_eq!(target_hits.load(Ordering::SeqCst), 0);
+        assert!(!r.available());
     }
 
     #[tokio::test]
