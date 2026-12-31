@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Paczka źródeł do przeniesienia na Steam Decka (TASK-44):
-# dist/diktilo-linux-<wersja>.tar.gz z `git archive` (tylko pliki ŚLEDZONE) + SHA256.
+# Source package to carry over to the Steam Deck (TASK-44):
+# dist/diktilo-linux-<version>.tar.gz from `git archive` (only TRACKED files) + SHA256.
 set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."

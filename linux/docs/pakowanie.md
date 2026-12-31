@@ -1,46 +1,42 @@
-# Pakowanie i instalacja na SteamOS (TASK-44)
+# Pakowanie i wydawanie klienta Linux / Steam Deck
 
-## Cross-kompilacja x86_64 z VPS (aarch64) — WYKONALNA, bez roota
+Są dwie osobne drogi. Różnią się tym, co jest wkompilowane, i nie wolno ich mieszać.
 
-Sprawdzone 2026-10-07 na my-vps (Ubuntu aarch64), wersja crate 0.2.2.
+| | Publiczna paczka | Prywatne wydanie autora |
+|---|---|---|
+| Zawartość | usługa `diktilo` + `whisper-server` | usługa `diktilo` + okno `diktilo-okno` |
+| Wbudowany adres serwera | brak, pyta `diktilo setup` | z `scripts/private-env.sh` |
+| Budowanie | `scripts/build-public.sh` | `scripts/build-release-x86_64.sh`, `scripts/build-tauri-x86_64.sh` |
+| Pakowanie | `scripts/package-deck.sh` | `scripts/publish-deck.sh` |
+| Instalacja | `install.sh` z paczki | Butiko |
 
-* `rustup target add x86_64-unknown-linux-musl` — instalacja do `~/.rustup`, bez roota.
-* Brak zig / `x86_64-linux-gnu-gcc` / `musl-gcc`, ale jest `clang` (cel x86_64 jest
-  wbudowany) i `rust-lld` (dostarczany z toolchainem Rusta) — wystarczą.
-* Jedyny crate z kodem C to `ring` (rustls). Nagłówków libc dla celu nie ma, ale `ring`
-  wspiera `-DRING_CORE_NOSTDLIBINC=1`; do tego `-ffreestanding -nostdinc -isystem <clang resource-dir>/include`.
-* Wynik: `ELF 64-bit LSB pie executable, x86-64, static-pie linked` — w pełni statyczny,
-  nie zależy od glibc/libssl SteamOS. Uruchomiony pod `qemu-x86_64-static`:
-  `diktilo --version` -> `diktilo 0.2.2`.
-* Pierwszy build wymaga sieci (pobranie crate'ów dla celu); kolejne mogą być `--offline`.
+`scripts/private-env.sh` i `scripts/publish-deck.sh` nie wchodzą do publicznych źródeł. `publish-deck.sh` odmawia,
+gdy binarek nie ma prywatnych ustawień.
 
-Odtwarzalnie: `bash scripts/build-release-x86_64.sh` -> `dist/diktilo-x86_64-linux-musl` (+ `.sha256`).
-Od TASK-47 `linux/` to workspace — skrypt buduje tylko `-p diktilo-cli` (binarek `diktilo`, rdzeń `crates/diktilo-core`).
+## Publiczna paczka
 
-Ograniczenia: binarek nie był uruchomiony na prawdziwym x86_64 / SteamOS (tylko emulacja
-qemu-user, bez audio/D-Bus/Wayland). Funkcjonalnie (mikrofon, portal, wklejanie) weryfikuje się dopiero na Decku.
-Binarek nie zawiera narzędzi pomocniczych (`wl-copy`, `wtype`, `pw-record`…) — to osobne programy.
+1. Podbij wersję: `Cargo.toml`, `Cargo.lock`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, `VERSION`.
+2. `scripts/build-public.sh` na macOS albo Linuksie (zig, cmake, ninja, glslc, nagłówki Vulkana, Rust z celem
+   `x86_64-unknown-linux-musl`, `cargo-zigbuild`). Wynik: `dist/public/`.
+   * `diktilo` jest statyczny (musl).
+   * `whisper-server` (whisper.cpp w przypiętej wersji, CPU + Vulkan) potrzebuje glibc ≥ 2.34 i systemowego
+     `libvulkan.so.1`. Przy budowaniu zamiast niego jest atrapa z samymi nazwami funkcji.
+3. Commit, potem `scripts/package-deck.sh` na Linuksie (GNU tar). Wynik w `dist/release/`: paczka
+   `diktilo-deck-<wersja>-x86_64.tar.gz`, źródła `diktilo-linux-<wersja>-source.tar.gz` i ich sumy `.sha256`.
+4. `scripts/check-private.sh` sprawdza paczkę i źródła: prywatny adres, nazwa hosta, katalog domowy albo klucz
+   przerywa pakowanie. `package-deck.sh` uruchamia go sam.
+5. Wydanie na GitHubie: osobny tag `linux-v<wersja>` i `gh release create … --latest=false`, bo link do pobrania
+   aplikacji na macOS prowadzi do `releases/latest`.
 
-## Dwie ścieżki dostarczenia
+## Instalator (`packaging/deck/`)
 
-1. **Gotowy binarek (zalecane)** — zbudowany na VPS jak wyżej; na Decku nie jest potrzebny
-   Rust ani kompilator C. Paczka: skopiuj `diktilo-x86_64-linux-musl` jako `./diktilo`
-   obok `scripts/` rozpakowanego źródła (albo ustaw `DIKTILO_BIN=/ścieżka/do/binarka`).
-2. **Budowa ze źródeł na Decku** — `scripts/install-deck.sh` użyje `cargo` (jeśli brak:
-   `--install-rust` instaluje rustup do `~/.cargo`). Wymaga kompilatora C (`cc`) —
-   na SteamOS z niezmienialnym rootfs może go brakować; wtedy ścieżka 1.
+Bez roota; pliki trafiają do `~/.local/bin/diktilo`, `~/.local/lib/diktilo/` i
+`~/.config/systemd/user/diktilo.service`. `MANIFEST` w `~/.local/lib/diktilo/` zapisuje ich sumy.
 
-## Skrypty
+* Diktilo z innego źródła (bez `MANIFEST`) nie jest ruszane: kod wyjścia 3, chyba że podano `--take-over`.
+* Istniejący `config.toml` zostaje bez zmian. `diktilo setup` sprawdza wtedy tylko, czy jest model.
+* Kody wyjścia: 0 gotowe, 1 błąd, 2 złe opcje, 3 inna instalacja, 4 pliki są, ale ustawień nie dokończono.
+* `uninstall.sh` usuwa tylko pliki niezmienione od instalacji. Ustawienia i historię kasuje `--purge`, a modelu nie
+  kasuje nigdy, bo leży we wspólnym cache Hugging Face.
 
-| Skrypt | Do czego |
-|---|---|
-| `scripts/build-release-x86_64.sh` | cross-build statycznego binarka x86_64 (na VPS) |
-| `scripts/make-source-tarball.sh` | `dist/diktilo-linux-<wersja>.tar.gz` z `git archive` (tylko pliki śledzone — commit przed użyciem) + SHA256 |
-| `scripts/install-deck.sh` | instalacja w `$HOME` (bez roota): binarek, config (nie nadpisuje), unit systemd użytkownika, `.desktop`; `--dry-run`, `--enable-service`, `--install-rust`, `--uninstall` |
-
-## Weryfikacja w symulacji (bez Decka)
-
-`HOME=$(mktemp -d)` + `DIKTILO_BIN=…`: pliki trafiają do `~/.local/bin`, `~/.config/diktilo`,
-`~/.config/systemd/user`, `~/.local/share/applications`; drugi przebieg nie rusza istniejącego
-configu; `--uninstall` usuwa binarek/unit/.desktop, config zostaje; `--dry-run` niczego nie zapisuje.
-**Nie zweryfikowano na prawdziwym SteamOS** (AC1 czeka na Decka).
+`scripts/install-deck.sh` to starsza droga dla programistów: buduje usługę ze źródeł, bez `whisper-server`.

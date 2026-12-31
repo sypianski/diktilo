@@ -1,4 +1,4 @@
-//! Konfiguracja TOML (domyślnie `~/.config/diktilo/config.toml`).
+//! TOML configuration (by default `~/.config/diktilo/config.toml`).
 
 use std::path::PathBuf;
 
@@ -6,8 +6,18 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, FieldError, Result};
 
-/// Zmienna środowiskowa nadpisująca ścieżkę configu (używana w testach).
+/// Environment variable overriding the config path (used in tests).
 pub const CONFIG_ENV: &str = "DIKTILO_CONFIG";
+
+/// Server address compiled into a private build (`DIKTILO_DEFAULT_SPEACHES_URL` at build time, see
+/// `scripts/private-env.sh`). Public builds have none: a new installation chooses its engine in `diktilo setup`.
+pub const BUILTIN_SPEACHES_URL: Option<&str> = option_env!("DIKTILO_DEFAULT_SPEACHES_URL");
+
+/// Default `speaches_url`: the compiled-in address or a server on this machine.
+pub const DEFAULT_SPEACHES_URL: &str = match BUILTIN_SPEACHES_URL {
+    Some(url) => url,
+    None => "http://127.0.0.1:8000",
+};
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -20,177 +30,203 @@ pub struct Config {
     pub hotkey: String,
     pub prewarm_enabled: bool,
     pub audio_device: Option<String>,
-    /// Własny prompt systemowy LLM; brak/pusty → `enhance::DEFAULT_SYSTEM_PROMPT`.
+    /// Custom LLM system prompt; absent/empty → `enhance::DEFAULT_SYSTEM_PROMPT`.
     pub llm_system_prompt: Option<String>,
-    /// Wypełniacze usuwane przed LLM (domyślnie lista ze Swifta).
+    /// Filler words removed before the LLM (by default the list from the Swift app).
     pub filler_words: Vec<String>,
-    /// Podział na akapity przed LLM (`IsTextFormattingEnabled`, domyślnie włączony).
+    /// Paragraph splitting before the LLM (`IsTextFormattingEnabled`, enabled by default).
     pub text_formatting: bool,
-    /// Słownik zamian `[["oryginał, wariant", "zamiennik"], …]` stosowany przed LLM.
+    /// Replacement vocabulary `[["original, variant", "replacement"], …]` applied before the LLM.
     #[serde(default)]
     pub replacements: Vec<(String, String)>,
-    /// Poprawne zapisy nazw własnych (TASK-59.9.1): początek idzie do promptu transkrypcji batch,
-    /// całość do promptu systemowego LLM. Kolejność = ważność (od najważniejszej).
-    /// Scalane z plikiem `vocabulary_file` ([`Config::vocabulary_terms`]).
+    /// Correct spellings of proper names (TASK-59.9.1): the beginning goes into the batch transcription prompt,
+    /// the whole list into the LLM system prompt. Order = importance (most important first).
+    /// Merged with the `vocabulary_file` file ([`Config::vocabulary_terms`]).
     #[serde(default)]
     pub vocabulary: Vec<String>,
-    /// Opcjonalny plik z terminami (jeden na linię, `#` = komentarz; format `slownik.txt`
-    /// starego `diktilo.py`), np. `~/.config/diktilo/slownik.txt`. Brak/pusty = tylko `vocabulary`.
+    /// Optional file with terms (one per line, `#` = comment; the `slownik.txt` format
+    /// of the old `diktilo.py`), e.g. `~/.config/diktilo/slownik.txt`. Absent/empty = only `vocabulary`.
     #[serde(default)]
     pub vocabulary_file: Option<String>,
-    /// Katalog mostu dla aplikacji (TASK-56): `stato.json` + kolejka `ctl`, zgodne ze starym
-    /// `diktilo.py` (Ludilo, Spektilo). Zwykle `~/.local/state/diktilo`. Brak = most wyłączony
-    /// (tak, by nie kolidować z działającą usługą Python). Pole chronione przed zmianą z GUI.
+    /// App bridge directory (TASK-56): `stato.json` + the `ctl` queue, compatible with the old
+    /// `diktilo.py` (Ludilo, Spektilo). Usually `~/.local/state/diktilo`. Absent = bridge disabled
+    /// (so it does not collide with a running Python service). Field protected from GUI changes.
     #[serde(default)]
     pub app_bridge_dir: Option<String>,
-    /// Fidbek głosowy (TASK-64): przytrzymanie L5+R5 (Deck) albo Y+L4+R4 (pad 8BitDo: małe przyciski BTN_C/BTN_Z) przez 0,5 s
-    /// robi zrzut ekranu i nagrywa uwagę, którą następne przytrzymanie wysyła jako prośbę do
-    /// folderu Syncthinga (`fidbek_root`). Domyślnie wyłączony. Pole chronione przed zmianą z GUI
-    /// (zrzut ekranu i zapis plików poza katalogami Diktilo).
+    /// Voice feedback (TASK-64): holding L5+R5 (Deck) or Y+L4+R4 (8BitDo gamepad: small buttons BTN_C/BTN_Z) for 0.5 s
+    /// takes a screenshot and records a note, which the next hold sends as a request to the
+    /// Syncthing folder (`fidbek_root`). Disabled by default. Field protected from GUI changes
+    /// (taking a screenshot and writing files outside the Diktilo directories).
     #[serde(default)]
     pub fidbek: bool,
-    /// Korzeń biblioteki wideo, w którego `.spektilo/` trafiają prośby fidbeku (domyślnie
-    /// `~/video/YouTube`). Pole chronione przed zmianą z GUI.
+    /// Root of the video library whose `.spektilo/` receives feedback requests (by default
+    /// `~/video/YouTube`). Field protected from GUI changes.
     #[serde(default)]
     pub fidbek_root: Option<String>,
-    /// Fidbek z oknem: skrót nie nagrywa na przytrzymanie, tylko robi zrzut ekranu i otwiera okno z
-    /// polem tekstowym (pisanie, dyktowanie, przełącznik „załącz zrzut”). Wymaga `fidbek = true`.
-    /// Pole chronione przed zmianą z GUI.
+    /// Feedback with a window: the shortcut does not record on hold, but takes a screenshot and opens a window with a
+    /// text field (typing, dictation, an "attach screenshot" switch). Requires `fidbek = true`.
+    /// Field protected from GUI changes.
     #[serde(default)]
     pub fidbek_okno: bool,
-    /// Zrzut ekranu przy fidbeku głosowym (skrót L4+R4 na Decku, bez okna): `false` = uwaga idzie bez zrzutu
-    /// (serwer zakłada tiket tak samo, w opisie „brak”). Domyślnie `true`. W oknie fidbeku (`fidbek_okno`) o zrzucie
-    /// decyduje przełącznik „załącz zrzut”. Pole chronione przed zmianą z GUI (jak `fidbek`).
+    /// Screenshot for voice feedback (L4+R4 shortcut on the Deck, no window): `false` = the note is sent without a screenshot
+    /// (the server creates the ticket the same way, with "none" in the description). Default `true`. In the feedback window (`fidbek_okno`) the screenshot is
+    /// decided by the "attach screenshot" switch. Field protected from GUI changes (like `fidbek`).
     #[serde(default = "default_true")]
     pub fidbek_zrzut: bool,
-    /// Fidbek „przełącznik” (TASK-79): krótkie wciśnięcie skrótu (Deck L5+R5) startuje nagranie uwagi (mały pasek u góry,
-    /// bez tekstu), kolejne je kończy i wysyła; przytrzymanie 0,7 s (z paskiem postępu) otwiera przegląd propozycji tiketów
-    /// z ostatniej uwagi bezpośrednio w nakładce demona (bez okna i bez Steama; sterowanie tylko L5/R5:
-    /// R5 dalej, L5 zaznacz, przytrzymany R5 zatwierdza, przytrzymany L5 odrzuca). Formularz z polem tekstowym nie jest wtedy otwierany. Wymaga
-    /// `fidbek = true`; okno przeglądu (`fidbek_okno = true`) to tylko zapas, gdy nie ma nakładki. Pole chronione przed zmianą z GUI.
+    /// "Toggle" feedback (TASK-79): a short press of the shortcut (Deck L5+R5) starts recording a note (a small bar at the top,
+    /// no text), the next one ends it and sends it; holding for 0.7 s (with a progress bar) opens a review of ticket proposals
+    /// from the last note directly in the daemon overlay (no window and no Steam; controlled only with L5/R5:
+    /// R5 next, L5 select, held R5 confirms, held L5 rejects). The form with a text field is not opened then. Requires
+    /// `fidbek = true`; the review window (`fidbek_okno = true`) is only a fallback when there is no overlay. Field protected from GUI changes.
     #[serde(default)]
     pub fidbek_przelacznik: bool,
-    /// Polecenie otwierające okno fidbeku (argv bez powłoki, argumenty rozdzielone białymi znakami;
-    /// pierwszy człon to program). Brak = `diktilo-okno`. Na Decku w trybie gry okno dostaje fokus
-    /// tylko z Steama, np. `steam steam://rungameid/<id skrótu non-Steam>`. Pole chronione.
+    /// Command opening the feedback window (argv without a shell, arguments separated by whitespace;
+    /// the first token is the program). Absent = `diktilo-okno`. On the Deck in game mode the window gets focus
+    /// only from Steam, e.g. `steam steam://rungameid/<non-Steam shortcut id>`. Protected field.
     #[serde(default)]
     pub fidbek_okno_cmd: Option<String>,
-    /// Polecenie otwierające aplikację Tikety (argv bez powłoki, argumenty rozdzielone białymi znakami), np.
-    /// `steam steam://rungameid/<id skrótu non-Steam „Tikety”>`. W trybie przełącznika (`fidbek_przelacznik`)
-    /// przytrzymanie skrótu fidbeku (0,7 s) uruchamia je zamiast przeglądu w nakładce, a komunikat po tiketach podpowiada
-    /// to przytrzymanie. Brak = przegląd w nakładce / oknie jak dotąd. Pole chronione przed zmianą z GUI.
+    /// Command opening the Tikety app (argv without a shell, arguments separated by whitespace), e.g.
+    /// `steam steam://rungameid/<id of the non-Steam shortcut "Tikety">`. In toggle mode (`fidbek_przelacznik`)
+    /// holding the feedback shortcut (0.7 s) launches it instead of the overlay review, and the message after the tickets hints at
+    /// this hold. Absent = review in the overlay / window as before. Field protected from GUI changes.
     #[serde(default)]
     pub fidbek_tikety_cmd: Option<String>,
-    /// Adres HTTPS prośb fidbeku na serwerze (TASK-86.6, PC-013 w repo yt), np.
-    /// `https://vps.example.ts.net/api/prosba` (trasa `tailscale serve`, tylko tailnet). Gdy ustawiony wraz z
-    /// `fidbek_token_file`, prośby `fidbek*` idą jednym wywołaniem HTTPS (odpowiedź w sekundach), a pliki w Syncthingu
-    /// są zapasem na brak sieci. Brak = tylko pliki. Dozwolone `https://`; `http://` tylko dla pętli zwrotnej (testy).
-    /// Pole chronione przed zmianą z GUI (adres, do którego idzie token).
+    /// HTTPS address of feedback requests on the server (TASK-86.6, PC-013 in the yt repo), e.g.
+    /// `https://deck-host.example.ts.net/api/prosba` (a `tailscale serve` route, tailnet only). When set together with
+    /// `fidbek_token_file`, `fidbek*` requests go in a single HTTPS call (answer within seconds), and the files in Syncthing
+    /// are a fallback when there is no network. Absent = files only. `https://` allowed; `http://` only for loopback (tests).
+    /// Field protected from GUI changes (the address the token is sent to).
     #[serde(default)]
     pub fidbek_http_url: Option<String>,
-    /// Plik z tokenem Decka dla `fidbek_http_url` (zwykły plik, tryb 0600, `~/…` albo ścieżka bezwzględna). Token jest
-    /// osobny od tokenów innych usług i obejmuje na serwerze wyłącznie prośby `fidbek*`. Pole chronione.
+    /// Deck token file for `fidbek_http_url` (a regular file, mode 0600, `~/…` or an absolute path). The token is
+    /// separate from other services' tokens and covers only `fidbek*` requests on the server. Protected field.
     #[serde(default)]
     pub fidbek_token_file: Option<String>,
-    /// Plik JSON usługi korekto (`{"url": "...", "token": "...", "transkrypcja": true}`, ten sam co
-    /// w `diktilo.py`, zwykle `~/.config/diktilo/korekto.json`). Gdy `transkrypcja` jest `true`,
-    /// nagranie leci najpierw na large-v3 na Macu (przez VPS), a dopiero przy błędzie do
-    /// lokalnego silnika. Zawiera token, więc pole jest chronione przed zmianą z GUI. Brak =
-    /// tylko silnik z `engine`.
+    /// Tiketilo on the Deck (PC-7, TASK-13): the feedback shortcut (L4+R4) does not send the note to the yt-smart server, but records it
+    /// (overlay pill with live text) and, after the result, opens a fullscreen `diktilo-okno --tiketilo` window with the page of
+    /// the tiketilo service ([`Config::tiketilo_url`]), passing it the class and title of the focused window and the dictated text.
+    /// Requires `fidbek = true` (the same shortcut observer); replaces the behaviour of `fidbek_okno` and `fidbek_przelacznik`.
+    /// Disabled by default — then Diktilo works exactly as before. Field protected from GUI changes.
+    #[serde(default)]
+    pub tiketilo_okno: bool,
+    /// Address of the tiketilo service page in Deck mode, e.g. `https://deck-host.example.ts.net:10011/?ui=deck`. The tiketilo
+    /// window may navigate only to this address (same site). Absent = default address. The window's remote origin
+    /// (IPC) has permission only for the default address (`src-tauri/capabilities/tiketilo.json`). Protected field.
+    #[serde(default)]
+    pub tiketilo_url: Option<String>,
+    /// Command opening the tiketilo window (argv without a shell, arguments separated by whitespace), e.g. a separate Steam shortcut
+    /// with the `--tiketilo` option. Absent = `fidbek_okno_cmd` (the "Diktilo" shortcut; the window recognizes the mode by a fresh
+    /// handoff), and when that is absent too — `diktilo-okno --tiketilo`. Field protected from GUI changes.
+    #[serde(default)]
+    pub tiketilo_okno_cmd: Option<String>,
+    /// JSON file of the korekto service (`{"url": "...", "token": "...", "transkrypcja": true}`, the same as
+    /// in `diktilo.py`, usually `~/.config/diktilo/korekto.json`). When `transkrypcja` (transcription) is `true`,
+    /// the recording first goes to large-v3 on the Mac (via the VPS), and only on error to the
+    /// local engine. It contains a token, so the field is protected from GUI changes. Absent =
+    /// only the engine from `engine`.
     #[serde(default)]
     pub korekto_file: Option<String>,
-    /// Ile ms początku nagrania odrzucić: narzędzie nagrywające na Decku zaczyna od pełnoskalowego
-    /// trzasku ~20 ms. (Własny sygnał startowy nie jest wycinany — pierwsze 0,5 s tylko nie liczy
-    /// się do oceny ciszy, patrz `local_engine::GATE_SKIP_MS`.) 0 = bez wycinania.
+    /// How many ms of the beginning of the recording to discard: the recording tool on the Deck starts with a full-scale
+    /// click of ~20 ms. (Our own start signal is not trimmed — the first 0.5 s just does not count
+    /// toward silence detection, see `local_engine::GATE_SKIP_MS`.) 0 = no trimming.
     #[serde(default = "default_lead_trim_ms")]
     pub lead_trim_ms: u32,
-    /// Tryb skrótu: `push_to_talk` (domyślny) | `toggle` (TASK-41).
+    /// Shortcut mode: `push_to_talk` (default) | `toggle` (TASK-41).
     #[serde(default)]
     pub hotkey_mode: crate::hotkey::HotkeyMode,
-    /// Backend skrótu: `auto` (portal → evdev) | `portal` | `evdev`.
+    /// Shortcut backend: `auto` (portal → evdev) | `portal` | `evdev`.
     #[serde(default)]
     pub hotkey_backend: crate::hotkey::BackendPreference,
-    /// Długość ODCINKA nagrania [s] (TASK-70, ciągły bufor): po niej demon rozpoznaje i wkleja
-    /// odcinek, a nagrywanie trwa dalej bez luki (wpisy historii z tym samym `utterance`).
-    /// Do 0.2.37 był to twardy limit nagrania; dziś limitem całości jest `hotkey_max_total_secs`.
+    /// Length of a recording SEGMENT [s] (TASK-70, continuous buffer): after it the daemon transcribes and pastes
+    /// the segment while recording continues without a gap (history entries with the same `utterance`).
+    /// Up to 0.2.37 this was a hard recording limit; now the limit of the whole is `hotkey_max_total_secs`.
     pub hotkey_max_recording_secs: u64,
-    /// Bezpiecznik całej wypowiedzi [s] (zgubione puszczenie klawisza, TASK-70): po nim stop
-    /// z innym sygnałem niż zwykły; ~15 s wcześniej sygnał ostrzegawczy. Równy
-    /// `hotkey_max_recording_secs` = dawne zachowanie (jeden odcinek, potem stop).
+    /// Safety limit for the whole utterance [s] (a lost key release, TASK-70): after it a stop
+    /// with a different signal than usual; ~15 s earlier a warning signal. Equal to
+    /// `hotkey_max_recording_secs` = the old behaviour (one segment, then stop).
     pub hotkey_max_total_secs: u64,
-    /// Próg debounce drgania klawisza [ms].
+    /// Key bounce debounce threshold [ms].
     pub hotkey_debounce_ms: u64,
-    /// Ile ostatnich nagrań trzymać jako WAV obok `historia.jsonl` (`nagrania/<id>.wav`,
-    /// TASK-70 AC5; `diktilo retranscribe <id>`). 0 = nie zapisuj.
+    /// How many recent recordings to keep as WAV next to `historia.jsonl` (`nagrania/<id>.wav`,
+    /// TASK-70 AC5; `diktilo retranscribe <id>`). 0 = do not save.
     pub recordings_keep: u32,
-    /// Łączny limit katalogu nagrań [MB]; najstarsze są usuwane rotacyjnie.
+    /// Total limit of the recordings directory [MB]; the oldest are removed on a rotating basis.
     pub recordings_max_mb: u64,
-    /// Plik przycisków pada dla `hotkey_backend = "pad"` (TASK-49); brak/pusty =
-    /// `~/.config/diktilo/przyciski.json` (format starego klienta z Decka).
+    /// Gamepad buttons file for `hotkey_backend = "pad"` (TASK-49); absent/empty =
+    /// `~/.config/diktilo/przyciski.json` (the format of the old Deck client).
     #[serde(default)]
     pub pad_buttons_file: Option<String>,
-    /// Sposób dostarczenia tekstu do okna: `type` | `ctrl_v` | `clipboard_only` (TASK-42).
+    /// How text is delivered to the window: `type` | `ctrl_v` | `clipboard_only` (TASK-42).
     pub paste_mode: crate::paste::PasteMode,
-    /// Skrót w trybie `ctrl_v`: `ctrl_v` | `ctrl_shift_v` (terminale).
+    /// Shortcut in `ctrl_v` mode: `ctrl_v` | `ctrl_shift_v` (terminals).
     pub paste_shortcut: crate::paste::PasteShortcut,
-    /// Język dyktowania dla speaches (np. `"pl"`); brak/`"auto"` = autodetekcja (TASK-43).
+    /// Dictation language for speaches (e.g. `"pl"`); absent/`"auto"` = autodetection (TASK-43).
     #[serde(default)]
     pub language: Option<String>,
-    /// Opcjonalny klucz API speaches (`Authorization: Bearer …` w WS i batch); brak/pusty =
-    /// bez nagłówka. Maskowany w `--print-config` jak każde `*_api_key` (TASK-45/A8).
+    /// Optional speaches API key (`Authorization: Bearer …` in WS and batch); absent/empty =
+    /// no header. Masked in `--print-config` like every `*_api_key` (TASK-45/A8).
     #[serde(default)]
     pub speaches_api_key: Option<String>,
-    /// Sygnalizacja stanu: `notify` (domyślnie) | `beep` | `both` (TASK-50).
+    /// State signalling: `notify` (default) | `beep` | `both` (TASK-50).
     #[serde(default)]
     pub feedback: crate::app::notify::FeedbackMode,
-    /// Kolorowy znak stanu na ekranie pod gamescope (czerwony = nagrywanie, pomarańczowy =
-    /// rozpoznawanie, zielony = gotowe, fioletowy = błąd), obok `feedback`. Domyślnie wyłączony.
+    /// Coloured state marker on screen under gamescope (red = recording, orange =
+    /// transcribing, green = done, purple = error), next to `feedback`. Disabled by default.
     #[serde(default)]
     pub overlay: bool,
-    /// Host SSH z Herdrem (np. `myvps`): w Konsole nakładka siada wtedy na polu tekstowym
-    /// Claude Code w pane'ie z fokusem zamiast u góry ekranu. Pole chronione (dokąd łączy się `ssh`).
+    /// SSH host with Herdr (e.g. `ibn`): in Konsole the overlay then sits on the Claude Code text field
+    /// in the focused pane instead of at the top of the screen. Protected field (where `ssh` connects).
     #[serde(default)]
     pub overlay_herdr_host: Option<String>,
-    /// Na czas dyktowania zatrzymuje odtwarzacze MPRIS (mpv, przeglądarka) i wycisza pozostałe
-    /// strumienie dźwięku (gry). Po nagraniu wszystko wraca. Domyślnie wyłączone.
+    /// For the duration of dictation pauses MPRIS players (mpv, browser) and mutes other
+    /// audio streams (games). Everything returns after recording. Disabled by default.
     #[serde(default)]
     pub pause_media: bool,
-    /// Do ilu procent ściszać strumienie bez MPRIS (gry) przy `pause_media`; `0` = wyciszenie.
+    /// To what percent to lower non-MPRIS streams (games) with `pause_media`; `0` = mute.
     #[serde(default)]
     pub duck_percent: u8,
-    /// Przesunięcie chromu Herdra (panel boczny, pasek) w komórkach `[kolumny, rzędy]`; brak =
-    /// z różnicy między siatką terminala a obszarem pane'ów.
+    /// Offset of the Herdr chrome (side panel, bar) in cells `[columns, rows]`; absent =
+    /// derived from the difference between the terminal grid and the panes area.
     #[serde(default)]
     pub overlay_herdr_chrome: Option<[u32; 2]>,
-    /// Korekta lewego górnego rogu siatki terminala względem okna w pikselach `[x, y]`.
+    /// Correction of the terminal grid's top-left corner relative to the window in pixels `[x, y]`.
     #[serde(default)]
     pub overlay_grid_origin: Option<[i32; 2]>,
-    /// Czekanie po zmapowaniu okna nakładki przed pierwszą klatką, w ms (domyślnie 300, max 1000).
-    /// Tyle najwcześniej pojawia się nakładka po wciśnięciu skrótu; za mało → pierwsza klatka ginie.
+    /// Wait after mapping the overlay window before the first frame, in ms (default 300, max 1000).
+    /// This is the earliest the overlay appears after the shortcut press; too little → the first frame is lost.
     #[serde(default)]
     pub overlay_map_settle_ms: Option<u64>,
-    /// Silnik transkrypcji: `speaches` (domyślnie) | `local` (whisper-server, TASK-48).
+    /// Transcription engine: `speaches` (default) | `local` (whisper-server, TASK-48).
     #[serde(default)]
     pub engine: crate::local_engine::Engine,
-    /// Binarka `whisper-server` (pełna ścieżka albo nazwa w `PATH`).
+    /// The `whisper-server` binary (full path or a name in `PATH`).
     #[serde(default = "default_local_server_path")]
     pub local_server_path: String,
-    /// Model whisper.cpp (`ggml-*.bin`, `~/` rozwijane).
+    /// whisper.cpp model (`ggml-*.bin`, `~/` is expanded).
     #[serde(default = "default_local_model")]
     pub local_model: String,
-    /// Wątki `whisper-server` (`-t`).
+    /// `whisper-server` threads (`-t`).
     #[serde(default = "default_local_threads")]
     pub local_threads: u32,
-    /// Port lokalny serwera (inny niż `DIKTILO_PORT` = 8177 starej usługi Python).
+    /// Local server port (different from `DIKTILO_PORT` = 8177 of the old Python service).
     #[serde(default = "default_local_port")]
     pub local_port: u16,
-    /// Po tylu sekundach bezczynności proces serwera jest zamykany.
+    /// After this many seconds of idleness the server process is shut down.
     #[serde(default = "default_local_idle_secs")]
     pub local_idle_secs: u64,
-    /// Bramka ciszy silnika lokalnego: szczyt próbki (skala 32767) poniżej = cisza;
-    /// 0 = tylko odrzucanie nagrań < 0,5 s.
+    /// Silence gate of the local engine: sample peak (scale 32767) below = silence;
+    /// 0 = only rejecting recordings < 0.5 s.
     #[serde(default = "default_silence_peak")]
     pub silence_peak: u32,
+    /// Language of the overlay, notifications and common errors: `pl` (default, also when absent) | `en` | `auto`.
+    #[serde(default)]
+    pub ui_language: crate::lang::UiLanguage,
+    /// Wykrywanie pola tekstowego (TASK-94, sekcja `[pole]`): na razie tylko tryb cienia — werdykt
+    /// do logu `pole-cien.jsonl`, bez zmiany zachowania. Pole chronione przed zmianą z GUI
+    /// (`atspi_wlacz` przełącza dostępność całej sesji, przyszły tryb `blokuj` zmieni dyktowanie).
+    /// Ostatnie w strukturze: w TOML to tabela, więc idzie za zwykłymi wartościami.
+    #[serde(default)]
+    pub pole: crate::pole::PoleConfig,
 }
 
 fn default_local_server_path() -> String {
@@ -208,9 +244,9 @@ fn default_local_port() -> u16 {
 fn default_local_idle_secs() -> u64 {
     crate::local_engine::DEFAULT_IDLE_SECS
 }
-/// Domyślny trzask startu: ~42 ms (20 ms zaczyna się po ~22 ms), z zapasem.
+/// Default start click: ~42 ms (20 ms begins after ~22 ms), with a margin.
 pub const DEFAULT_LEAD_TRIM_MS: u32 = 120;
-/// Górna granica `lead_trim_ms` (więcej zjadałoby mowę).
+/// Upper bound of `lead_trim_ms` (more would eat speech).
 pub const MAX_LEAD_TRIM_MS: u32 = 1000;
 fn default_true() -> bool {
     true
@@ -226,7 +262,7 @@ fn default_silence_peak() -> u32 {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            speaches_url: "http://100.64.0.10:8000".into(),
+            speaches_url: DEFAULT_SPEACHES_URL.into(),
             model: "Systran/faster-whisper-small".into(),
             llm_endpoint: String::new(),
             llm_model: String::new(),
@@ -253,6 +289,9 @@ impl Default for Config {
             fidbek_tikety_cmd: None,
             fidbek_http_url: None,
             fidbek_token_file: None,
+            tiketilo_okno: false,
+            tiketilo_url: None,
+            tiketilo_okno_cmd: None,
             hotkey_mode: crate::hotkey::HotkeyMode::PushToTalk,
             hotkey_backend: crate::hotkey::BackendPreference::Auto,
             hotkey_max_recording_secs: 120,
@@ -282,11 +321,13 @@ impl Default for Config {
             silence_peak: default_silence_peak(),
             korekto_file: None,
             lead_trim_ms: default_lead_trim_ms(),
+            ui_language: Default::default(),
+            pole: Default::default(),
         }
     }
 }
 
-/// Ścieżka pliku configu: `$DIKTILO_CONFIG` albo `~/.config/diktilo/config.toml`.
+/// Config file path: `$DIKTILO_CONFIG` or `~/.config/diktilo/config.toml`.
 pub fn config_path() -> Result<PathBuf> {
     if let Some(p) = std::env::var_os(CONFIG_ENV) {
         return Ok(PathBuf::from(p));
@@ -297,7 +338,7 @@ pub fn config_path() -> Result<PathBuf> {
 }
 
 impl Config {
-    /// Parsuje TOML; brakujące pola dostają wartości domyślne.
+    /// Parses TOML; missing fields get default values.
     pub fn from_toml(s: &str) -> Result<Self> {
         toml::from_str(s).map_err(|e| Error::Config(e.to_string()))
     }
@@ -306,9 +347,9 @@ impl Config {
         toml::to_string_pretty(self).map_err(|e| Error::Config(e.to_string()))
     }
 
-    /// Tabela TOML z zamaskowanymi (`"***"`) niepustymi polami kończącymi się na `_api_key`.
-    /// Maskowanie jest generyczne (po sufiksie), więc obejmuje też przyszłe klucze; używa jej
-    /// zarówno `--print-config`, jak i ręczny `Debug` (żeby `{:?}` nie ujawniał kluczy).
+    /// TOML table with masked (`"***"`) non-empty fields ending in `_api_key`.
+    /// Masking is generic (by suffix), so it also covers future keys; it is used by
+    /// both `--print-config` and the manual `Debug` (so that `{:?}` does not reveal keys).
     fn masked_table(&self) -> Result<toml::Table> {
         let mut table = toml::Table::try_from(self).map_err(|e| Error::Config(e.to_string()))?;
         for (k, v) in table.iter_mut() {
@@ -319,14 +360,14 @@ impl Config {
         Ok(table)
     }
 
-    /// Jak [`Config::to_toml`], ale każde niepuste pole kończące się na `_api_key`
-    /// jest zamaskowane (`"***"`) — do wydruku (`--print-config`), nie do zapisu.
+    /// Like [`Config::to_toml`], but every non-empty field ending in `_api_key`
+    /// is masked (`"***"`) — for printing (`--print-config`), not for saving.
     pub fn to_toml_masked(&self) -> Result<String> {
         toml::to_string_pretty(&self.masked_table()?).map_err(|e| Error::Config(e.to_string()))
     }
 
-    /// Pary (pole klucza, adres, klucz) wg [`API_KEY_ENDPOINTS`] — wartości wyciągane
-    /// generycznie z tabeli TOML (brak/`None` → pusty napis / `None`).
+    /// Pairs (key field, address, key) per [`API_KEY_ENDPOINTS`] — values extracted
+    /// generically from the TOML table (absent/`None` → empty string / `None`).
     fn key_bindings(&self) -> Result<Vec<(&'static str, String, Option<String>)>> {
         let t = toml::Table::try_from(self).map_err(|e| Error::Config(e.to_string()))?;
         let get = |k: &str| t.get(k).and_then(|v| v.as_str()).map(str::to_owned);
@@ -336,8 +377,8 @@ impl Config {
             .collect())
     }
 
-    /// Klucze API (niepuste), które poszłyby nieszyfrowanym kanałem (`http://`/`ws://`)
-    /// do hosta spoza zaufanych zakresów (pętla zwrotna, Tailscale): (pole klucza, pole adresu, adres).
+    /// API keys (non-empty) that would go over an unencrypted channel (`http://`/`ws://`)
+    /// to a host outside the trusted ranges (loopback, Tailscale): (key field, address field, address).
     fn plaintext_secrets(&self) -> Vec<(&'static str, &'static str, String)> {
         self.key_bindings()
             .unwrap_or_default()
@@ -349,9 +390,9 @@ impl Config {
             .collect()
     }
 
-    /// Ostrzeżenia o kluczach API wysyłanych nieszyfrowanym kanałem (`http://`/`ws://`)
-    /// do hosta spoza zaufanych zakresów (pętla zwrotna, Tailscale). Nie blokuje wczytania —
-    /// zapis z GUI blokuje [`Config::validate`].
+    /// Warnings about API keys sent over an unencrypted channel (`http://`/`ws://`)
+    /// to a host outside the trusted ranges (loopback, Tailscale). Does not block loading —
+    /// saving from the GUI is blocked by [`Config::validate`].
     pub fn plaintext_secret_warnings(&self) -> Vec<String> {
         self.plaintext_secrets()
             .into_iter()
@@ -364,8 +405,8 @@ impl Config {
             .collect()
     }
 
-    /// Ostrzeżenie, gdy plik configu jest czytelny dla grupy/innych (`mode & 0o077`)
-    /// ORAZ zawiera niepusty klucz API. `None` = wszystko w porządku.
+    /// Warning when the config file is readable by group/others (`mode & 0o077`)
+    /// AND contains a non-empty API key. `None` = all fine.
     pub fn loose_permissions_warning(&self, path: &std::path::Path) -> Option<String> {
         use std::os::unix::fs::PermissionsExt;
         let has_secret = toml::Table::try_from(self)
@@ -387,7 +428,7 @@ impl Config {
         })
     }
 
-    /// Wczytuje plik; gdy nie istnieje — zwraca domyślną konfigurację.
+    /// Loads the file; when it does not exist — returns the default configuration.
     pub fn load_from(path: &std::path::Path) -> Result<Self> {
         match std::fs::read_to_string(path) {
             Ok(s) => {
@@ -412,18 +453,18 @@ impl Config {
         Self::load_from(&config_path()?)
     }
 
-    /// Kopia z zamaskowanymi (`"***"`) niepustymi polami `*_api_key` — dla GUI (TASK-47).
+    /// Copy with masked (`"***"`) non-empty `*_api_key` fields — for the GUI (TASK-47).
     pub fn masked(&self) -> Result<Self> {
         self.masked_table()?
             .try_into()
             .map_err(|e: toml::de::Error| Error::Config(e.to_string()))
     }
 
-    /// Błędy pól dla kluczy `*_api_key` odesłanych jako [`MASK`], choć powiązany z nimi adres
-    /// ([`API_KEY_ENDPOINTS`]) różni się od zapisanego w `old` (po normalizacji
-    /// [`same_endpoint`]). Zapisany klucz NIE może zostać przypięty do nowego adresu
-    /// (confused deputy: skompromitowane okno podmienia adres i odsyła `"***"`).
-    /// Klucz bez wpisu w tabeli traktujemy jak przy zmienionym adresie.
+    /// Field errors for `*_api_key` keys sent back as [`MASK`], although the address associated with them
+    /// ([`API_KEY_ENDPOINTS`]) differs from the one saved in `old` (after normalization
+    /// [`same_endpoint`]). A saved key MUST NOT be pinned to a new address
+    /// (confused deputy: a compromised window swaps the address and sends back `"***"`).
+    /// A key without a table entry is treated like one with a changed address.
     pub fn masked_key_rebinds(&self, old: &Config) -> Result<Vec<FieldError>> {
         let new = toml::Table::try_from(self).map_err(|e| Error::Config(e.to_string()))?;
         let old = toml::Table::try_from(old).map_err(|e| Error::Config(e.to_string()))?;
@@ -434,7 +475,7 @@ impl Config {
                 continue;
             }
             if s(&old, k).is_none_or(|v| v.is_empty()) {
-                continue; // nie ma czego przenosić — `unmask_from` da pusty klucz
+                continue; // nothing to carry over — `unmask_from` will give an empty key
             }
             let same = endpoint_field(k).is_some_and(|u| {
                 same_endpoint(
@@ -452,10 +493,10 @@ impl Config {
         Ok(errs)
     }
 
-    /// Pola `*_api_key` równe [`MASK`] (okno odsyła zamaskowaną wartość) przejmują wartość
-    /// z `old` — zamaskowany klucz nigdy nie nadpisuje prawdziwego. Klucz jest przenoszony
-    /// TYLKO gdy powiązany adres się nie zmienił; inaczej zostaje pusty (por.
-    /// [`Config::masked_key_rebinds`], którym `Core::set_config` odrzuca taki zapis).
+    /// `*_api_key` fields equal to [`MASK`] (the window sends back the masked value) take the value
+    /// from `old` — a masked key never overwrites the real one. The key is carried over
+    /// ONLY when the associated address has not changed; otherwise it stays empty (cf.
+    /// [`Config::masked_key_rebinds`], with which `Core::set_config` rejects such a save).
     pub fn unmask_from(&self, old: &Config) -> Result<Self> {
         let rebinds: Vec<String> = self
             .masked_key_rebinds(old)?
@@ -476,7 +517,7 @@ impl Config {
             .map_err(|e: toml::de::Error| Error::Config(e.to_string()))
     }
 
-    /// Walidacja pól przed zapisem z GUI (TASK-47). Pusta lista = poprawny config.
+    /// Field validation before saving from the GUI (TASK-47). Empty list = valid config.
     pub fn validate(&self) -> Vec<FieldError> {
         let mut errs = Vec::new();
         let url_ok = |u: &str, schemes: &[&str]| {
@@ -570,17 +611,17 @@ impl Config {
         errs
     }
 
-    /// Błędy pól, które trafiają do `exec`/argv podprocesów albo wskazują pliki (F1, TASK-57):
+    /// Errors of fields that go into `exec`/argv of subprocesses or point to files (F1, TASK-57):
     /// `local_server_path` (program), `local_model` (`-m`), `pad_buttons_file`, `local_port`,
-    /// `audio_device` (`--target`/`-D`/`--device=`). Część [`Config::validate`] (blokada zapisu
-    /// z GUI); [`Config::load_from`] wypisuje je tylko jako ostrzeżenia.
+    /// `audio_device` (`--target`/`-D`/`--device=`). Part of [`Config::validate`] (blocks saving
+    /// from the GUI); [`Config::load_from`] only prints them as warnings.
     ///
-    /// Zasada: pole wskazujące PROGRAM jest chronione ([`PROTECTED_FIELDS`]); wartości danych
-    /// trafiające do argv/ścieżek podlegają SEMANTYCZNEJ liście dozwolonych (co wartość znaczy
-    /// dla programu docelowego), nie czarnej liście znaków. Przykład: `arecord -D
-    /// "tee:null,|polecenie,raw"` uruchamia polecenie przez wtyczkę ALSA, choć nie ma w tym
-    /// znaków sterujących ani wiodącego `-`. Pola, których wartość dociera do podprocesu
-    /// także z innych źródeł (plik, env), są sprawdzane drugi raz w miejscu wykonania
+    /// Rule: a field pointing to a PROGRAM is protected ([`PROTECTED_FIELDS`]); data values
+    /// going into argv/paths are subject to a SEMANTIC allow-list (what the value means
+    /// to the target program), not a character blacklist. Example: `arecord -D
+    /// "tee:null,|command,raw"` runs the command via the ALSA plugin, although it contains no
+    /// control characters or leading `-`. Fields whose value reaches a subprocess
+    /// from other sources too (file, env) are checked a second time at the point of execution
     /// (`audio::detect_capture_command_in` → [`is_safe_audio_device`]).
     pub fn exec_field_errors(&self) -> Vec<FieldError> {
         let mut errs = Vec::new();
@@ -686,14 +727,27 @@ impl Config {
         {
             errs.push(FieldError::new("fidbek_token_file", format!("plik tokenu fidbeku: {why}")));
         }
+        if let Some(url) = self.tiketilo_url.as_deref().filter(|u| !u.trim().is_empty()) {
+            if let Some(why) = http_url_problem(url.trim()) {
+                errs.push(FieldError::new("tiketilo_url", format!("adres strony tiketilo: {why}")));
+            }
+        }
+        if let Some(cmd) = self.tiketilo_okno_cmd.as_deref() {
+            if cmd.chars().count() > 512 || cmd.chars().any(char::is_control) {
+                errs.push(FieldError::new(
+                    "tiketilo_okno_cmd",
+                    "polecenie okna tiketilo: do 512 znaków, bez znaków sterujących",
+                ));
+            }
+        }
         if self.local_port < 1024 || self.local_port == LEGACY_PYTHON_PORT {
             errs.push(FieldError::new(
                 "local_port",
                 "port lokalny: 1024–65535, inny niż 8177 (stara usługa na Decku)",
             ));
         }
-        // Lista dozwolonych, nie czarna lista znaków: ciąg ALSA `tee:…,|polecenie` / `file:…`
-        // wykonuje polecenie albo nadpisuje plik w `arecord -D` (patrz `is_safe_audio_device`).
+        // Allow-list, not a character blacklist: the ALSA string `tee:…,|command` / `file:…`
+        // runs a command or overwrites a file in `arecord -D` (see `is_safe_audio_device`).
         if self
             .audio_device
             .as_deref()
@@ -704,9 +758,9 @@ impl Config {
         errs
     }
 
-    /// Limity rozmiaru list przetwarzania tekstu (`filler_words`, `replacements`) — bez nich
-    /// łańcuch zamian (`a` → `a a a a` powtórzone w kilkunastu grupach) rośnie wykładniczo
-    /// i wyczerpuje pamięć demona. Część [`Config::validate`].
+    /// Size limits of the text-processing lists (`filler_words`, `replacements`) — without them
+    /// the replacement chain (`a` → `a a a a` repeated in a dozen groups) grows exponentially
+    /// and exhausts the daemon's memory. Part of [`Config::validate`].
     fn text_list_errors(&self) -> Vec<FieldError> {
         let mut errs = Vec::new();
         if self.filler_words.len() > MAX_FILLER_WORDS
@@ -756,9 +810,9 @@ impl Config {
         errs
     }
 
-    /// Terminy słownika: `vocabulary` z configu + plik `vocabulary_file` (jeśli ustawiony),
-    /// bez duplikatów; pierwszeństwo ma config. Brak/nieczytelny plik to nie błąd. Bez
-    /// `vocabulary_file` nie ma żadnego odczytu z dysku.
+    /// Vocabulary terms: `vocabulary` from the config + the `vocabulary_file` file (if set),
+    /// without duplicates; the config takes precedence. An absent/unreadable file is not an error. Without
+    /// `vocabulary_file` there is no disk read at all.
     pub fn vocabulary_terms(&self) -> Vec<String> {
         let from_file = self
             .vocabulary_file
@@ -769,7 +823,7 @@ impl Config {
         crate::vocabulary::merge(&self.vocabulary, from_file)
     }
 
-    /// Plik usługi korekto (`korekto_file`) po rozwinięciu `~`; `None` = brak zdalnego rozpoznawania.
+    /// The korekto service file (`korekto_file`) after expanding `~`; `None` = no remote transcription.
     pub fn korekto_path(&self) -> Option<std::path::PathBuf> {
         self.korekto_file
             .as_deref()
@@ -778,7 +832,7 @@ impl Config {
             .map(expand_home_path)
     }
 
-    /// Katalog mostu dla aplikacji (`app_bridge_dir`) po rozwinięciu `~`; `None` = wyłączony.
+    /// App bridge directory (`app_bridge_dir`) after expanding `~`; `None` = disabled.
     pub fn app_bridge_path(&self) -> Option<std::path::PathBuf> {
         self.app_bridge_dir
             .as_deref()
@@ -787,7 +841,7 @@ impl Config {
             .map(expand_home_path)
     }
 
-    /// Plik tokenu fidbeku (`fidbek_token_file`) po rozwinięciu `~`; brak/pusty = `None`.
+    /// Feedback token file (`fidbek_token_file`) after expanding `~`; absent/empty = `None`.
     pub fn fidbek_token_path(&self) -> Option<std::path::PathBuf> {
         self.fidbek_token_file
             .as_deref()
@@ -796,7 +850,17 @@ impl Config {
             .map(expand_home_path)
     }
 
-    /// Korzeń biblioteki dla fidbeku (`fidbek_root`) po rozwinięciu `~`; brak/pusty =
+    /// Tiketilo page address ([`Config::tiketilo_url`]) or [`crate::tiketilo::DEFAULT_URL`].
+    pub fn tiketilo_url_or_default(&self) -> String {
+        self.tiketilo_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+            .unwrap_or(crate::tiketilo::DEFAULT_URL)
+            .to_owned()
+    }
+
+    /// Library root for feedback (`fidbek_root`) after expanding `~`; absent/empty =
     /// [`DEFAULT_FIDBEK_ROOT`].
     pub fn fidbek_root_path(&self) -> std::path::PathBuf {
         let raw = self
@@ -808,10 +872,10 @@ impl Config {
         expand_home_path(raw)
     }
 
-    /// Błędy dla pól [`PROTECTED_FIELDS`], których wartość różni się od zapisanej w `old`.
-    /// Takie pola wskazują program do uruchomienia — zmienia się je wyłącznie ręcznie w pliku
-    /// configu, nigdy z GUI (`Core::set_config`), bo skompromitowany WebView mógłby inaczej
-    /// uruchomić dowolny plik (F1, TASK-57).
+    /// Errors for [`PROTECTED_FIELDS`] fields whose value differs from the one saved in `old`.
+    /// Such fields point to a program to run — they are changed only manually in the config
+    /// file, never from the GUI (`Core::set_config`), since a compromised WebView could otherwise
+    /// run an arbitrary file (F1, TASK-57).
     pub fn protected_changes(&self, old: &Config) -> Result<Vec<FieldError>> {
         let new = toml::Table::try_from(self).map_err(|e| Error::Config(e.to_string()))?;
         let old = toml::Table::try_from(old).map_err(|e| Error::Config(e.to_string()))?;
@@ -822,34 +886,34 @@ impl Config {
             .collect())
     }
 
-    /// Zapis atomowy z uprawnieniami `0600` (plik tymczasowy + `rename`).
+    /// Atomic write with `0600` permissions (temp file + `rename`).
     pub fn save_to(&self, path: &std::path::Path) -> Result<()> {
         crate::paths::write_atomic_private(path, self.to_toml()?.as_bytes())?;
         Ok(())
     }
 }
 
-/// Wartość zamaskowanego klucza API.
+/// Value of a masked API key.
 pub const MASK: &str = "***";
 
-/// Port `DIKTILO_PORT` starej usługi Python na Decku — `local_port` nie może go zająć.
+/// Port `DIKTILO_PORT` of the old Python service on the Deck — `local_port` must not take it.
 pub const LEGACY_PYTHON_PORT: u16 = 8177;
 
-/// Pola chronione (F1, TASK-57): wskazują PROGRAM/plik wykonywalny uruchamiany przez demona.
-/// Z GUI (`Core::set_config`) nie da się ich zmienić — tylko ręcznie w pliku configu. Pozostałe
-/// pola trafiające do argv (`local_model` → `-m`, `audio_device` → `--target`/`-D`/`--device=`,
-/// `language` → `-l`, `hotkey`, `paste_*`) to dane, nie programy: podlegają semantycznej liście
-/// dozwolonych ([`Config::exec_field_errors`], [`is_safe_audio_device`], `valid_language`,
-/// parsowanie skrótu, enumy) — nie czarnej liście znaków. Każde pole [`Config`] musi być
-/// w [`PROTECTED_FIELDS`] albo [`GUI_FIELDS`] (test `field_classes_cover_all_config_fields`).
+/// Protected fields (F1, TASK-57): they point to a PROGRAM/executable launched by the daemon.
+/// They cannot be changed from the GUI (`Core::set_config`) — only manually in the config file. Other
+/// fields going into argv (`local_model` → `-m`, `audio_device` → `--target`/`-D`/`--device=`,
+/// `language` → `-l`, `hotkey`, `paste_*`) are data, not programs: they are subject to a semantic
+/// allow-list ([`Config::exec_field_errors`], [`is_safe_audio_device`], `valid_language`,
+/// shortcut parsing, enums) — not a character blacklist. Every [`Config`] field must be
+/// in [`PROTECTED_FIELDS`] or [`GUI_FIELDS`] (test `field_classes_cover_all_config_fields`).
 ///
-/// `vocabulary_file` jest tu z innego powodu niż `local_server_path`: nie uruchamia programu,
-/// ale wskazuje plik, którego LINIE trafiają jako „terminy” do promptu LLM (`llm_endpoint`) i
-/// transkrypcji (`speaches_url`) — oba adresy zmienia GUI, więc skompromitowane okno mogłoby
-/// ustawić `~/.ssh/…` albo sam `config.toml` i wyprowadzić jego treść do własnego serwera.
+/// `vocabulary_file` is here for a different reason than `local_server_path`: it does not launch a program,
+/// but points to a file whose LINES go as "terms" into the LLM prompt (`llm_endpoint`) and
+/// the transcription (`speaches_url`) — the GUI changes both addresses, so a compromised window could
+/// set `~/.ssh/…` or `config.toml` itself and exfiltrate its content to its own server.
 ///
-/// `app_bridge_dir` wskazuje katalog, w którym demon tworzy FIFO i do którego zapisuje
-/// wyniki dyktowania (`stato.json`) — okno nie może go przekierować ani włączyć.
+/// `app_bridge_dir` points to the directory where the daemon creates a FIFO and to which it writes
+/// dictation results (`stato.json`) — the window must not redirect or enable it.
 pub const PROTECTED_FIELDS: &[&str] = &[
     "local_server_path",
     "vocabulary_file",
@@ -863,14 +927,18 @@ pub const PROTECTED_FIELDS: &[&str] = &[
     "fidbek_tikety_cmd",
     "fidbek_http_url",
     "fidbek_token_file",
+    "tiketilo_okno",
+    "tiketilo_url",
+    "tiketilo_okno_cmd",
     "korekto_file",
     "overlay_herdr_host",
+    "pole",
 ];
 
-/// Domyślny korzeń biblioteki wideo dla fidbeku (`fidbek_root`).
+/// Default video library root for feedback (`fidbek_root`).
 pub const DEFAULT_FIDBEK_ROOT: &str = "~/video/YouTube";
 
-/// Pola edytowalne z GUI (z walidacją [`Config::validate`]).
+/// Fields editable from the GUI (with validation by [`Config::validate`]).
 pub const GUI_FIELDS: &[&str] = &[
     "speaches_url",
     "model",
@@ -911,25 +979,26 @@ pub const GUI_FIELDS: &[&str] = &[
     "local_idle_secs",
     "silence_peak",
     "lead_trim_ms",
+    "ui_language",
 ];
 
-/// Komunikat błędu przy próbie zmiany pola chronionego z GUI.
+/// Error message when trying to change a protected field from the GUI.
 pub const PROTECTED_FIELD_MESSAGE: &str =
     "to pole wskazuje program albo plik czytany przez demona — zmień je ręcznie w ~/.config/diktilo/config.toml";
 
-/// Problem ze ścieżką z configu (`None` = poprawna): bez znaków sterujących, bez składnika `..`,
-/// bezwzględna (`/…`) albo `~/…`; `bare_name` dopuszcza samą nazwę bez `/` (szukaną w `PATH`).
-/// Limity list przetwarzania tekstu (patrz `Config::text_list_errors`).
+/// Problem with a path from the config (`None` = valid): no control characters, no `..` component,
+/// absolute (`/…`) or `~/…`; `bare_name` allows a bare name without `/` (looked up in `PATH`).
+/// Limits of the text-processing lists (see `Config::text_list_errors`).
 pub const MAX_FILLER_WORDS: usize = 1000;
 pub const MAX_FILLER_WORD_CHARS: usize = 100;
 pub const MAX_REPLACEMENTS: usize = 1000;
 pub const MAX_REPLACEMENT_ORIGINAL_CHARS: usize = 500;
 pub const MAX_REPLACEMENT_CHARS: usize = 2000;
 
-/// Prefiksy ciągów urządzeń ALSA (część przed pierwszym `:`) dopuszczone w `audio_device`.
-/// Każdy z nich przyjmuje tylko argumenty typu karta/urządzenie/format — żaden nie ma
-/// argumentu pliku, gniazda ani podrzędnego PCM. Wtyczki `tee`, `file` (zapis do pliku albo
-/// `|polecenie`), `shm`, `ladspa`, `plug`, `route`, `dmix`, `asym`, `multi`… są odrzucane.
+/// ALSA device string prefixes (the part before the first `:`) allowed in `audio_device`.
+/// Each of them takes only card/device/format-type arguments — none has a
+/// file, socket or nested-PCM argument. The `tee`, `file` (write to a file or
+/// `|command`), `shm`, `ladspa`, `plug`, `route`, `dmix`, `asym`, `multi`… plugins are rejected.
 pub const ALSA_DEVICE_PREFIXES: &[&str] = &[
     "hw",
     "plughw",
@@ -949,23 +1018,23 @@ pub const ALSA_DEVICE_PREFIXES: &[&str] = &[
     "usbstream",
 ];
 
-/// Komunikat odrzucenia `audio_device` (walidacja configu i błąd w miejscu wykonania).
+/// Rejection message for `audio_device` (config validation and the error at the point of execution).
 pub const AUDIO_DEVICE_MESSAGE: &str =
     "niedozwolona nazwa urządzenia audio — podaj nazwę węzła PipeWire/PulseAudio z \
      `pw-cli ls Node` (znaki A–Z a–z 0–9 . _ @ + -) albo urządzenie ALSA, np. \
      `hw:CARD=PCH,DEV=0`, `plughw:…`, `default`; wtyczki ALSA w rodzaju tee/file/shm są \
      zablokowane (zapisują pliki albo uruchamiają polecenia)";
 
-/// Semantyczna lista dozwolonych dla `audio_device` (wartość trafia do `pw-record --target`,
-/// `parec --device=` i `arecord -D`):
-/// * bez `:` — nazwa węzła PipeWire/PulseAudio albo prosta nazwa PCM ALSA: tylko
-///   `[A-Za-z0-9._@+-]`, 1–256 znaków, nie od `-`;
-/// * z `:` — ciąg ALSA: prefiks przed pierwszym `:` z [`ALSA_DEVICE_PREFIXES`] (bez
-///   rozróżniania wielkości liter, bez białych znaków), reszta tylko `[A-Za-z0-9._=,:@+-]`
-///   (bez `|`, `/`, spacji, cudzysłowów, `$`, `` ` ``, `\`, `~`, `;`, `&`, `<`, `>`, nawiasów).
+/// Semantic allow-list for `audio_device` (the value goes to `pw-record --target`,
+/// `parec --device=` and `arecord -D`):
+/// * without `:` — a PipeWire/PulseAudio node name or a simple ALSA PCM name: only
+///   `[A-Za-z0-9._@+-]`, 1–256 characters, not starting with `-`;
+/// * with `:` — an ALSA string: the prefix before the first `:` from [`ALSA_DEVICE_PREFIXES`] (case-
+///   insensitive, no whitespace), the rest only `[A-Za-z0-9._=,:@+-]`
+///   (no `|`, `/`, spaces, quotes, `$`, `` ` ``, `\`, `~`, `;`, `&`, `<`, `>`, parentheses).
 ///
-/// Używana w [`Config::exec_field_errors`] (blokada zapisu z GUI) i w
-/// `audio::detect_capture_command_in` (przed uruchomieniem podprocesu, niezależnie od źródła).
+/// Used in [`Config::exec_field_errors`] (blocking saves from the GUI) and in
+/// `audio::detect_capture_command_in` (before launching a subprocess, regardless of the source).
 pub fn is_safe_audio_device(dev: &str) -> bool {
     if dev.is_empty() || dev.len() > 256 || dev.starts_with('-') {
         return false;
@@ -985,7 +1054,7 @@ pub fn is_safe_audio_device(dev: &str) -> bool {
     }
 }
 
-/// `~/…` → ścieżka w katalogu domowym; reszta bez zmian (`path_problem` pilnuje formy).
+/// `~/…` → a path in the home directory; the rest unchanged (`path_problem` guards the form).
 fn expand_home_path(p: &str) -> PathBuf {
     match (p.strip_prefix("~/"), dirs::home_dir()) {
         (Some(rest), Some(home)) => home.join(rest),
@@ -993,8 +1062,8 @@ fn expand_home_path(p: &str) -> PathBuf {
     }
 }
 
-/// Adres HTTP(S) fidbeku: `https://…` albo `http://` wyłącznie do pętli zwrotnej; bez białych znaków,
-/// bez danych logowania w adresie, do 512 znaków.
+/// HTTP(S) address for feedback: `https://…` or `http://` solely to loopback; no whitespace,
+/// no credentials in the address, up to 512 characters.
 fn http_url_problem(u: &str) -> Option<&'static str> {
     if u.chars().count() > 512 || u.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Some("do 512 znaków, bez spacji i znaków sterujących");
@@ -1038,16 +1107,16 @@ fn path_problem(p: &str, bare_name: bool) -> Option<&'static str> {
     })
 }
 
-/// Tabela: pole klucza API → pole adresu, do którego ten klucz jest wysyłany.
-/// KAŻDE pole `*_api_key` w [`Config`] musi tu mieć wpis (pilnuje test
-/// `api_key_table_covers_all_key_fields`) — od niej zależy blokada przypinania klucza do
-/// zmienionego adresu ([`Config::masked_key_rebinds`]) i kontrola http/ws.
+/// Table: API key field → the address field the key is sent to.
+/// EVERY `*_api_key` field in [`Config`] must have an entry here (guarded by the test
+/// `api_key_table_covers_all_key_fields`) — the block on pinning a key to a
+/// changed address ([`Config::masked_key_rebinds`]) and the http/ws check depend on it.
 pub const API_KEY_ENDPOINTS: &[(&str, &str)] = &[
     ("speaches_api_key", "speaches_url"),
     ("llm_api_key", "llm_endpoint"),
 ];
 
-/// Pole adresu powiązane z polem klucza (wg [`API_KEY_ENDPOINTS`]).
+/// Address field associated with a key field (per [`API_KEY_ENDPOINTS`]).
 pub fn endpoint_field(key_field: &str) -> Option<&'static str> {
     API_KEY_ENDPOINTS
         .iter()
@@ -1055,9 +1124,9 @@ pub fn endpoint_field(key_field: &str) -> Option<&'static str> {
         .map(|(_, u)| *u)
 }
 
-/// Postać kanoniczna adresu do porównań: schemat i host małymi literami, port jawny
-/// (domyślny dla schematu), użytkownik/hasło, ścieżka bez końcowego `/`, zapytanie.
-/// Nieparsowalny adres → przycięty napis bez końcowego `/`.
+/// Canonical form of an address for comparisons: scheme and host lowercase, explicit port
+/// (default for the scheme), user/password, path without a trailing `/`, query.
+/// Unparsable address → trimmed string without a trailing `/`.
 fn normalize_endpoint(u: &str) -> String {
     let u = u.trim();
     match reqwest::Url::parse(u) {
@@ -1077,12 +1146,12 @@ fn normalize_endpoint(u: &str) -> String {
     }
 }
 
-/// Czy dwa adresy wskazują ten sam punkt końcowy (zob. `normalize_endpoint`)?
+/// Do two addresses point to the same endpoint (see `normalize_endpoint`)?
 pub fn same_endpoint(a: &str, b: &str) -> bool {
     normalize_endpoint(a) == normalize_endpoint(b)
 }
 
-/// Ręczny `Debug` bez sekretów: wypisuje maskowaną tabelę (zob. [`Config::masked_table`]).
+/// Manual `Debug` without secrets: prints the masked table (see [`Config::masked_table`]).
 impl std::fmt::Debug for Config {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self.masked_table() {
@@ -1092,8 +1161,8 @@ impl std::fmt::Debug for Config {
     }
 }
 
-/// Czy URL jest nieszyfrowany (`http`/`ws`) i wskazuje host spoza zaufanych zakresów
-/// (pętla zwrotna, Tailscale CGNAT 100.64.0.0/10, `*.ts.net`)? Adresy bez schematu → `false`.
+/// Is the URL unencrypted (`http`/`ws`) and pointing to a host outside the trusted ranges
+/// (loopback, Tailscale CGNAT 100.64.0.0/10, `*.ts.net`)? Addresses without a scheme → `false`.
 fn is_plaintext_untrusted(url: &str) -> bool {
     let url = url.trim();
     let Some((scheme, rest)) = url.split_once("://") else {
@@ -1135,7 +1204,7 @@ mod tests {
     #[test]
     fn defaults() {
         let c = Config::default();
-        assert_eq!(c.speaches_url, "http://100.64.0.10:8000");
+        assert_eq!(c.speaches_url, DEFAULT_SPEACHES_URL);
         assert_eq!(c.model, "Systran/faster-whisper-small");
         assert_eq!(c.hotkey, "F9");
         assert!(c.prewarm_enabled);
@@ -1169,12 +1238,12 @@ mod tests {
             vocabulary_file: Some(f.to_string_lossy().into_owned()),
             ..Config::default()
         };
-        // config ma pierwszeństwo i kolejność; „herdr” z pliku to duplikat „Herdr”
+        // the config takes precedence and the order; "herdr" from the file is a duplicate of "Herdr"
         assert_eq!(
             c.vocabulary_terms(),
             ["Herdr", "KOPad", "Syncthing", "KOReader"]
         );
-        // brakujący plik nie jest błędem
+        // a missing file is not an error
         let missing = Config {
             vocabulary_file: Some(dir.join("brak.txt").to_string_lossy().into_owned()),
             ..Config::default()
@@ -1358,7 +1427,7 @@ mod tests {
         assert!(Config::from_toml("hotkey_mode = \"hold\"\n").is_err());
     }
 
-    /// B9: wydruk maskuje wszystkie `*_api_key`, puste zostają puste.
+    /// B9: the printout masks all `*_api_key`, empty ones stay empty.
     #[test]
     fn masked_toml_hides_api_keys_generically() {
         let c = Config {
@@ -1369,9 +1438,9 @@ mod tests {
         assert!(!m.contains("sk-tajny"), "{m}");
         assert!(m.contains("llm_api_key = \"***\""), "{m}");
         assert!(m.contains("speaches_url"), "reszta configu zostaje: {m}");
-        // Wynik nadal jest poprawnym TOML-em configu.
+        // The result is still a valid config TOML.
         assert!(Config::from_toml(&m).is_ok());
-        // Puste/brak → bez maskowania.
+        // Empty/absent → no masking.
         let c = Config {
             llm_api_key: Some(String::new()),
             ..Config::default()
@@ -1380,7 +1449,7 @@ mod tests {
         assert!(!Config::default().to_toml_masked().unwrap().contains("***"));
     }
 
-    /// B9: ostrzeżenie o uprawnieniach tylko gdy plik czytelny dla innych I jest klucz.
+    /// B9: warning about permissions only when the file is readable by others AND there is a key.
     #[test]
     fn warns_on_loose_permissions_only_with_api_key() {
         use std::os::unix::fs::PermissionsExt;
@@ -1404,12 +1473,12 @@ mod tests {
         assert!(with_key.loose_permissions_warning(&path).is_none());
         set(0o644);
         assert!(Config::default().loose_permissions_warning(&path).is_none());
-        // load_from nadal zwraca config (ostrzeżenie nie jest błędem).
+        // load_from still returns the config (the warning is not an error).
         assert_eq!(Config::load_from(&path).unwrap(), with_key);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// B9: `Debug` klienta LLM nie ujawnia klucza API.
+    /// B9: the LLM client's `Debug` does not reveal the API key.
     #[test]
     fn llm_client_debug_hides_api_key() {
         let c = Config {
@@ -1431,7 +1500,7 @@ mod tests {
 
     #[test]
     fn env_overrides_path() {
-        // jedyny test dotykający zmiennej środowiskowej
+        // the only test touching an environment variable
         std::env::set_var(CONFIG_ENV, "/tmp/diktilo-test.toml");
         assert_eq!(
             config_path().unwrap(),
@@ -1440,7 +1509,7 @@ mod tests {
         std::env::remove_var(CONFIG_ENV);
     }
 
-    /// Review: `{:?}` na `Config` nie może ujawniać kluczy API (ręczny Debug).
+    /// Review: `{:?}` on `Config` must not reveal API keys (manual Debug).
     #[test]
     fn debug_does_not_leak_api_keys() {
         let c = Config {
@@ -1457,8 +1526,8 @@ mod tests {
         assert!(d.contains("speaches_url"), "{d}");
     }
 
-    /// P1: każde pole `*_api_key` musi mieć wpis w `API_KEY_ENDPOINTS` (z istniejącym
-    /// polem adresu) — dopisanie klucza bez wpisu wywraca ten test.
+    /// P1: every `*_api_key` field must have an entry in `API_KEY_ENDPOINTS` (with an existing
+    /// address field) — adding a key without an entry breaks this test.
     #[test]
     fn api_key_table_covers_all_key_fields() {
         let v = serde_json::to_value(Config::default()).unwrap();
@@ -1475,15 +1544,15 @@ mod tests {
         }
     }
 
-    /// F1 (TASK-57): każde pole `Config` jest sklasyfikowane — chronione (program, tylko z pliku)
-    /// albo edytowalne z GUI; nowe pole bez klasyfikacji wywraca ten test.
+    /// F1 (TASK-57): every `Config` field is classified — protected (program, from the file only)
+    /// or editable from the GUI; a new field without a classification breaks this test.
     #[test]
     fn fidbek_http_fields_are_protected_and_validated() {
         for f in ["fidbek_http_url", "fidbek_token_file", "fidbek_tikety_cmd"] {
             assert!(PROTECTED_FIELDS.contains(&f), "{f} musi być chronione (adres, do którego idzie token)");
         }
         for ok in [
-            "https://vps.example.ts.net/api/prosba",
+            "https://deck-host.example.ts.net/api/prosba",
             "https://host:8443/api/prosba",
             "http://127.0.0.1:9877/api/prosba",
             "http://localhost:9877/api/prosba",
@@ -1491,7 +1560,7 @@ mod tests {
             assert_eq!(http_url_problem(ok), None, "{ok}");
         }
         for bad in [
-            "http://vps.example.ts.net/api/prosba",
+            "http://deck-host.example.ts.net/api/prosba",
             "http://100.64.0.10:9877/api/prosba",
             "ftp://x/api",
             "https://",
@@ -1515,6 +1584,34 @@ mod tests {
     }
 
     #[test]
+    fn tiketilo_fields_are_protected_validated_and_off_by_default() {
+        for f in ["tiketilo_okno", "tiketilo_url", "tiketilo_okno_cmd"] {
+            assert!(PROTECTED_FIELDS.contains(&f), "{f} musi być chronione (otwiera okno ze zdalną stroną)");
+        }
+        let mut cfg = Config::default();
+        assert!(!cfg.tiketilo_okno, "domyślnie wyłączony: Diktilo działa jak dotąd");
+        assert_eq!(cfg.tiketilo_url_or_default(), crate::tiketilo::DEFAULT_URL);
+        assert!(cfg.validate().iter().all(|e| !e.field.starts_with("tiketilo")));
+        cfg.tiketilo_url = Some("  https://host.ts.net:10011/?ui=deck ".into());
+        assert_eq!(cfg.tiketilo_url_or_default(), "https://host.ts.net:10011/?ui=deck");
+        assert!(cfg.validate().iter().all(|e| e.field != "tiketilo_url"), "https po tailnecie przechodzi");
+        cfg.tiketilo_url = Some("   ".into());
+        assert_eq!(cfg.tiketilo_url_or_default(), crate::tiketilo::DEFAULT_URL, "puste = domyślny");
+        for bad in ["http://host.ts.net:10011/", "https://u:p@host/", "ftp://x", "https://host/a b", "host:10011"] {
+            cfg.tiketilo_url = Some(bad.into());
+            assert!(cfg.validate().iter().any(|e| e.field == "tiketilo_url"), "{bad}");
+        }
+        cfg.tiketilo_url = None;
+        cfg.tiketilo_okno_cmd = Some("steam steam://rungameid/1\n".into());
+        assert!(cfg.validate().iter().any(|e| e.field == "tiketilo_okno_cmd"));
+        cfg.tiketilo_okno_cmd = Some("diktilo-okno-box --tiketilo".into());
+        assert!(cfg.validate().iter().all(|e| e.field != "tiketilo_okno_cmd"));
+        // from a TOML file
+        let c = Config::from_toml("tiketilo_okno = true\ntiketilo_url = \"https://h.ts.net/\"\n").unwrap();
+        assert!(c.tiketilo_okno);
+    }
+
+    #[test]
     fn field_classes_cover_all_config_fields() {
         let v = serde_json::to_value(Config::default()).unwrap();
         let obj = v.as_object().unwrap();
@@ -1530,7 +1627,7 @@ mod tests {
             assert!(obj.contains_key(*k), "{k}: brak takiego pola w Config");
         }
         assert!(PROTECTED_FIELDS.contains(&"local_server_path"));
-        // pola wskazujące program — chronione; nazwa z `_path` w configu = program
+        // fields pointing to a program — protected; a name with `_path` in the config = program
         for k in obj.keys().filter(|k| k.ends_with("_server_path")) {
             assert!(PROTECTED_FIELDS.contains(&k.as_str()), "{k}");
         }
@@ -1586,7 +1683,7 @@ mod tests {
         assert!(!same_endpoint("", "https://a.example"));
     }
 
-    /// P1: `unmask_from` sam z siebie nie przenosi klucza na zmieniony adres.
+    /// P1: `unmask_from` alone does not carry the key over to a changed address.
     #[test]
     fn unmask_does_not_carry_key_to_changed_endpoint() {
         let old = Config {
@@ -1608,7 +1705,7 @@ mod tests {
         );
     }
 
-    /// Review: ostrzeżenie o kluczu wysyłanym jawnym tekstem do niezaufanego hosta.
+    /// Review: warning about a key sent in clear text to an untrusted host.
     #[test]
     fn plaintext_secret_warns_only_for_untrusted_hosts() {
         let mk = |url: &str, key: Option<&str>| Config {
@@ -1616,13 +1713,13 @@ mod tests {
             speaches_api_key: key.map(Into::into),
             ..Config::default()
         };
-        // domyślny adres w tailnecie, loopback, ts.net, https — bez ostrzeżeń
+        // default address in the tailnet, loopback, ts.net, https — no warnings
         for u in [
             "http://100.64.0.10:8000",
             "http://127.0.0.1:8000",
             "http://localhost:8000",
             "ws://[::1]:8000",
-            "http://host.tail1234.ts.net:8000",
+            "http://host.example.ts.net:8000",
             "https://example.org/v1",
             "wss://example.org",
         ] {
@@ -1631,7 +1728,7 @@ mod tests {
                 "{u}"
             );
         }
-        // publiczny host po http/ws z kluczem → ostrzeżenie
+        // public host over http/ws with a key → warning
         for u in [
             "http://example.org:8000",
             "ws://203.0.113.5",
@@ -1640,14 +1737,14 @@ mod tests {
         ] {
             assert_eq!(mk(u, Some("k")).plaintext_secret_warnings().len(), 1, "{u}");
         }
-        // bez klucza (albo pusty) — nic do ostrzegania
+        // without a key (or empty) — nothing to warn about
         assert!(mk("http://example.org", None)
             .plaintext_secret_warnings()
             .is_empty());
         assert!(mk("http://example.org", Some(""))
             .plaintext_secret_warnings()
             .is_empty());
-        // llm_endpoint też
+        // llm_endpoint too
         let c = Config {
             llm_endpoint: "http://api.example.org/v1".into(),
             llm_api_key: Some("sk".into()),
@@ -1698,7 +1795,7 @@ mod tests {
             assert!(!is_safe_audio_device(bad), "{bad:?}");
         }
         assert!(!is_safe_audio_device(&"a".repeat(257)));
-        // każdy dopuszczony prefiks to zwykła nazwa (bez separatorów)
+        // every allowed prefix is a plain name (no separators)
         for p in ALSA_DEVICE_PREFIXES {
             assert!(is_safe_audio_device(&format!("{p}:CARD=0,DEV=0")), "{p}");
         }

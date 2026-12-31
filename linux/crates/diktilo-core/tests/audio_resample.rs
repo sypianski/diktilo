@@ -1,4 +1,4 @@
-//! Testy resamplera bez mikrofonu: sinusy 16/44.1/48 kHz → 24 kHz mono.
+//! Resampler tests without a microphone: 16/44.1/48 kHz sines → 24 kHz mono.
 
 use diktilo_core::audio::{parse_wav, resample_all, wav_bytes, Resampler, TARGET_RATE};
 use std::f64::consts::PI;
@@ -15,7 +15,7 @@ fn sine(freq: f64, rate: u32, secs: f64, channels: usize, amp: f64) -> Vec<i16> 
     v
 }
 
-/// Amplituda składowej `freq` (Goertzel/DFT jednej prążki), znormalizowana do amplitudy sygnału.
+/// Amplitude of the `freq` component (Goertzel/DFT of a single bin), normalised to the signal amplitude.
 fn tone_amp(x: &[i16], rate: u32, freq: f64) -> f64 {
     let (mut re, mut im) = (0.0, 0.0);
     for (i, &s) in x.iter().enumerate() {
@@ -34,7 +34,7 @@ fn check_rate(rate: u32) {
         "{rate}: len {}",
         out.len()
     );
-    // Pomijamy początek (rozbieg filtra).
+    // Skip the beginning (filter ramp-up).
     let body = &out[200..out.len() - 200];
     let a1000 = tone_amp(body, TARGET_RATE, 1000.0);
     assert!(
@@ -47,7 +47,7 @@ fn check_rate(rate: u32) {
             "{rate}: energia przy {f} Hz"
         );
     }
-    // Przejścia przez zero: 1 kHz przez 1 s ≈ 2000.
+    // Zero crossings: 1 kHz for 1 s ≈ 2000.
     let zc = body.windows(2).filter(|w| (w[0] < 0) != (w[1] < 0)).count();
     let expect = 2000.0 * body.len() as f64 / TARGET_RATE as f64;
     assert!(
@@ -92,12 +92,12 @@ fn identity_24k_mono_is_passthrough() {
 
 #[test]
 fn stereo_downmix_averages_channels() {
-    // L = sinus, R = ten sam sinus z przeciwną fazą → średnia ≈ 0.
+    // L = sine, R = the same sine in antiphase → average ≈ 0.
     let mono = sine(1000.0, 48_000, 0.5, 1, 0.5);
     let anti: Vec<i16> = mono.iter().flat_map(|&s| [s, -s]).collect();
     let out = resample_all(&anti, 48_000, 2).unwrap();
     assert!(out.iter().all(|&s| s.abs() <= 1));
-    // Zgodne kanały → ta sama amplituda co mono.
+    // Matching channels → same amplitude as mono.
     let same = sine(1000.0, 48_000, 1.0, 2, 0.5);
     let out = resample_all(&same, 48_000, 2).unwrap();
     let a = tone_amp(&out[200..out.len() - 200], TARGET_RATE, 1000.0);
@@ -109,7 +109,7 @@ fn chunked_equals_whole() {
     for (rate, ch) in [(16_000u32, 1u16), (44_100, 2), (48_000, 1), (48_000, 2)] {
         let input = sine(1000.0, rate, 0.7, ch as usize, 0.5);
         let whole = resample_all(&input, rate, ch).unwrap();
-        // Nieregularne chunki, w tym nieparzyste (rozcinają ramki stereo).
+        // Irregular chunks, including odd ones (they split stereo frames).
         let mut r = Resampler::new(rate, ch).unwrap();
         let mut chunked = Vec::new();
         let mut pos = 0;
@@ -132,7 +132,7 @@ fn chunked_equals_whole() {
 
 #[test]
 fn downsampling_attenuates_aliasing() {
-    // 16 kHz @ 48 kHz po decymacji bez filtra zaliasowałoby się na 8 kHz.
+    // 16 kHz @ 48 kHz after decimation without a filter would alias to 8 kHz.
     let input = sine(16_000.0, 48_000, 1.0, 1, 0.8);
     let out = resample_all(&input, 48_000, 1).unwrap();
     let body = &out[200..out.len() - 200];

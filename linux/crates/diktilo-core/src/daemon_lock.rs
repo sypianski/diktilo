@@ -1,14 +1,14 @@
-//! Blokada procesu demona (F9, TASK-57): `diktilo run` (CLI) i demon w oknie (`diktilo-okno`)
-//! nie mogą działać jednocześnie — dwa backendy skrótu dawałyby podwójne nagrania.
+//! Daemon process lock (F9, TASK-57): `diktilo run` (CLI) and the daemon in the window (`diktilo-okno`)
+//! must not run at the same time — two shortcut backends would produce double recordings.
 //!
-//! `File::try_lock` (flock) na `<state_dir>/daemon.lock` (`~/.local/state/diktilo-gui/`, katalog
-//! `0700`, plik `0600`; NIGDY `~/.local/state/diktilo/` starej usługi Python). Jądro zwalnia
-//! flock przy zamknięciu deskryptora, także po awarii/SIGKILL — stary plik nie blokuje
-//! startu. Plik zawiera pid właściciela (tylko do komunikatu). flock dotyczy otwartego opisu
-//! pliku, więc drugi `acquire` w tym samym procesie też jest odrzucany.
+//! `File::try_lock` (flock) on `<state_dir>/daemon.lock` (`~/.local/state/diktilo-gui/`, directory
+//! `0700`, file `0600`; NEVER `~/.local/state/diktilo/` of the old Python service). The kernel releases
+//! the flock when the descriptor is closed, also after a crash/SIGKILL — a stale file does not block
+//! startup. The file contains the owner's pid (for the message only). flock applies to the open file
+//! description, so a second `acquire` in the same process is rejected too.
 //!
-//! Blokadę bierze się PRZED wyborem backendu skrótu (drugi demon nie dotyka evdev/portalu) i
-//! trzyma przez cały `App::run` ([`crate::app::App::with_daemon_lock`]).
+//! The lock is taken BEFORE choosing the shortcut backend (a second daemon does not touch evdev/the portal) and
+//! held for the whole `App::run` ([`crate::app::App::with_daemon_lock`]).
 
 use std::fmt;
 use std::fs::{File, OpenOptions};
@@ -16,15 +16,15 @@ use std::io::{Read, Seek, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-/// Nazwa pliku blokady w katalogu stanu.
+/// Lock file name in the state directory.
 pub const DAEMON_LOCK_FILE: &str = "daemon.lock";
 
-/// Błąd przejęcia blokady demona.
+/// Error acquiring the daemon lock.
 #[derive(Debug)]
 pub enum DaemonLockError {
-    /// Inny demon diktilo trzyma blokadę (`pid` z pliku, jeśli czytelny).
+    /// Another diktilo daemon holds the lock (`pid` from the file, if readable).
     Busy { pid: Option<u32> },
-    /// Brak katalogu stanu, katalog starej usługi albo błąd systemu plików.
+    /// No state directory, the old service's directory, or a filesystem error.
     Io(std::io::Error),
 }
 
@@ -51,7 +51,7 @@ impl From<std::io::Error> for DaemonLockError {
     }
 }
 
-/// Trzymana blokada demona — zwalniana przy `Drop` (albo zakończeniu procesu).
+/// A held daemon lock — released on `Drop` (or when the process ends).
 #[derive(Debug)]
 pub struct DaemonLock {
     _file: File,
@@ -59,7 +59,7 @@ pub struct DaemonLock {
 }
 
 impl DaemonLock {
-    /// Blokada w [`crate::paths::state_dir`] (respektuje `DIKTILO_STATE_DIR`).
+    /// Lock in [`crate::paths::state_dir`] (respects `DIKTILO_STATE_DIR`).
     pub fn acquire() -> Result<Self, DaemonLockError> {
         let dir = crate::paths::state_dir().ok_or_else(|| {
             DaemonLockError::Io(std::io::Error::new(
@@ -73,7 +73,7 @@ impl DaemonLock {
         }
     }
 
-    /// Blokada w podanym katalogu (tworzonym `0700`).
+    /// Lock in the given directory (created `0700`).
     pub fn acquire_in(dir: &Path) -> Result<Self, DaemonLockError> {
         crate::paths::ensure_private_dir(dir)?;
         let path = dir.join(DAEMON_LOCK_FILE);
@@ -103,7 +103,7 @@ impl DaemonLock {
         }
     }
 
-    /// Jak [`Self::acquire_in`], ale odmawia katalogu starej usługi Python
+    /// Like [`Self::acquire_in`], but refuses the old Python service's directory
     /// (`<home>/.local/state/diktilo`).
     pub fn acquire_in_with_home(dir: &Path, home: &Path) -> Result<Self, DaemonLockError> {
         if crate::paths::is_in_legacy_state_dir(dir, home) {
@@ -118,7 +118,7 @@ impl DaemonLock {
         Self::acquire_in(dir)
     }
 
-    /// Ścieżka pliku blokady.
+    /// Lock file path.
     pub fn path(&self) -> &Path {
         &self.path
     }

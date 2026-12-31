@@ -1,5 +1,5 @@
-//! Maszyna stanów push-to-talk (TASK-41 AC1): czyste testy na jawnych `Instant`
-//! oraz pętla async `machine::run` z `MockHotkey` + `ManualClock`.
+//! Push-to-talk state machine (TASK-41 AC1): pure tests on explicit `Instant`s
+//! and the async loop `machine::run` with `MockHotkey` + `ManualClock`.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -22,7 +22,7 @@ fn cfg(mode: HotkeyMode) -> PttConfig {
     }
 }
 
-/// Pomocnik: maszyna + czas względny w ms.
+/// Helper: a machine + relative time in ms.
 struct H {
     m: PttMachine,
     t0: Instant,
@@ -72,7 +72,7 @@ fn ptt_zero_debounce_stops_immediately() {
 fn ptt_ignores_autorepeat_and_duplicate_press() {
     let mut h = H::new(cfg(HotkeyMode::PushToTalk));
     assert_eq!(h.ev(0, Pressed), [PttAction::Start]);
-    // auto-repeat evdev (value=2 → Pressed) co ~33 ms przez 2 s
+    // evdev auto-repeat (value=2 → Pressed) every ~33 ms for 2 s
     for t in (250..2000).step_by(33) {
         assert_eq!(h.ev(t, Pressed), [], "repeat w {t} ms");
     }
@@ -92,7 +92,7 @@ fn ptt_bounce_within_debounce_keeps_recording() {
     let mut h = H::new(cfg(HotkeyMode::PushToTalk));
     assert_eq!(h.ev(0, Pressed), [PttAction::Start]);
     assert_eq!(h.ev(400, Released), []);
-    assert_eq!(h.ev(410, Pressed), []); // drganie styku
+    assert_eq!(h.ev(410, Pressed), []); // contact bounce
     assert!(h.m.is_recording());
     assert_eq!(h.tick(1000), None);
     assert_eq!(h.ev(1500, Released), []);
@@ -104,7 +104,7 @@ fn ptt_press_after_debounce_window_is_new_recording() {
     let mut h = H::new(cfg(HotkeyMode::PushToTalk));
     h.ev(0, Pressed);
     h.ev(400, Released);
-    // pętla spóźniła się z tick — on_event rozlicza zaległy stop przed nowym startem
+    // the loop was late with tick — on_event settles the overdue stop before the new start
     assert_eq!(
         h.ev(500, Pressed),
         [PttAction::Stop(StopReason::User), PttAction::Start]
@@ -119,12 +119,12 @@ fn ptt_timeout_when_release_lost_then_latched_until_release() {
     });
     assert_eq!(h.ev(0, Pressed), [PttAction::Start]);
     assert_eq!(h.m.deadline(), Some(h.at(5000)));
-    // trzymanie na evdev = ciągły auto-repeat (portal nie powtarza wcale)
+    // holding on evdev = continuous auto-repeat (the portal does not repeat at all)
     for t in (250..5000).step_by(33) {
         assert_eq!(h.ev(t, Pressed), []);
     }
     assert_eq!(h.tick(5000), Some(PttAction::Stop(StopReason::Timeout)));
-    // klawisz wciąż trzymany: dalsze repeaty nie startują nagrania
+    // the key is still held: further repeats do not start a recording
     assert_eq!(h.ev(5020, Pressed), []);
     assert_eq!(h.ev(5100, Released), []);
     assert_eq!(h.ev(6000, Pressed), [PttAction::Start]);
@@ -134,7 +134,7 @@ fn ptt_timeout_when_release_lost_then_latched_until_release() {
 fn ptt_stale_press_without_release_stops_recording() {
     let mut h = H::new(cfg(HotkeyMode::PushToTalk));
     assert_eq!(h.ev(0, Pressed), [PttAction::Start]);
-    // portal zgubił Deactivated; po 3 s cisza i nowe Activated
+    // the portal lost Deactivated; after 3 s of silence a new Activated
     assert_eq!(
         h.ev(3000, Pressed),
         [PttAction::Stop(StopReason::ReleaseLost)]
@@ -171,7 +171,7 @@ fn toggle_bounce_within_debounce_after_toggle_ignored() {
     let mut h = H::new(cfg(HotkeyMode::Toggle));
     assert_eq!(h.ev(0, Pressed), [PttAction::Start]);
     assert_eq!(h.ev(5, Released), []);
-    assert_eq!(h.ev(10, Pressed), []); // 10 ms od przełączenia < 30 ms
+    assert_eq!(h.ev(10, Pressed), []); // 10 ms since the toggle < 30 ms
     assert!(h.m.is_recording());
 }
 
@@ -182,16 +182,16 @@ fn toggle_timeout_and_stale_press() {
         ..cfg(HotkeyMode::Toggle)
     });
     assert_eq!(h.ev(0, Pressed), [PttAction::Start]);
-    // Released zgubione; 10 s później timeout
+    // Released lost; timeout 10 s later
     assert_eq!(h.tick(10_000), Some(PttAction::Stop(StopReason::Timeout)));
-    // kolejne wciśnięcie mimo „wciśniętego” klawisza (przerwa > stale_after) → start
+    // another press despite the "pressed" key (gap > stale_after) → start
     assert_eq!(h.ev(12_000, Pressed), [PttAction::Start]);
 }
 
-// ---------------------------------------------------------------- TASK-88 Tap (przełącznik pada)
+// ---------------------------------------------------------------- TASK-88 Tap (gamepad toggle)
 
-/// `Tap` przełącza w maszynie PTT (Deck: View + ≡), a Pressed/Released dalej działają jako
-/// przytrzymanie (`trzymaj` z `przyciski.json`) — oba w jednej maszynie.
+/// `Tap` toggles in the PTT machine (Deck: View + ≡), and Pressed/Released still work as a
+/// hold (`trzymaj` (hold) from `przyciski.json`) — both in one machine.
 #[test]
 fn tap_toggles_in_ptt_machine_and_hold_still_works() {
     let mut h = H::new(cfg(HotkeyMode::PushToTalk));
@@ -201,15 +201,15 @@ fn tap_toggles_in_ptt_machine_and_hold_still_works() {
     assert_eq!(h.ev(10, Tap), [], "drganie < debounce ignorowane");
     assert_eq!(h.ev(3000, Tap), [PttAction::Stop(StopReason::User)]);
     assert!(!h.m.is_recording());
-    // przytrzymanie po przełączniku
+    // hold after a toggle
     assert_eq!(h.ev(5000, Pressed), [PttAction::Start]);
     assert_eq!(h.ev(6000, Released), []);
     assert_eq!(h.tick(6030), Some(PttAction::Stop(StopReason::User)));
     assert_eq!(h.ev(8000, Tap), [PttAction::Start]);
 }
 
-/// Po timeoucie albo zatrzymaniu z zewnątrz (okno, `ctl stop` → `start_rejected`) następny `Tap`
-/// od razu startuje — bez „zgubionego” naciśnięcia, które miał wirtualnie trzymany klawisz.
+/// After a timeout or a stop from outside (window, `ctl stop` → `start_rejected`) the next `Tap`
+/// starts right away — without a "lost" press that a virtually held key would have had.
 #[test]
 fn tap_after_timeout_or_external_stop_starts_right_away() {
     let mut h = H::new(PttConfig {
@@ -220,12 +220,12 @@ fn tap_after_timeout_or_external_stop_starts_right_away() {
     assert_eq!(h.tick(10_000), Some(PttAction::Stop(StopReason::Timeout)));
     assert!(!h.m.is_recording());
     assert_eq!(h.ev(11_000, Tap), [PttAction::Start]);
-    h.m.start_rejected(); // np. zatrzymane z okna
+    h.m.start_rejected(); // e.g. stopped from the window
     assert!(!h.m.is_recording());
     assert_eq!(h.ev(12_000, Tap), [PttAction::Start]);
 }
 
-/// W maszynie Toggle `Tap` działa jak wciśnięcie, nie rusza stanu klawisza.
+/// In the Toggle machine `Tap` works like a press, it does not touch the key state.
 #[test]
 fn tap_in_toggle_machine() {
     let mut h = H::new(cfg(HotkeyMode::Toggle));
@@ -235,7 +235,7 @@ fn tap_in_toggle_machine() {
     assert_eq!(h.ev(2000, Tap), [PttAction::Start]);
 }
 
-/// Ciągły bufor (TASK-70) z przełącznikiem: odcinki tną się dalej, koniec dopiero drugim `Tap`.
+/// Continuous buffer (TASK-70) with a toggle: segments keep being cut, the end only with the second `Tap`.
 #[test]
 fn tap_with_segments_splits_and_second_tap_stops() {
     let mut h = H::new(cfg(HotkeyMode::PushToTalk));
@@ -246,18 +246,18 @@ fn tap_with_segments_splits_and_second_tap_stops() {
     assert_eq!(h.ev(130_000, Tap), [PttAction::Stop(StopReason::User)]);
 }
 
-// ---------------------------------------------------------------- TASK-70 ciągły bufor
+// ---------------------------------------------------------------- TASK-70 continuous buffer
 
-/// Maszyna z odcinkami 120 s i limitem całości `total_s`.
+/// A machine with 120 s segments and a whole-utterance limit `total_s`.
 fn seg(mode: HotkeyMode, total_s: u64) -> H {
     let mut h = H::new(cfg(mode));
     h.m = PttMachine::new(cfg(mode)).with_segments(Segments::new(Duration::from_secs(total_s)));
     h
 }
 
-/// AC1/AC6: nagranie dłuższe niż limit odcinka (300 s ≫ 120 s, jak 2026-11-10) nie kończy się
-/// `Stop(Timeout)` — maszyna co 120 s wysyła `Split` i nagrywa dalej, a dopiero puszczenie
-/// kończy całą wypowiedź.
+/// AC1/AC6: a recording longer than the segment limit (300 s ≫ 120 s, like 2026-11-10) does not end with
+/// `Stop(Timeout)` — the machine sends `Split` every 120 s and keeps recording, and only the release
+/// ends the whole utterance.
 #[test]
 fn ptt_long_utterance_splits_every_segment_without_stopping() {
     let mut h = seg(HotkeyMode::PushToTalk, 1800);
@@ -266,7 +266,7 @@ fn ptt_long_utterance_splits_every_segment_without_stopping() {
     assert_eq!(h.tick(119_999), None);
     assert_eq!(h.tick(120_000), Some(PttAction::Split));
     assert!(h.m.is_recording());
-    // kolejny odcinek liczy się od cięcia
+    // the next segment counts from the cut
     assert_eq!(h.m.deadline(), Some(h.at(240_000)));
     assert_eq!(h.tick(240_000), Some(PttAction::Split));
     assert_eq!(h.ev(300_000, Released), []);
@@ -274,10 +274,10 @@ fn ptt_long_utterance_splits_every_segment_without_stopping() {
     assert!(!h.m.is_recording());
 }
 
-/// AC2: przed limitem całości jednorazowo `Warn`, potem stop z powodem `Timeout` (inny sygnał).
+/// AC2: before the whole-utterance limit a one-time `Warn`, then a stop with reason `Timeout` (a different signal).
 #[test]
 fn ptt_total_limit_warns_then_stops_with_timeout() {
-    // limit 300 s → ostrzeżenie 15 s wcześniej
+    // 300 s limit → warning 15 s earlier
     let mut h = seg(HotkeyMode::PushToTalk, 300);
     assert_eq!(h.ev(0, Pressed), [PttAction::Start]);
     assert_eq!(h.tick(120_000), Some(PttAction::Split));
@@ -287,34 +287,34 @@ fn ptt_total_limit_warns_then_stops_with_timeout() {
     assert_eq!(h.tick(290_000), None, "ostrzeżenie tylko raz");
     assert_eq!(h.m.deadline(), Some(h.at(300_000)));
     assert_eq!(h.tick(300_000), Some(PttAction::Stop(StopReason::Timeout)));
-    // klawisz wciąż wciśnięty → zatrzask do puszczenia, bez ponownego startu
+    // key still pressed → latch until release, no new start
     assert_eq!(h.ev(300_500, Released), []);
     assert_eq!(h.ev(301_000, Pressed), [PttAction::Start]);
-    // nowa wypowiedź ma własny limit i ostrzeżenie
+    // a new utterance has its own limit and warning
     assert_eq!(h.tick(421_000), Some(PttAction::Split));
 }
 
-/// Toggle też tnie na odcinki; krótki limit całości ostrzega w ostatniej ćwiartce.
+/// Toggle also cuts into segments; a short whole-utterance limit warns in the last quarter.
 #[test]
 fn toggle_splits_and_short_total_warns_early() {
     let mut h = seg(HotkeyMode::Toggle, 40);
     assert_eq!(h.ev(0, Pressed), [PttAction::Start]);
     assert_eq!(h.ev(50, Released), []);
-    // 40 s / 4 = 10 s przed końcem
+    // 40 s / 4 = 10 s before the end
     assert_eq!(h.tick(30_000), Some(PttAction::Warn));
     assert_eq!(h.tick(40_000), Some(PttAction::Stop(StopReason::Timeout)));
-    // limit całości równy odcinkowi = dawne zachowanie: stop bez cięcia
+    // whole-utterance limit equal to the segment = the old behaviour: stop without a cut
     let mut h = seg(HotkeyMode::Toggle, 120);
     assert_eq!(h.ev(0, Pressed), [PttAction::Start]);
     assert_eq!(h.tick(105_000), Some(PttAction::Warn));
     assert_eq!(h.tick(120_000), Some(PttAction::Stop(StopReason::Timeout)));
-    // zwykłe przełączenie w trakcie odcinka
+    // an ordinary toggle during a segment
     assert_eq!(h.ev(130_000, Pressed), [PttAction::Start]);
     assert_eq!(h.ev(131_000, Released), []);
     assert_eq!(h.ev(140_000, Pressed), [PttAction::Stop(StopReason::User)]);
 }
 
-/// Daje taskom (mock → pętla) przetworzyć zdarzenia przed przesunięciem zegara.
+/// Lets the tasks (mock → loop) process events before the clock is advanced.
 async fn settle() {
     for _ in 0..20 {
         tokio::task::yield_now().await;
@@ -350,14 +350,14 @@ async fn run_loop_with_mock_backend_and_manual_clock() {
     clock.advance(30 * MS);
     assert_eq!(arx.recv().await, Some(PttAction::Stop(StopReason::User)));
 
-    // timeout przy zgubionym Released
+    // timeout with a lost Released
     inj.press().await;
     assert_eq!(arx.recv().await, Some(PttAction::Start));
     settle().await;
     clock.advance(Duration::from_secs(5));
     assert_eq!(arx.recv().await, Some(PttAction::Stop(StopReason::Timeout)));
 
-    // zamknięcie źródła w trakcie nagrania → Stop(ReleaseLost) i koniec pętli
+    // closing the source during recording → Stop(ReleaseLost) and the end of the loop
     inj.release().await;
     settle().await;
     clock.advance(Duration::from_secs(2));

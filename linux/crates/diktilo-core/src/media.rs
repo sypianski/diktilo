@@ -1,18 +1,20 @@
-//! Pauza odtwarzaczy i wyciszanie gier na czas dyktowania (`pause_media = true`).
+//! Pausing players and muting games for the duration of dictation (`pause_media = true`).
 //!
-//! Przy starcie nagrania ([`Media::engage`]):
-//! 1. każdy odtwarzacz MPRIS (`org.mpris.MediaPlayer2.*` na magistrali sesji, np. mpv,
-//!    przeglądarka) ze stanem `Playing` dostaje `Pause` — po dyktowaniu `Play` dostają tylko
-//!    te, które zatrzymaliśmy sami;
-//! 2. pozostałe strumienie odtwarzania PipeWire/Pulse (gry, filmy bez MPRIS) są wyciszane
-//!    (`duck_percent = 0`) albo ściszane do `duck_percent` %; po dyktowaniu wraca poprzednia
-//!    głośność. Własne dźwięki Diktilo (`pw-play`, `paplay`, `aplay`) zostają nietknięte.
+//! At the start of a recording ([`Media::engage`]):
+//! 1. every MPRIS player (`org.mpris.MediaPlayer2.*` on the session bus, e.g. mpv,
+//!    a browser) in the `Playing` state gets `Pause` — after dictation only
+//!    those we paused ourselves get `Play`;
+//! 2. the remaining PipeWire/Pulse playback streams (games, videos without MPRIS) are muted
+//!    (`duck_percent = 0`) or lowered to `duck_percent` %; after dictation the previous
+//!    volume comes back. Diktilo's own sounds (`pw-play`, `paplay`, `aplay`) are left untouched.
 //!
-//! Zmiany idą przez `busctl` i `pactl` (podprocesy, jak reszta klienta). Stan „co zmieniliśmy”
-//! jest zapisywany w katalogu stanu, więc po padnięciu demona w trakcie nagrania
-//! ([`restore_leftover`]) następny start przywraca dźwięk, zamiast zostawić grę wyciszoną.
+//! Changes go through `busctl` and `pactl` (subprocesses, like the rest of the client). The "what we changed" state
+//! is saved in the state directory, so after the daemon crashes during a recording
+//! ([`restore_leftover`]) the next start restores the sound instead of leaving a game muted.
 
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -21,27 +23,27 @@ use crate::focus::{CommandRunner, SystemRunner};
 const MPRIS_PREFIX: &str = "org.mpris.MediaPlayer2.";
 const MPRIS_PATH: &str = "/org/mpris/MediaPlayer2";
 const MPRIS_PLAYER: &str = "org.mpris.MediaPlayer2.Player";
-/// Pełna głośność strumienia w jednostkach PulseAudio.
+/// Full stream volume in PulseAudio units.
 const FULL_VOLUME: u64 = 65536;
-/// Własne odtwarzacze dźwięków Diktilo (patrz `app/beep.rs`) — nie wyciszamy ich.
+/// Diktilo's own sound players (see `app/beep.rs`) — we do not mute them.
 const OWN_PLAYERS: [&str; 4] = ["pw-play", "paplay", "aplay", "pw-cat"];
 const STATE_FILE: &str = "media.json";
 
-/// Strumień odtwarzania, który ściszyliśmy.
+/// A playback stream that we lowered.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Stream {
     pub index: u32,
-    /// `application.process.binary` albo `application.name` — chroni przed przywróceniem
-    /// cudzego strumienia, gdy numer po restarcie PipeWire wskazuje już coś innego.
+    /// `application.process.binary` or `application.name` — protects against restoring
+    /// someone else's stream when, after a PipeWire restart, the number already points to something else.
     pub who: String,
-    /// Głośność sprzed ściszenia (jednostki PulseAudio, pierwszy kanał).
+    /// Volume before lowering (PulseAudio units, first channel).
     pub volume: u64,
     pub muted: bool,
-    /// `true`, gdy wyciszyliśmy flagą mute (nie ruszaliśmy głośności).
+    /// `true` when we muted with the mute flag (we did not touch the volume).
     pub by_mute: bool,
 }
 
-/// Co zmieniliśmy na czas nagrania.
+/// What we changed for the duration of the recording.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Saved {
     pub players: Vec<String>,
@@ -54,7 +56,92 @@ impl Saved {
     }
 }
 
-/// Sterownik pauzy/wyciszania. Jedno `engage` na nagranie, potem `release`.
+/// Whether Diktilo paused the music in the current recording — shared state of the media thread ([`spawn`])
+/// and the signal sounds (`app/notify.rs`, `BeepNotifier`).
+///
+/// When the music went quiet by itself at the start of recording and came back at its end, the extra
+/// start/end/cancel/ready sounds are unnecessary (see `Sound::music_signals`). The race:
+/// the "start" notification goes to the sounds right after the state event is sent, while `engage`
+/// (a few subprocesses) is executed by a separate thread — so the start sound waits briefly
+/// ([`MediaGate::paused_after_engage`]) for the verdict. The result ("the music was
+/// paused in this recording") stays until the next recording, because `release` (the music comes back) already happens
+/// when recognition begins, before the "end" and "ready" sounds.
+#[derive(Debug, Default)]
+pub struct MediaGate {
+    state: Mutex<GateState>,
+    resolved: Condvar,
+}
+
+#[derive(Debug, Default)]
+struct GateState {
+    /// The media thread is running (`pause_media = true`); without it nothing is skipped.
+    enabled: bool,
+    /// `engage` of this recording has already run (reset on `release`).
+    resolved: bool,
+    /// The last `engage` paused or muted something (stays after `release`).
+    paused: bool,
+}
+
+impl MediaGate {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The daemon process gate: shared by [`spawn`] and `notifier_for`.
+    pub fn global() -> Arc<MediaGate> {
+        static GATE: OnceLock<Arc<MediaGate>> = OnceLock::new();
+        GATE.get_or_init(|| Arc::new(MediaGate::new())).clone()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, GateState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Enables the gate (the media thread started).
+    pub fn enable(&self) {
+        self.lock().enabled = true;
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.lock().enabled
+    }
+
+    /// Media thread: `engage` has run; `paused` = something was paused or muted.
+    pub fn engaged(&self, paused: bool) {
+        let mut g = self.lock();
+        g.resolved = true;
+        g.paused = paused;
+        self.resolved.notify_all();
+    }
+
+    /// Media thread: `release` — the next recording starts as "undecided", but the result
+    /// of the previous one stays for the end-of-recording sounds.
+    pub fn released(&self) {
+        self.lock().resolved = false;
+    }
+
+    /// In this recording the music was paused (without waiting) — for the end-of-recording sounds.
+    pub fn paused(&self) -> bool {
+        let g = self.lock();
+        g.enabled && g.paused
+    }
+
+    /// For the start sound: waits at most `wait` for the `engage` result; after the timeout it assumes
+    /// that the music was not paused (the signal will play as usual).
+    pub fn paused_after_engage(&self, wait: Duration) -> bool {
+        let g = self.lock();
+        if !g.enabled {
+            return false;
+        }
+        let (g, _) = self
+            .resolved
+            .wait_timeout_while(g, wait, |s| !s.resolved)
+            .unwrap_or_else(|e| e.into_inner());
+        g.resolved && g.paused
+    }
+}
+
+/// Pause/mute driver. One `engage` per recording, then `release`.
 pub struct Media<'a> {
     runner: &'a dyn CommandRunner,
     duck_percent: u8,
@@ -68,7 +155,7 @@ impl<'a> Media<'a> {
         Self { runner, duck_percent: duck_percent.min(100), state_file, saved: Saved::default(), engaged: false }
     }
 
-    /// Zatrzymuje odtwarzacze i wycisza strumienie. Powtórne wywołanie bez `release` nic nie robi.
+    /// Pauses players and mutes streams. A repeated call without `release` does nothing.
     pub fn engage(&mut self) {
         if self.engaged {
             return;
@@ -104,7 +191,7 @@ impl<'a> Media<'a> {
                 } else if raw < s.volume {
                     self.runner.run("pactl", &["set-sink-input-volume", &idx, &raw.to_string()], None).is_some()
                 } else {
-                    false // i tak cichszy, niż prosimy
+                    false // quieter than we ask anyway
                 };
                 if ok {
                     self.saved.streams.push(Stream { index: s.index, who: s.who, volume: s.volume, muted: s.muted, by_mute });
@@ -114,7 +201,12 @@ impl<'a> Media<'a> {
         self.persist();
     }
 
-    /// Przywraca głośność strumieni, potem wznawia odtwarzacze zatrzymane przez [`engage`](Self::engage).
+    /// Whether the current `engage` paused or muted something (the music really went quiet).
+    pub fn paused_anything(&self) -> bool {
+        self.engaged && !self.saved.is_empty()
+    }
+
+    /// Restores the stream volume, then resumes the players paused by [`engage`](Self::engage).
     pub fn release(&mut self) {
         if !self.engaged {
             return;
@@ -153,13 +245,13 @@ impl Drop for Media<'_> {
 }
 
 fn apply_restore(runner: &dyn CommandRunner, saved: &Saved) {
-    // najpierw głośność — odtwarzacz wznowiony chwilę potem nie wystartuje wyciszony
+    // volume first — a player resumed a moment later will not start muted
     let current = runner
         .run("pactl", &["-f", "json", "list", "sink-inputs"], None)
         .map(|j| parse_streams(&j))
         .unwrap_or_default();
     for s in &saved.streams {
-        // numer mógł zostać przydzielony komuś innemu (restart PipeWire) — sprawdź, kto to
+        // the number may have been assigned to someone else (PipeWire restart) — check who it is
         if !current.iter().any(|c| c.index == s.index && c.who == s.who) {
             continue;
         }
@@ -177,12 +269,12 @@ fn apply_restore(runner: &dyn CommandRunner, saved: &Saved) {
     }
 }
 
-/// Plik stanu w katalogu stanu GUI (`~/.local/state/diktilo-gui/media.json`).
+/// State file in the GUI state directory (`~/.local/state/diktilo-gui/media.json`).
 pub fn state_file() -> Option<PathBuf> {
     crate::paths::state_dir().map(|d| d.join(STATE_FILE))
 }
 
-/// Po padnięciu demona w trakcie nagrania: przywraca to, co zostało zapisane w `path`.
+/// After the daemon crashes during a recording: restores what was saved in `path`.
 pub fn restore_leftover(runner: &dyn CommandRunner, path: &Path) {
     let Ok(raw) = std::fs::read(path) else { return };
     let _ = std::fs::remove_file(path);
@@ -199,11 +291,22 @@ pub fn restore_leftover(runner: &dyn CommandRunner, path: &Path) {
     }
 }
 
-/// Wątek reagujący na zdarzenia demona: start nagrania → [`Media::engage`], koniec nagrania
-/// (rozpoznawanie, gotowe, anulowanie, błąd) i zamknięcie kanału → [`Media::release`].
-pub fn spawn(mut rx: tokio::sync::broadcast::Receiver<crate::api::Event>, duck_percent: u8) {
+/// Thread reacting to daemon events: recording start → [`Media::engage`], recording end
+/// (recognition, ready, cancel, error) and channel close → [`Media::release`].
+/// It writes the result to the process gate ([`MediaGate::global`]), used by the sounds.
+pub fn spawn(rx: tokio::sync::broadcast::Receiver<crate::api::Event>, duck_percent: u8) {
+    spawn_with_gate(rx, duck_percent, MediaGate::global());
+}
+
+/// [`spawn`] with an explicit gate (tests).
+pub fn spawn_with_gate(
+    mut rx: tokio::sync::broadcast::Receiver<crate::api::Event>,
+    duck_percent: u8,
+    gate: Arc<MediaGate>,
+) {
     use crate::api::{Event, RecordingState};
     use tokio::sync::broadcast::error::RecvError;
+    gate.enable();
     let _ = std::thread::Builder::new().name("diktilo-media".into()).spawn(move || {
         let runner = SystemRunner;
         if let Some(path) = state_file() {
@@ -212,8 +315,14 @@ pub fn spawn(mut rx: tokio::sync::broadcast::Receiver<crate::api::Event>, duck_p
         let mut media = Media::new(&runner, duck_percent, state_file());
         loop {
             match rx.blocking_recv() {
-                Ok(Event::State { state: RecordingState::Recording }) => media.engage(),
-                Ok(Event::State { .. }) | Ok(Event::Result { .. }) | Ok(Event::Error { .. }) => media.release(),
+                Ok(Event::State { state: RecordingState::Recording }) => {
+                    media.engage();
+                    gate.engaged(media.paused_anything());
+                }
+                Ok(Event::State { .. }) | Ok(Event::Result { .. }) | Ok(Event::Error { .. }) => {
+                    media.release();
+                    gate.released();
+                }
                 Ok(_) | Err(RecvError::Lagged(_)) => {}
                 Err(RecvError::Closed) => break,
             }
@@ -232,7 +341,7 @@ pub fn parse_players(list: &str) -> Vec<String> {
     out
 }
 
-/// `s "Playing"` z `busctl get-property … PlaybackStatus`.
+/// `s "Playing"` from `busctl get-property … PlaybackStatus`.
 pub fn is_playing(out: &str) -> bool {
     out.contains("\"Playing\"")
 }
@@ -246,7 +355,7 @@ pub struct SinkInput {
     pub corked: bool,
 }
 
-/// Strumienie z `pactl -f json list sink-inputs`.
+/// Streams from `pactl -f json list sink-inputs`.
 pub fn parse_streams(json: &str) -> Vec<SinkInput> {
     let Ok(serde_json::Value::Array(items)) = serde_json::from_str::<serde_json::Value>(json) else {
         return Vec::new();
@@ -285,9 +394,9 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
 
-    const LIST: &str = "org.mpris.MediaPlayer2.mpv                 1234 mpv  user :1.5 user@1000.service -  -\n\
-org.mpris.MediaPlayer2.mpv.instance-KaFNhexz 1234 mpv  user :1.5 user@1000.service -  -\n\
-org.freedesktop.Notifications              999  kded user :1.2 -  -  -\n";
+    const LIST: &str = "org.mpris.MediaPlayer2.mpv                 1234 mpv  deck  :1.5 user@1000.service -  -\n\
+org.mpris.MediaPlayer2.mpv.instance-KaFNhexz 1234 mpv  deck  :1.5 user@1000.service -  -\n\
+org.freedesktop.Notifications              999  kded deck  :1.2 -  -  -\n";
 
     fn streams_json(game_muted: bool, game_corked: bool) -> String {
         format!(
@@ -299,7 +408,7 @@ org.freedesktop.Notifications              999  kded user :1.2 -  -  -\n";
         )
     }
 
-    /// Fałszywy system: zapisuje polecenia i odpowiada z tabeli.
+    /// Fake system: records commands and answers from a table.
     struct Fake {
         log: RefCell<Vec<String>>,
         mpv_playing: bool,
@@ -329,7 +438,7 @@ org.freedesktop.Notifications              999  kded user :1.2 -  -  -\n";
         f.log.borrow().iter().filter(|l| l.contains(needle)).cloned().collect()
     }
 
-    /// Wywołania metody MPRIS (`… Player Pause` / `… Player Play`), bez odczytu `PlaybackStatus`.
+    /// MPRIS method calls (`… Player Pause` / `… Player Play`), without reading `PlaybackStatus`.
     fn mpris(f: &Fake, method: &str) -> usize {
         let tail = format!("Player {method}");
         f.log.borrow().iter().filter(|l| l.ends_with(&tail)).count()
@@ -361,6 +470,22 @@ org.freedesktop.Notifications              999  kded user :1.2 -  -  -\n";
         let unmute = log.iter().position(|l| l.contains("mute 30001 0")).unwrap();
         let play = log.iter().position(|l| l.ends_with("Player Play")).unwrap();
         assert!(unmute < play, "głośność wraca przed wznowieniem odtwarzacza");
+    }
+
+    #[test]
+    fn paused_anything_tells_whether_music_really_stopped() {
+        let playing = fake(true);
+        let mut m = Media::new(&playing, 0, None);
+        assert!(!m.paused_anything(), "przed engage");
+        m.engage();
+        assert!(m.paused_anything());
+        m.release();
+        assert!(!m.paused_anything(), "po release");
+        // nothing is playing, no stream to mute → the signal silence stays on the side of the sounds
+        let idle = Fake { log: RefCell::default(), mpv_playing: false, streams: "[]".into() };
+        let mut m = Media::new(&idle, 0, None);
+        m.engage();
+        assert!(!m.paused_anything());
     }
 
     #[test]

@@ -10,7 +10,8 @@
 # się zapisać z okna dla http:// do hosta spoza localhost/tailnetu (użyj https).
 
 # --- Transkrypcja (speaches, Whisper) ---------------------------------------
-# Serwer speaches (przez Tailscale). Realtime: ws://…/v1/realtime, fallback batch:
+# Pierwsze ustawienia robi `diktilo setup` (silnik na urządzeniu albo własny serwer); ten plik opisuje wszystkie pola.
+# Adres własnego serwera (speaches albo inny zgodny z OpenAI), np. w sieci domowej lub VPN. Realtime: ws://…/v1/realtime, fallback batch:
 # …/v1/audio/transcriptions — oba wyprowadzane z tego adresu.
 speaches_url = "http://100.64.0.10:8000"
 # Opcjonalny klucz API speaches (Bearer w WS i batch); domyślnie brak.
@@ -98,7 +99,7 @@ recordings_max_mb = 60
 llm_endpoint = "https://openrouter.ai/api/v1"
 llm_model = "google/gemini-2.5-flash-lite"
 # Klucz API — wpisz własny (albo zostaw zakomentowane dla serwera bez autoryzacji).
-# llm_api_key = "sk-or-v1-WSTAW-SWOJ-KLUCZ"
+# llm_api_key = "WSTAW-SWOJ-KLUCZ"
 # Spekulatywne zapytania LLM w trakcie mówienia (szybszy wynik po puszczeniu skrótu).
 prewarm_enabled = true
 # Własny prompt systemowy; zakomentowane = wbudowany.
@@ -153,8 +154,28 @@ vocabulary = ["Herdr", "KOReader", "Steam Deck"]
 # Fidbek przez HTTPS po tailnecie (TASK-86.6): prośby fidbek* idą jednym wywołaniem do serwera (tiket w kilka sekund),
 # a pliki w Syncthingu (fidbek_root) zostają zapasem, gdy brak sieci. Token Decka leży w osobnym pliku 0600
 # (chmod 600), nie w tym configu; obejmuje tylko fidbek*, żadnych kluczy modeli na urządzeniu. Pola tylko ręcznie.
-# fidbek_http_url = "https://vps.example.ts.net/api/prosba"
+# fidbek_http_url = "https://deck-host.example.ts.net/api/prosba"
 # fidbek_token_file = "~/.config/diktilo/fidbek-token"
+# === STARY FIDBEK I APLIKACJA TIKETY SĄ WYGASZONE (PC-7, TASK-14, 2026-12-01) ===
+# Pola fidbek_okno, fidbek_przelacznik, fidbek_tikety_cmd, fidbek_http_url, fidbek_token_file i fidbek_zrzut
+# (stała lista 5 aplikacji, serwer yt-smart, zrzut ekranu, aplikacja Tikety) zostają w kodzie, ale na Decku skrót L4+R4
+# obsługuje tiketilo: włącza to WYŁĄCZNIE poniższe tiketilo_okno = true (świadomie, ręcznie w config.toml Decka; pole
+# chronione, domyślnie false). Przy włączonym tiketilo_okno powyższe pola są pomijane, więc można je usunąć z configu Decka;
+# wyjątek: fidbek_okno_cmd (skrót Steam „Diktilo”) służy tiketilo jako zapasowe polecenie otwarcia okna, gdy brak tiketilo_okno_cmd.
+# Kroki na Decku: CLAUDE.md, sekcja „Tiketilo na Decku”.
+# Tiketilo na Decku (PC-7, TASK-13; wymaga fidbek = true). Skrót fidbeku (L4+R4) NIE wysyła już uwagi do serwera yt-smart:
+# stuknięcie zaczyna nagranie (pigułka u góry ekranu z tekstem na żywo), kolejne je kończy, a po wyniku demon zapisuje
+# przekazanie (klasa i tytuł okna z fokusem + tekst; plik 0600, ważny 10 min) i otwiera pełnoekranowe okno tiketilo
+# (`diktilo-okno --tiketilo`), które ładuje stronę usługi po tailnecie. Przytrzymanie 0,7 s otwiera okno bez dyktowania.
+# Domyślnie wyłączony — wtedy Diktilo działa dokładnie jak dotąd. Pola tylko ręcznie.
+# tiketilo_okno = true
+# Adres strony tiketilo (https; okno nawiguje wyłącznie na tę witrynę). Brak = adres poniżej. Zdalne wyjście okna (IPC)
+# ma uprawnienie tylko dla tego domyślnego hosta (src-tauri/capabilities/tiketilo.json); przy innym działa przytrzymanie B z pada.
+# tiketilo_url = "https://deck-host.example.ts.net/tiketilo/?ui=deck"
+# Polecenie otwierające okno (argv bez powłoki). Brak = fidbek_okno_cmd (skrót Steam „Diktilo”; okno samo rozpozna tryb po
+# świeżym przekazaniu), a gdy i tego brak: "diktilo-okno --tiketilo". Osobny skrót Steam „Tiketilo” z opcją --tiketilo
+# (wrapper diktilo-okno-box przekazuje argumenty) wskazuje się tutaj.
+# tiketilo_okno_cmd = "steam steam://rungameid/<id skrótu Tiketilo>"
 # Wypełniacze usuwane z transkryptu; zakomentowane = lista domyślna.
 # filler_words = ["um", "uh", "eee", "yyy"]
 
@@ -169,8 +190,10 @@ paste_mode = "type"
 paste_shortcut = "ctrl_v"
 
 # --- Sygnalizacja ----------------------------------------------------------------
-# "notify" (powiadomienia, domyślnie) | "beep" (melodie: start = dwa tony w górę, koniec
-# nagrywania = w dół, gotowe = krótki + wysoki, błąd = dwa niskie) | "both".
+# "notify" (powiadomienia, domyślnie) | "beep" (ciche, krótkie dźwięki: start = dwa tony
+# w górę, koniec = kropla, przerwanie i gotowe = tknięcie, błąd = niska kropla; gdy
+# pause_media zatrzymało muzykę, start/koniec/przerwanie/gotowe milczą — sygnałem jest
+# sama cisza) | "both".
 # Na Decku w trybie Gaming: "beep" albo "both", najlepiej z overlay = true.
 feedback = "notify"
 # Kolorowy znak stanu w rogu ekranu (pod gamescope; czerwony = nagrywanie, pomarańczowy =
@@ -179,7 +202,7 @@ overlay = false
 # W Konsole z Herdrem pigułka siada na polu tekstowym Claude Code (pane z fokusem) zamiast
 # u góry ekranu. Układ Herdra jedzie z VPS jednym `ssh` (BatchMode, limit 2 s), więc host musi
 # mieć klucz bez hasła; brak odpowiedzi = zwykła pigułka u góry.
-# overlay_herdr_host = "myvps"
+# overlay_herdr_host = "ibn"
 # Przesunięcie chromu Herdra [kolumny, rzędy] (panel boczny, pasek) — domyślnie z różnicy
 # między siatką terminala a obszarem pane'ów; ustaw, gdy pigułka ląduje obok pola.
 # overlay_herdr_chrome = [37, 1]
@@ -194,3 +217,27 @@ overlay = false
 pause_media = false
 # Do ilu procent ściszać strumienie bez MPRIS (gry): 0 = wyciszenie, np. 15 = ściszenie.
 duck_percent = 0
+
+# Język nakładki, powiadomień i najczęstszych błędów: "pl" (domyślnie, także bez tego pola) | "en" | "auto" (z LANG).
+# ui_language = "auto"
+
+# --- Wykrywanie pola tekstowego (TASK-94) — na razie TYLKO TRYB CIENIA -------------------
+# Przy starcie nagrania i tuż przed wklejeniem demon w tle ocenia, czy fokus jest w polu
+# tekstowym, i zapisuje werdykt (pole / nie_pole / nie_wiem) do logu
+# ~/.local/state/diktilo-gui/pole-cien.jsonl (+ journal, target diktilo_core::pole).
+# NICZEGO nie blokuje i nie opóźnia — dyktowanie działa jak dotąd. Sekcja jest opcjonalna;
+# podana lista ZASTĘPUJE domyślną. Klasy okien małymi literami (jak `xdotool getwindowclassname`).
+# Kolejność: zawsze_pole → nigdy_pole → pytaj_atspi; inna klasa albo brak klasy = nie_wiem.
+# [pole]
+# "cien" (domyślnie: tylko log) | "wylaczone" (zero sond). Trybu "blokuj" jeszcze nie ma.
+# tryb = "cien"
+# Fokus zawsze w polu (terminal).
+# zawsze_pole = ["konsole"]
+# Bez pola tekstowego; dochodzą klasy z DIKTILO_NO_TYPE.
+# nigdy_pole = ["kodi", "mpv"]
+# Werdykt z drzewa dostępności AT-SPI (rola elementu z fokusem), limit 150 ms / 300 węzłów.
+# pytaj_atspi = ["vivaldi-stable", "vivaldi-flatpak", "vivaldi", "chromium", "google-chrome", "firefox"]
+# Czy demon przy starcie włącza AT-SPI w sesji (org.a11y.Status.IsEnabled = true). Bez tego
+# aplikacje nie rejestrują się na magistrali (na Decku jest tam tylko steamwebhelper), ale
+# włączenie każe Qt/GTK/Chromium ładować mostek dostępności i zostaje do końca sesji.
+# atspi_wlacz = false

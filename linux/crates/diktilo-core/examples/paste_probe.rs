@@ -1,6 +1,6 @@
-//! Sonda wklejania (TASK-42): `paste_probe [--mode type|ctrl-v|clipboard] [--shortcut ctrl-shift-v] [TEKST]`.
-//! Bez TEKST czyta stdin. Wypisuje wykryte środowisko i `PasteOutcome`.
-//! Na Decku: przełącz fokus na okno docelowe w ciągu 5 s (opóźnienie `--delay`).
+//! Paste probe (TASK-42): `paste_probe [--mode type|ctrl-v|clipboard] [--shortcut ctrl-shift-v] [TEKST]`.
+//! Without TEKST (the TEXT argument) it reads stdin. Prints the detected environment and `PasteOutcome`.
+//! On the Deck: switch focus to the target window within 5 s (the `--delay` delay).
 
 use std::io::Read;
 use std::time::Duration;

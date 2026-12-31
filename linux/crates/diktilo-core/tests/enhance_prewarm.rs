@@ -1,5 +1,5 @@
-//! Testy spekulatywnego enhancementu (TASK-40) na ręcznym mocku `/v1/chat/completions`.
-//! Czas: [`ManualClock`] — throttling sprawdzany deterministycznie, bez realnego czekania.
+//! Tests of speculative enhancement (TASK-40) on a hand-written `/v1/chat/completions` mock.
+//! Time: [`ManualClock`] — throttling checked deterministically, without real waiting.
 
 mod common;
 
@@ -58,7 +58,7 @@ async fn throttle_too_few_new_chars() {
     let mut mock = LlmMock::spawn(|_| Reply::Echo).await;
     let (e, clock) = setup(&config(&mock));
     let s = e.begin();
-    s.update("za krótko"); // < 12 znaków
+    s.update("za krótko"); // < 12 characters
     assert_eq!(s.stats().started, 0);
     s.update(A);
     assert_eq!(s.stats().started, 1);
@@ -66,10 +66,10 @@ async fn throttle_too_few_new_chars() {
     wait_cached(&s, A).await;
 
     clock.advance(secs(3.0));
-    s.update(&format!("{A} abc")); // tylko +4 znaki
+    s.update(&format!("{A} abc")); // only +4 characters
     let st = s.stats();
     assert_eq!((st.started, st.pending), (1, None));
-    s.update(A); // identyczne wejście
+    s.update(A); // identical input
     assert_eq!(s.stats().started, 1);
     mock.assert_quiet().await;
 }
@@ -84,16 +84,16 @@ async fn throttle_too_early_waits_for_interval() {
     wait_cached(&s, A).await;
 
     clock.advance(secs(1.0));
-    s.update(B); // dość znaków, ale dopiero 1 s od startu A
+    s.update(B); // enough characters, but only 1 s since the start of A
     let st = s.stats();
     assert_eq!(st.started, 1);
     assert_eq!(st.pending.as_deref(), Some(B));
 
-    clock.advance(secs(0.5)); // 1,5 s — nadal za wcześnie
+    clock.advance(secs(0.5)); // 1.5 s — still too early
     mock.assert_quiet().await;
     assert_eq!(s.stats().started, 1);
 
-    clock.advance(secs(0.5)); // 2 s — timer drenażu startuje B
+    clock.advance(secs(0.5)); // 2 s — the drain timer starts B
     assert_eq!(mock.next_request().await.user, B);
     wait_cached(&s, B).await;
     assert_eq!(s.stats().started, 2);
@@ -108,14 +108,14 @@ async fn throttle_single_request_in_flight() {
     assert_eq!(mock.next_request().await.user, A);
 
     clock.advance(secs(3.0));
-    s.update(B); // odstęp OK, ale A wciąż w locie
+    s.update(B); // interval OK, but A is still in flight
     let st = s.stats();
     assert_eq!(st.started, 1);
     assert_eq!(st.in_flight.as_deref(), Some(A));
     assert_eq!(st.pending.as_deref(), Some(B));
     mock.assert_quiet().await;
 
-    mock.release(); // A wraca → od razu B (odstęp już minął)
+    mock.release(); // A returns → B right away (the interval has already passed)
     assert_eq!(mock.next_request().await.user, B);
     wait_cached(&s, B).await;
     assert_eq!(s.stats().started, 2);
@@ -130,7 +130,7 @@ async fn cache_hit_byte_exact() {
     assert_eq!(mock.next_request().await.user, A);
     wait_cached(&s, A).await;
 
-    // surowy finał różni się, ale po łańcuchu mechanicznym daje bajt w bajt A
+        // the raw final differs, but after the mechanical chain it gives A byte for byte
     let out = s.finish(&format!("  um, {A}  [szum] ")).await;
     assert_eq!(out.text_for_ai, A);
     assert_eq!(out.source, EnhanceSource::CacheHit);
@@ -162,7 +162,7 @@ async fn stop_cancels_stale_in_flight_request() {
     s.update(A);
     assert_eq!(mock.next_request().await.user, A);
 
-    let out = s.finish(B).await; // A nieaktualne → przerwane, B zwykłym zapytaniem
+    let out = s.finish(B).await; // A is stale → aborted, B by a plain request
     assert_eq!(out.source, EnhanceSource::Fresh);
     assert_eq!(out.text, echo(B));
 
@@ -192,7 +192,7 @@ async fn stop_joins_matching_in_flight_request() {
     let out = fin.await.unwrap();
     assert_eq!(out.source, EnhanceSource::InFlight);
     assert_eq!(out.text, echo(A));
-    mock.assert_quiet().await; // bez drugiego zapytania
+    mock.assert_quiet().await; // no second request
 }
 
 #[tokio::test]
@@ -221,7 +221,7 @@ async fn kill_switch_disables_prewarm() {
     assert_eq!(s.stats().started, 0);
     mock.assert_quiet().await;
 
-    // finał: zwykłe zapytanie (enhance działa dalej)
+        // final: a plain request (enhance keeps working)
     let out = s.finish(B).await;
     assert_eq!(out.source, EnhanceSource::Fresh);
     assert_eq!(out.text, echo(B));
@@ -234,7 +234,7 @@ async fn llm_http_error_returns_original_text() {
     let mut mock = LlmMock::spawn(|_| Reply::Status(500)).await;
     let (e, _) = setup(&config(&mock));
     let s = e.begin();
-    s.update(A); // spekulacja też dostaje 500 — błąd cichy, brak cache
+    s.update(A); // the speculation also gets 500 — a silent error, no cache
     assert_eq!(mock.next_request().await.user, A);
     wait_until("koniec spekulacji", || s.stats().in_flight.is_none()).await;
     assert_eq!(s.stats().cached_input, None);

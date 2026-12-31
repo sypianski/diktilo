@@ -2,6 +2,8 @@
 name = "diktilo-core"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+repository.workspace = true
 description = "Rdzeń Diktilo dla Linuksa — audio, realtime, LLM, skrót, wklejanie, demon, API dla GUI"
 
 [dependencies]

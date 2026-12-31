@@ -1,10 +1,10 @@
-//! Zdarzenia rdzenia → zdarzenia okna.
+//! Core events → window events.
 //!
-//! Rdzeń wysyła `Event` z tagiem `type` (`{"type":"result","raw_text":…}`), a `bridge.js`
-//! słucha nazw `state`/`live_text`/`level`/`result`/`error` i dostaje SAM payload. Mapowanie
-//! jest tutaj (jedno miejsce; `bridge.js`, `mock.js` i ekrany zostają bez zmian):
+//! The core sends `Event` with a `type` tag (`{"type":"result","raw_text":…}`), and `bridge.js`
+//! listens for the names `state`/`live_text`/`level`/`result`/`error` and gets ONLY the payload. The mapping
+//! is here (one place; `bridge.js`, `mock.js` and the screens stay unchanged):
 //!
-//! | `Event` | nazwa | payload |
+//! | `Event` | name | payload |
 //! |---|---|---|
 //! | `State { state }` | `state` | `{state}` |
 //! | `LiveText { text }` | `live_text` | `{text}` |
@@ -12,9 +12,9 @@
 //! | `Result { job, raw_text, text, source, duration_secs, language, time }` | `result` | `{raw, final, source, duration_s, mode, language, job, time}` |
 //! | `Error { message }` | `error` | `{message}` |
 //!
-//! Demon nie wraca sam do `idle` po `done`/`error` (tylko po anulowaniu), a panel nagrywania
-//! chowa się dopiero na `idle` — [`pump`] dosyła syntetyczne `idle` po [`DONE_HOLD`] /
-//! [`ERROR_HOLD`] (jak MOCK: 2,8 s i 4,5 s), chyba że wcześniej przyjdzie inny stan.
+//! The daemon does not return to `idle` on its own after `done`/`error` (only after cancelling), and the recording panel
+//! hides only on `idle` — [`pump`] sends a synthetic `idle` after [`DONE_HOLD`] /
+//! [`ERROR_HOLD`] (like MOCK: 2.8 s and 4.5 s), unless another state arrives earlier.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -26,16 +26,16 @@ use tokio::time::Instant;
 
 use crate::GuiCore;
 
-/// Nazwy zdarzeń okna (`Bridge.on(nazwa, …)` w `ui/js/*.js`).
-/// `service` = stan usługi w trybie interfejsu (TASK-65.1, [`crate::service::ServiceStatus`]).
+/// Window event names (`Bridge.on(name, …)` in `ui/js/*.js`).
+/// `service` = the service state in interface mode (TASK-65.1, [`crate::service::ServiceStatus`]).
 pub const EVENT_NAMES: &[&str] = &["state", "live_text", "level", "result", "error", "service"];
 
-/// Jak długo panel pokazuje wynik przed `idle`.
+/// How long the panel shows the result before `idle`.
 pub const DONE_HOLD: Duration = Duration::from_millis(2_800);
-/// Jak długo panel pokazuje błąd przed `idle`.
+/// How long the panel shows the error before `idle`.
 pub const ERROR_HOLD: Duration = Duration::from_millis(4_500);
 
-/// Zdarzenie dla okna: nazwa + payload JSON.
+/// Window event: name + JSON payload.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GuiEvent {
     pub name: &'static str,
@@ -43,7 +43,7 @@ pub struct GuiEvent {
 }
 
 impl GuiEvent {
-    /// Stan nagrywania, jeśli to zdarzenie `state`.
+    /// Recording state, if this is a `state` event.
     pub fn state(&self) -> Option<RecordingState> {
         if self.name == "state" {
             serde_json::from_value(self.payload.get("state")?.clone()).ok()
@@ -53,7 +53,7 @@ impl GuiEvent {
     }
 }
 
-/// `Event` rdzenia → zdarzenie okna. `mode` = id trybu (rdzeń nie niesie go w `Result`).
+/// Core `Event` → window event. `mode` = the mode id (the core does not carry it in `Result`).
 pub fn map_event(e: &Event, mode: Option<&str>) -> GuiEvent {
     let (name, payload) = match e {
         Event::State { state } => ("state", json!({ "state": state })),
@@ -85,7 +85,7 @@ pub fn map_event(e: &Event, mode: Option<&str>) -> GuiEvent {
     GuiEvent { name, payload }
 }
 
-/// Ile trzymać stan przed syntetycznym `idle` (`None` = nie wracać samemu).
+/// How long to hold the state before a synthetic `idle` (`None` = do not return on its own).
 pub fn hold_for(s: RecordingState) -> Option<Duration> {
     match s {
         RecordingState::Done => Some(DONE_HOLD),
@@ -94,17 +94,17 @@ pub fn hold_for(s: RecordingState) -> Option<Duration> {
     }
 }
 
-/// Czy panel nagrywania ma być widoczny w danym stanie.
+/// Whether the recording panel should be visible in a given state.
 pub fn recorder_visible(s: RecordingState) -> bool {
     s != RecordingState::Idle
 }
 
-/// Pętla zdarzeń: odbiera `Event` z rdzenia, aktualizuje stan w [`GuiCore`], mapuje i podaje
-/// do `sink` (w powłoce: `emit` do okien + pokaż/schowaj panel). Kończy się, gdy kanał zostanie
-/// zamknięty (w praktyce `Core` trzyma nadajnik — powłoka przerywa zadanie przy wyjściu). Po
-/// `Lagged` (zgubione najstarsze zdarzenia) pompa emituje bieżący stan z
-/// [`diktilo_core::api::Core::current_state`] — panel i `get_state` nie zostają nieaktualne.
-/// `mode` w `result` = [`GuiCore::default_mode`] (pamięć, odświeżana komendami trybów).
+/// Event loop: receives `Event` from the core, updates the state in [`GuiCore`], maps and passes
+/// to `sink` (in the shell: `emit` to the windows + show/hide the panel). Ends when the channel is
+/// closed (in practice `Core` holds the sender — the shell aborts the task on exit). After
+/// `Lagged` (the oldest events lost) the pump emits the current state from
+/// [`diktilo_core::api::Core::current_state`] — the panel and `get_state` do not go stale.
+/// `mode` in `result` = [`GuiCore::default_mode`] (memory, refreshed by mode commands).
 pub async fn pump<F>(gui: Arc<GuiCore>, mut rx: broadcast::Receiver<Event>, mut sink: F)
 where
     F: FnMut(GuiEvent) + Send,
@@ -124,8 +124,8 @@ where
         let ev = match ev {
             Ok(ev) => ev,
             Err(broadcast::error::RecvError::Lagged(n)) => {
-                // Zgubione zdarzenia mogły zawierać zmianę stanu — synchronizacja z
-                // autorytatywnym stanem rdzenia (F4, TASK-57), emitowanym jak zwykły `state`.
+                // Lost events may have contained a state change — synchronization with
+                // the core's authoritative state (F4, TASK-57), emitted like a regular `state`.
                 let state = gui.core().current_state();
                 tracing::warn!(
                     skipped = n,
@@ -140,7 +140,7 @@ where
             gui.set_state(*state);
             idle_at = hold_for(*state).map(|d| Instant::now() + d);
         }
-        // tryb domyślny z pamięci `GuiCore` (F7) — bez odczytu `tryby.toml` przy każdym wyniku
+        // default mode from `GuiCore` memory (F7) — without reading `tryby.toml` on every result
         let mode = match &ev {
             Event::Result { .. } => gui.default_mode(),
             _ => None,

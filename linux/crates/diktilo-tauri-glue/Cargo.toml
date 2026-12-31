@@ -2,6 +2,8 @@
 name = "diktilo-tauri-glue"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+repository.workspace = true
 description = "Warstwa komend i zdarzeń okna Tauri dla diktilo-core — bez zależności od Tauri/WebKit (TASK-55)"
 
 # Czysty Rust: tylko rdzeń + serde/tokio z workspace. Powłoka okna (src-tauri/, własny

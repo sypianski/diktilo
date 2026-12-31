@@ -1,16 +1,16 @@
-//! Globalny skrót push-to-talk — TASK-41.
+//! Global push-to-talk shortcut — TASK-41.
 //!
-//! - [`spec`]: parser `config.hotkey` → kody evdev + `preferred_trigger` portalu.
-//! - [`machine`]: czysta maszyna stanów (PTT/Toggle, powtórzenia, debounce, timeout).
-//! - [`label`]: etykieta skrótu dla UI zależna od backendu (pad → przyciski pada, TASK-65.3).
-//! - Backendy ([`HotkeyBackend`]): [`portal`] (`org.freedesktop.portal.GlobalShortcuts`,
-//!   zbus), [`evdev`] (surowe `/dev/input/event*`), [`pad`] (DualSense evdev + kontroler
-//!   Decka hidraw, tylko jawnie `hotkey_backend = "pad"`, TASK-49); [`MockHotkey`] do testów.
-//! - [`select_backend`]: wybór w runtime — portal, gdy jest sesja D-Bus i interfejs;
-//!   inaczej evdev; inaczej błąd z diagnostyką obu prób.
+//! - [`spec`]: parser of `config.hotkey` → evdev codes + the portal's `preferred_trigger`.
+//! - [`machine`]: pure state machine (PTT/Toggle, repeats, debounce, timeout).
+//! - [`label`]: shortcut label for the UI depending on the backend (gamepad → gamepad buttons, TASK-65.3).
+//! - Backends ([`HotkeyBackend`]): [`portal`] (`org.freedesktop.portal.GlobalShortcuts`,
+//!   zbus), [`evdev`] (raw `/dev/input/event*`), [`pad`] (DualSense evdev + Deck
+//!   controller hidraw, only explicitly `hotkey_backend = "pad"`, TASK-49); [`MockHotkey`] for tests.
+//! - [`select_backend`]: runtime selection — portal when there is a D-Bus session and the interface;
+//!   otherwise evdev; otherwise an error with diagnostics of both attempts.
 //!
-//! Użycie: `select_backend(pref, &spec).await?.start(spec).await?` → [`HotkeyStream`]
-//! (`recv().await`), a dalej `machine::run(rx, PttMachine::new(cfg), clock, actions_tx)`.
+//! Usage: `select_backend(pref, &spec).await?.start(spec).await?` → [`HotkeyStream`]
+//! (`recv().await`), then `machine::run(rx, PttMachine::new(cfg), clock, actions_tx)`.
 
 pub mod evdev;
 pub mod label;
@@ -34,26 +34,26 @@ pub use spec::{HotkeySpec, Modifiers};
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// Surowe zdarzenie skrótu z backendu (powtórzenia filtruje dopiero [`PttMachine`]).
+/// Raw shortcut event from the backend (repeats are filtered only by [`PttMachine`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HotkeyEvent {
     Pressed,
     Released,
-    /// Przełącz nagrywanie (start ↔ stop) niezależnie od `hotkey_mode` i bez udziału stanu klawisza.
-    /// Wysyła je pad dla kombinacji w trybie „przełącznik” (TASK-88, PC-006: View + ≡ na Decku), gdy
-    /// reszta skrótów zostaje na przytrzymaniu (tylko z `przyciski.json`: tryb `trzymaj`). Maszyna zna prawdziwy stan nagrania,
-    /// więc po timeoucie albo zatrzymaniu z zewnątrz kolejne `Tap` od razu startuje.
+    /// Toggle recording (start ↔ stop) regardless of `hotkey_mode` and without involving the key state.
+    /// Sent by the gamepad for combinations in "toggle" mode (TASK-88, PC-006: View + ≡ on the Deck), while
+    /// the remaining shortcuts stay on hold (only from `przyciski.json`: mode `trzymaj`, i.e. "hold"). The machine knows the true recording state,
+    /// so after a timeout or an external stop the next `Tap` starts immediately.
     Tap,
 }
 
-/// Źródło zdarzeń skrótu. `start` rejestruje skrót i zwraca strumień zdarzeń; backend
-/// (wątki, połączenie D-Bus) żyje tak długo jak [`HotkeyStream`].
+/// Source of shortcut events. `start` registers the shortcut and returns an event stream; the backend
+/// (threads, D-Bus connection) lives as long as the [`HotkeyStream`].
 pub trait HotkeyBackend: Send {
     fn name(&self) -> &'static str;
     fn start(self: Box<Self>, spec: HotkeySpec) -> BoxFuture<'static, Result<HotkeyStream>>;
 }
 
-/// Przerywa task backendu przy porzuceniu.
+/// Aborts the backend task when dropped.
 #[derive(Debug, Default)]
 pub struct TaskGuard(Option<JoinHandle<()>>);
 
@@ -65,7 +65,7 @@ impl Drop for TaskGuard {
     }
 }
 
-/// Strumień zdarzeń skrótu.
+/// Shortcut event stream.
 #[derive(Debug)]
 pub struct HotkeyStream {
     rx: mpsc::Receiver<HotkeyEvent>,
@@ -80,18 +80,18 @@ impl HotkeyStream {
         }
     }
 
-    /// `None` = backend się zakończył (np. odłączona klawiatura, zerwana szyna).
+    /// `None` = the backend has finished (e.g. keyboard disconnected, bus broken).
     pub async fn recv(&mut self) -> Option<HotkeyEvent> {
         self.rx.recv().await
     }
 
-    /// Kanał do [`machine::run`] + strażnik, którego trzeba trzymać przy życiu.
+    /// Channel to [`machine::run`] + a guard that must be kept alive.
     pub fn into_parts(self) -> (mpsc::Receiver<HotkeyEvent>, TaskGuard) {
         (self.rx, self.guard)
     }
 }
 
-/// Backend testowy: zdarzenia wstrzykiwane przez [`MockInjector`].
+/// Test backend: events injected through [`MockInjector`].
 pub struct MockHotkey {
     rx: mpsc::Receiver<HotkeyEvent>,
     registered: Arc<Mutex<Option<HotkeySpec>>>,
@@ -127,7 +127,7 @@ impl MockInjector {
     pub async fn release(&self) {
         self.send(HotkeyEvent::Released).await
     }
-    /// Skrót przekazany do `start` (sprawdzenie rejestracji).
+    /// Shortcut passed to `start` (registration check).
     pub fn registered(&self) -> Option<HotkeySpec> {
         self.registered.lock().unwrap().clone()
     }
@@ -155,7 +155,7 @@ impl HotkeyBackend for MockHotkey {
     }
 }
 
-/// Preferencja backendu (`config.hotkey_backend`).
+/// Backend preference (`config.hotkey_backend`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BackendPreference {
@@ -163,15 +163,15 @@ pub enum BackendPreference {
     Auto,
     Portal,
     Evdev,
-    /// Pad (DualSense / kontroler Decka) — tylko jawnie; `auto` go nie wybiera (TASK-49).
+    /// Gamepad (DualSense / Deck controller) — only explicitly; `auto` does not pick it (TASK-49).
     Pad,
 }
 
-/// Wybór backendu w runtime. `Auto`: portal → evdev; błąd zawiera powód porażki każdej próby.
+/// Runtime backend selection. `Auto`: portal → evdev; the error contains the failure reason of each attempt.
 ///
-/// Próba portalu obejmuje cały handshake (probe + CreateSession + BindShortcuts), nie samo
-/// sprawdzenie wersji interfejsu: portal, który nie przypisał skrótu (np. KDE bez app-id),
-/// jest „niedziałający” i w trybie `Auto` następuje spadek na evdev.
+/// The portal attempt covers the whole handshake (probe + CreateSession + BindShortcuts), not just
+/// checking the interface version: a portal that did not bind the shortcut (e.g. KDE without an app-id)
+/// is "non-working" and in `Auto` mode falls back to evdev.
 pub async fn select_backend(
     pref: BackendPreference,
     spec: &HotkeySpec,
@@ -179,8 +179,8 @@ pub async fn select_backend(
     select_backend_pad(pref, spec, pad::PadOptions::default()).await
 }
 
-/// Jak [`select_backend`], z ustawieniami pada z configu (`hotkey_mode`,
-/// `pad_buttons_file`) — tej wersji używa demon.
+/// Like [`select_backend`], with the gamepad settings from the config (`hotkey_mode`,
+/// `pad_buttons_file`) — this version is used by the daemon.
 pub async fn select_backend_for(
     cfg: &crate::config::Config,
     spec: &HotkeySpec,
@@ -218,7 +218,7 @@ async fn select_backend_pad(
     .await
 }
 
-/// Logika wyboru z wstrzykiwanymi próbami backendów (testowalna bez D-Bus i /dev/input).
+/// Selection logic with injected backend attempts (testable without D-Bus and /dev/input).
 pub async fn select_backend_with<PF, P, E>(
     pref: BackendPreference,
     portal: P,

@@ -1,6 +1,6 @@
-//! Backend evdev (TASK-41): parsowanie surowych `struct input_event`, wykrywanie
-//! klawiatur z `/proc/bus/input/devices`, dopasowanie modyfikatorów i backend
-//! end-to-end na pliku z syntetycznymi zdarzeniami (bez /dev/input).
+//! evdev backend (TASK-41): parsing raw `struct input_event`, detecting
+//! keyboards from `/proc/bus/input/devices`, modifier matching and the
+//! end-to-end backend on a file with synthetic events (without /dev/input).
 
 use diktilo_core::hotkey::evdev::{
     parse_proc_devices, EvdevBackend, InputDevice, InputEvent, KeyMatcher, EV_KEY, INPUT_EVENT_SIZE,
@@ -40,7 +40,7 @@ fn input_event_layout_64bit() {
 #[test]
 fn parse_raw_bytes_with_timestamp() {
     // timeval {sec=1700000000, usec=123456}, EV_KEY, KEY_F9, value=1
-    let half = INPUT_EVENT_SIZE / 2 - 4; // rozmiar long
+    let half = INPUT_EVENT_SIZE / 2 - 4; // size of long
     let mut b = Vec::new();
     match half {
         8 => {
@@ -107,7 +107,7 @@ fn proc_devices_selects_keyboards_with_target_key() {
             path: "/dev/input/event3".into(),
         }]
     );
-    // KEY_POWER (116) ma tylko przycisk zasilania (i klawiatura AT)
+        // KEY_POWER (116) has only the power button (and the AT keyboard)
     let power: Vec<_> = parse_proc_devices(PROC, 116)
         .into_iter()
         .map(|d| d.name)
@@ -121,9 +121,9 @@ fn matcher_plain_key_with_repeat() {
     let mut m = KeyMatcher::new(HotkeySpec::parse("F9").unwrap());
     assert_eq!(m.feed(syn()), None);
     assert_eq!(m.feed(key(KEY_F9, 1)), Some(HotkeyEvent::Pressed));
-    assert_eq!(m.feed(key(KEY_F9, 2)), Some(HotkeyEvent::Pressed)); // repeat → maszyna odfiltruje
+    assert_eq!(m.feed(key(KEY_F9, 2)), Some(HotkeyEvent::Pressed)); // repeat → the machine will filter it out
     assert_eq!(m.feed(key(KEY_F9, 0)), Some(HotkeyEvent::Released));
-    // repeat/release bez aktywacji są ignorowane
+        // repeat/release without activation are ignored
     assert_eq!(m.feed(key(KEY_F9, 2)), None);
     assert_eq!(m.feed(key(KEY_F9, 0)), None);
 }
@@ -136,9 +136,9 @@ fn matcher_requires_exact_modifiers() {
     m.feed(key(KEY_LEFTCTRL, 1));
     assert_eq!(m.feed(key(KEY_SPACE, 1)), None, "brak Alt");
     m.feed(key(KEY_SPACE, 0));
-    m.feed(key(KEY_RIGHTALT, 1)); // prawy Alt też jest Altem
+    m.feed(key(KEY_RIGHTALT, 1)); // the right Alt is also an Alt
     assert_eq!(m.feed(key(KEY_SPACE, 1)), Some(HotkeyEvent::Pressed));
-    // puszczenie modyfikatora w trakcie nie przerywa — liczy się klawisz główny
+        // releasing a modifier midway does not interrupt — the main key counts
     m.feed(key(KEY_LEFTCTRL, 0));
     assert_eq!(m.feed(key(KEY_SPACE, 0)), Some(HotkeyEvent::Released));
 
@@ -155,7 +155,7 @@ async fn backend_reads_synthetic_device_file() {
     let events = [
         key(KEY_LEFTCTRL, 1),
         syn(),
-        key(KEY_F9, 1), // Ctrl+F9 — ignorowane
+        key(KEY_F9, 1), // Ctrl+F9 — ignored
         key(KEY_F9, 0),
         key(KEY_LEFTCTRL, 0),
         InputEvent {

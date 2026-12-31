@@ -1,13 +1,21 @@
-//! Sygnały dźwiękowe (TASK-50): generowanie krótkich WAV i odtwarzanie przez podproces.
+//! Sound signals (TASK-50): ready-made short WAVs and playback through a subprocess.
 //!
-//! Na Steam Decku w trybie Gaming nie ma powiadomień pulpitu, więc stan demona sygnalizują
-//! melodie: dwa tony w górę = start nagrywania, w dół = koniec nagrywania (zaczyna się
-//! rozpoznawanie), krótki + wysoki = tekst gotowy, dwa niskie = błąd / cisza. Poprzednio (jak
-//! w kliencie Pythona, `make_beep()`) był pojedynczy sinus 0,12 s, który na uśpionym głośniku
-//! Bluetooth ginął; teraz każdy dźwięk zaczyna się ciszą [`LEAD_IN_MS`] i jest głośniejszy.
+//! On the Steam Deck in Gaming mode there are no desktop notifications, so the daemon state is signalled
+//! by quiet, short sounds: two rising tones = recording start, drop = recording end
+//! (recognition starts), tick = recording cancelled and text ready, drop
+//! (lower, longer) = error / silence, drop = limit approaching, marimba = stop due to the limit.
+//! The user picked the sounds in the Aspektilo series "diktilo-dzwieki" (1 XII 2026, "diktilo sounds") out of six
+//! families; the files live in `assets/sounds/` (source: `design/sounds/make_sounds.py`, description in
+//! `assets/sounds/README.md`) and are embedded in the binary. Previously these were loud, raw
+//! sine waves generated in code (`notes()`), each starting with silence [`LEAD_IN_MS`], because a sleeping
+//! Bluetooth speaker swallows the start of the first sound — that stayed: the lead-in is added by
+//! [`wav_bytes`] before the samples from the file.
 //!
-//! Odtwarzacz (`pw-play`, `paplay`, `aplay` — w tej kolejności) jest wykrywany w runtime.
-//! Podproces ma limit czasu i działa w osobnym wątku, więc pętla demona nigdy nie czeka.
+//! When Diktilo itself paused the music (`pause_media`), the silence alone signals recording —
+//! sounds from [`Sound::music_signals`] are then not played (see `notify.rs`, `media::MediaGate`).
+//!
+//! The player (`pw-play`, `paplay`, `aplay` — in that order) is detected at runtime.
+//! The subprocess has a timeout and runs in a separate thread, so the daemon loop never waits.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -15,121 +23,108 @@ use std::time::{Duration, Instant};
 
 use crate::spawn_util::spawn_retry;
 
-/// Dźwięk sygnalizujący zdarzenie.
+/// Sound signalling an event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Sound {
-    /// Początek nagrywania: dwa tony w górę.
+    /// Recording start: two rising tones.
     Start,
-    /// Koniec nagrywania (zaczyna się rozpoznawanie): dwa tony w dół.
+    /// Recording end (recognition starts): drop.
     Stop,
-    /// Tekst gotowy (wpisany albo w schowku): krótki ton i wysoki, dłuższy.
+    /// Recording cancelled from the window: tick.
+    Cancel,
+    /// Text ready (typed or on the clipboard): tick.
     Done,
-    /// Błąd / cisza: dwa niskie, przedzielone przerwą.
+    /// Error / silence: low, gentle drop.
     Error,
-    /// Zbliża się limit długości nagrania (TASK-70): trzy krótkie, wysokie piki.
+    /// Recording length limit approaching (TASK-70): drop.
     Warn,
-    /// Stop z powodu limitu (TASK-70): trzy tony w dół — inny niż zwykły stop.
+    /// Stop because of the limit (TASK-70): marimba — different from a normal stop.
     Limit,
 }
 
-/// Kawałek melodii: częstotliwość [Hz] (0 = cisza) i czas [ms].
-type Note = (u32, u32);
-
 impl Sound {
-    pub const ALL: [Sound; 6] = [
+    pub const ALL: [Sound; 7] = [
         Sound::Start,
         Sound::Stop,
+        Sound::Cancel,
         Sound::Done,
         Sound::Error,
         Sound::Warn,
         Sound::Limit,
     ];
 
-    /// Melodia dźwięku. Pierwsza pozycja to cisza [`LEAD_IN_MS`]: głośnik Bluetooth usypia
-    /// w bezczynności i połyka początek pierwszego dźwięku, więc krótki pik bywa niesłyszalny.
-    pub fn notes(self) -> Vec<Note> {
-        let body: &[Note] = match self {
-            Sound::Start => &[(660, 110), (880, 170)],
-            Sound::Stop => &[(880, 110), (587, 170)],
-            Sound::Done => &[(784, 80), (0, 40), (1047, 220)],
-            Sound::Error => &[(220, 200), (0, 90), (220, 200)],
-            Sound::Warn => &[(1175, 70), (0, 70), (1175, 70), (0, 70), (1175, 70)],
-            Sound::Limit => &[(880, 120), (659, 120), (440, 260)],
-        };
-        let mut notes = vec![(0, LEAD_IN_MS)];
-        notes.extend_from_slice(body);
-        notes
-    }
-
-    /// Częstotliwość pierwszego tonu (rośnie przy starcie, maleje przy stopie).
-    pub fn freq(self) -> u32 {
-        self.notes().iter().map(|n| n.0).find(|f| *f > 0).unwrap_or(0)
-    }
-
     pub fn file_name(self) -> &'static str {
         match self {
             Sound::Start => "start.wav",
             Sound::Stop => "stop.wav",
+            Sound::Cancel => "cancel.wav",
             Sound::Done => "gotowe.wav",
             Sound::Error => "blad.wav",
             Sound::Warn => "limit-blisko.wav",
             Sound::Limit => "limit.wav",
         }
     }
+
+    /// Raw WAV from `assets/sounds/` (PCM 16 bit mono, 44.1 kHz, no lead-in silence).
+    fn asset(self) -> &'static [u8] {
+        match self {
+            Sound::Start => include_bytes!("../../assets/sounds/start.wav"),
+            Sound::Stop => include_bytes!("../../assets/sounds/stop.wav"),
+            Sound::Cancel => include_bytes!("../../assets/sounds/cancel.wav"),
+            Sound::Done => include_bytes!("../../assets/sounds/gotowe.wav"),
+            Sound::Error => include_bytes!("../../assets/sounds/blad.wav"),
+            Sound::Warn => include_bytes!("../../assets/sounds/limit-blisko.wav"),
+            Sound::Limit => include_bytes!("../../assets/sounds/limit.wav"),
+        }
+    }
+
+    /// Whether the mere fact that Diktilo paused the music is enough as a signal, so the sound is skipped:
+    /// start, end, cancel and "ready" (the music goes quiet at start and comes back at the end of
+    /// recording). Error, limit warning and limit stop always play — the music does not
+    /// signal them.
+    pub fn music_signals(self) -> bool {
+        matches!(self, Sound::Start | Sound::Stop | Sound::Cancel | Sound::Done)
+    }
+
+    /// Sound samples from the file (without lead-in silence).
+    pub fn pcm(self) -> Vec<i16> {
+        let (rate, channels, pcm) = crate::audio::parse_wav(self.asset())
+            .unwrap_or_else(|e| panic!("osadzony dźwięk {}: {e}", self.file_name()));
+        assert!(
+            rate == SAMPLE_RATE && channels == 1,
+            "osadzony dźwięk {}: oczekiwano {SAMPLE_RATE} Hz mono, jest {rate} Hz / {channels} kan.",
+            self.file_name()
+        );
+        pcm
+    }
+
+    /// Length of the sound itself [ms], without lead-in silence.
+    pub fn duration_ms(self) -> u32 {
+        (self.pcm().len() as u64 * 1000 / SAMPLE_RATE as u64) as u32
+    }
 }
 
 pub const SAMPLE_RATE: u32 = 44_100;
-/// Cisza przed melodią [ms] — budzi uśpiony głośnik Bluetooth.
+/// Silence before the sound [ms] — wakes up the Bluetooth speaker.
 pub const LEAD_IN_MS: u32 = 200;
-/// Amplituda 16 bit: ok. połowy skali (poprzednio 9000 ≈ 27%).
-const AMPLITUDE: f64 = 16000.0;
-const FADE_SAMPLES: usize = 800;
 
-/// Generuje WAV (RIFF, PCM 16 bit, mono) z melodii dźwięku.
+/// WAV (RIFF, PCM 16 bit, mono) for the player: [`LEAD_IN_MS`] of silence + samples from the file.
 pub fn wav_bytes(sound: Sound) -> Vec<u8> {
-    let mut pcm: Vec<i16> = Vec::new();
-    for (freq, ms) in sound.notes() {
-        let n = (SAMPLE_RATE as u64 * ms as u64 / 1000) as usize;
-        for i in 0..n {
-            if freq == 0 {
-                pcm.push(0);
-                continue;
-            }
-            let fade = ((i + 1).min(n - i) as f64 / FADE_SAMPLES as f64).min(1.0);
-            let t = i as f64 / SAMPLE_RATE as f64;
-            let v = AMPLITUDE * (2.0 * std::f64::consts::PI * freq as f64 * t).sin() * fade;
-            pcm.push(v as i16);
-        }
-    }
-    let data_len = (pcm.len() * 2) as u32;
-    let mut w = Vec::with_capacity(44 + pcm.len() * 2);
-    w.extend_from_slice(b"RIFF");
-    w.extend_from_slice(&(36 + data_len).to_le_bytes());
-    w.extend_from_slice(b"WAVEfmt ");
-    w.extend_from_slice(&16u32.to_le_bytes());
-    w.extend_from_slice(&1u16.to_le_bytes()); // PCM
-    w.extend_from_slice(&1u16.to_le_bytes()); // mono
-    w.extend_from_slice(&SAMPLE_RATE.to_le_bytes());
-    w.extend_from_slice(&(SAMPLE_RATE * 2).to_le_bytes()); // byte rate
-    w.extend_from_slice(&2u16.to_le_bytes()); // block align
-    w.extend_from_slice(&16u16.to_le_bytes());
-    w.extend_from_slice(b"data");
-    w.extend_from_slice(&data_len.to_le_bytes());
-    for v in pcm {
-        w.extend_from_slice(&v.to_le_bytes());
-    }
-    w
+    let mut pcm = vec![0i16; (SAMPLE_RATE as u64 * LEAD_IN_MS as u64 / 1000) as usize];
+    pcm.extend(sound.pcm());
+    crate::audio::wav_bytes(&pcm, SAMPLE_RATE, 1)
 }
 
-/// Tworzy w `dir` (0700) brakujące pliki dźwięków (0600) i zwraca ich ścieżki.
-/// Istniejące pliki o właściwym rozmiarze zostają bez zmian.
+/// Creates the missing sound files (0600) in `dir` (0700) and returns their paths.
+/// Files with different content (e.g. after a sound change) are overwritten: size alone is not
+/// enough, because a new sound may be the same length as the old one.
 pub fn ensure_sounds(dir: &Path) -> std::io::Result<Vec<(Sound, PathBuf)>> {
     crate::paths::ensure_private_dir(dir)?;
     let mut out = Vec::new();
     for s in Sound::ALL {
         let p = dir.join(s.file_name());
         let wav = wav_bytes(s);
-        let ok = std::fs::metadata(&p).is_ok_and(|m| m.len() == wav.len() as u64);
+        let ok = std::fs::read(&p).is_ok_and(|b| b == wav);
         if !ok {
             crate::paths::write_atomic_private(&p, &wav)?;
         }
@@ -138,20 +133,20 @@ pub fn ensure_sounds(dir: &Path) -> std::io::Result<Vec<(Sound, PathBuf)>> {
     Ok(out)
 }
 
-/// Odtwarzacz WAV przez zewnętrzne narzędzie.
+/// WAV player through an external tool.
 #[derive(Debug, Clone)]
 pub struct Player {
     tool_dirs: Vec<PathBuf>,
     timeout: Duration,
 }
 
-/// Domyślny limit czasu odtwarzania jednego dźwięku.
+/// Default timeout for playing a single sound.
 pub const DEFAULT_PLAY_TIMEOUT: Duration = Duration::from_secs(5);
 
 const PLAYERS: [&str; 3] = ["pw-play", "paplay", "aplay"];
 
 impl Player {
-    /// Narzędzia z `PATH`.
+    /// Tools from `PATH`.
     pub fn from_env() -> Self {
         let raw = std::env::var_os("PATH").unwrap_or_default();
         Self::new(std::env::split_paths(&raw).collect())
@@ -169,14 +164,14 @@ impl Player {
         self
     }
 
-    /// Pierwszy dostępny odtwarzacz (`pw-play` > `paplay` > `aplay`).
+    /// First available player (`pw-play` > `paplay` > `aplay`).
     pub fn detect(&self) -> Option<PathBuf> {
         PLAYERS
             .iter()
             .find_map(|n| crate::paste::find_in_dirs(n, &self.tool_dirs))
     }
 
-    /// Argumenty odtwarzacza dla pliku (`aplay` dostaje `-q`).
+    /// Player arguments for a file (`aplay` gets `-q`).
     fn args(tool: &Path, file: &Path) -> Vec<std::ffi::OsString> {
         let mut a = Vec::new();
         if tool.file_name().is_some_and(|n| n == "aplay") {
@@ -186,8 +181,8 @@ impl Player {
         a
     }
 
-    /// Odtwarza plik w tle. `Err` tylko gdy brak odtwarzacza; sam proces jest pilnowany
-    /// w osobnym wątku (zabijany po limicie czasu, zawsze „zbierany”).
+    /// Plays the file in the background. `Err` only when there is no player; the process itself is supervised
+    /// in a separate thread (killed after the timeout, always "reaped").
     pub fn play(&self, file: &Path) -> Result<(), String> {
         let tool = self
             .detect()

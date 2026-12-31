@@ -1,46 +1,46 @@
-//! Słownik własnych nazw (TASK-59.9.1) — port idei `CustomVocabularyService` z macOS.
+//! Vocabulary of proper names (TASK-59.9.1) — a port of the idea of `CustomVocabularyService` from macOS.
 //!
-//! `vocabulary` to lista POPRAWNYCH zapisów nazw własnych (projekty, narzędzia, firmy), w
-//! odróżnieniu od `replacements` (para „błędny zapis → poprawka” stosowana mechanicznie po
-//! transkrypcji). Lista trafia w dwa miejsca:
+//! `vocabulary` is a list of CORRECT spellings of proper names (projects, tools, companies), as
+//! opposed to `replacements` (a "wrong spelling → correction" pair applied mechanically after
+//! transcription). The list goes to two places:
 //!
-//! * początek listy → pole `prompt` transkrypcji batch (speaches: `initial_prompt` Whispera;
-//!   limit ok. 224 tokenów, więc [`WHISPER_PROMPT_MAX_CHARS`]). Realtime speaches pola `prompt`
-//!   nie przyjmuje (`InputAudioTranscription` ma tylko `model` i `language`), więc tam nie idzie;
-//! * cała lista → prompt systemowy LLM ([`llm_section`]), żeby poprawiał fonetycznie bliskie
-//!   warianty na termin ze słownika.
+//! * the beginning of the list → the `prompt` field of batch transcription (speaches: Whisper's `initial_prompt`;
+//!   a limit of about 224 tokens, hence [`WHISPER_PROMPT_MAX_CHARS`]). Realtime speaches does not
+//!   accept a `prompt` field (`InputAudioTranscription` has only `model` and `language`), so it does not go there;
+//! * the whole list → the LLM system prompt ([`llm_section`]), so that it corrects phonetically close
+//!   variants to the term from the vocabulary.
 //!
-//! Stary klient Python (`diktilo.py`) trzymał ten sam rodzaj danych w `slownik.txt` (jeden termin
-//! na linię, `#` = komentarz). Config wskazuje taki plik jawnie (`vocabulary_file`, np.
-//! `~/.config/diktilo/slownik.txt`) — [`load_file`] go wczytuje, a [`merge`] scala z `vocabulary`
-//! bez duplikatów. Brak `vocabulary_file` = brak odczytów z dysku (testy nie dotykają `$HOME`).
+//! The old Python client (`diktilo.py`) kept the same kind of data in `slownik.txt` (one term
+//! per line, `#` = comment). The config points to such a file explicitly (`vocabulary_file`, e.g.
+//! `~/.config/diktilo/slownik.txt`) — [`load_file`] loads it and [`merge`] merges it with `vocabulary`
+//! without duplicates. No `vocabulary_file` = no reads from disk (tests do not touch `$HOME`).
 
 use std::path::Path;
 
-/// Limit liczby terminów (config i GUI).
+/// Limit on the number of terms (config and GUI).
 pub const MAX_VOCABULARY: usize = 2000;
-/// Limit długości jednego terminu [znaki].
+/// Length limit of a single term [characters].
 pub const MAX_VOCABULARY_TERM_CHARS: usize = 80;
-/// Budżet promptu Whispera [znaki]: ~224 tokenów przy polskich/ido nazwach z zapasem. Whisper
-/// obcina prompt od początku, więc lepiej oddać mniej terminów, ale całe.
+/// Whisper prompt budget [characters]: ~224 tokens with Polish/Ido names, with a margin. Whisper
+/// truncates the prompt from the beginning, so it is better to give fewer terms, but whole ones.
 pub const WHISPER_PROMPT_MAX_CHARS: usize = 400;
-/// Budżet sekcji w prompcie systemowym LLM [znaki].
+/// Section budget in the LLM system prompt [characters].
 pub const LLM_SECTION_MAX_CHARS: usize = 6000;
-/// Największy akceptowany plik słownika [bajty]. Ścieżka pochodzi z configu (`vocabulary_file`,
-/// edytowalna z GUI), więc czytamy tylko zwykły plik z limitem: FIFO zawiesiłoby demona na
-/// `open`, a `/dev/zero` zjadłoby pamięć (jak przy `przyciski.json`).
+/// Largest accepted vocabulary file [bytes]. The path comes from the config (`vocabulary_file`,
+/// editable from the GUI), so we read only a regular file with a limit: a FIFO would hang the daemon on
+/// `open`, and `/dev/zero` would eat memory (as with `przyciski.json`).
 pub const MAX_FILE_BYTES: u64 = 256 * 1024;
 
-/// Termin poprawny w słowniku: niepusty, ≤ [`MAX_VOCABULARY_TERM_CHARS`], bez znaków
-/// sterujących (psułyby strukturę promptu). Limit długości jest też obroną w głąb: przypadkowy
-/// plik (klucz, config) składa się z długich linii, które nie trafią do promptu jako „terminy”.
+/// A valid term in the vocabulary: non-empty, ≤ [`MAX_VOCABULARY_TERM_CHARS`], without control
+/// characters (they would break the prompt structure). The length limit is also defence in depth: an accidental
+/// file (a key, a config) consists of long lines, which will not get into the prompt as "terms".
 pub fn is_valid_term(term: &str) -> bool {
     !term.trim().is_empty()
         && term.chars().count() <= MAX_VOCABULARY_TERM_CHARS
         && !term.chars().any(char::is_control)
 }
 
-/// `slownik.txt` → terminy: jeden na linię, `#` zaczyna komentarz, puste linie pomijane.
+/// `slownik.txt` → terms: one per line, `#` starts a comment, empty lines skipped.
 pub fn parse_list(text: &str) -> Vec<String> {
     text.lines()
         .map(str::trim)
@@ -49,8 +49,8 @@ pub fn parse_list(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// Wczytuje plik słownika; brak pliku, nie-zwykły plik, rozmiar ponad [`MAX_FILE_BYTES`] albo
-/// błąd odczytu = pusta lista (słownik jest dodatkiem, nie może blokować dyktowania).
+/// Loads the vocabulary file; a missing file, a non-regular file, a size over [`MAX_FILE_BYTES`] or
+/// a read error = an empty list (the vocabulary is an extra, it must not block dictation).
 pub fn load_file(path: &Path) -> Vec<String> {
     use std::io::Read;
     match std::fs::metadata(path) {
@@ -76,8 +76,8 @@ pub fn load_file(path: &Path) -> Vec<String> {
     }
 }
 
-/// Scala listy z zachowaniem kolejności (pierwsza wygrywa); duplikaty bez względu na wielkość
-/// liter wypadają, a termin o niepoprawnej treści jest pomijany.
+/// Merges lists preserving order (the first wins); duplicates regardless of letter
+/// case are dropped, and a term with invalid content is skipped.
 pub fn merge(first: &[String], more: impl IntoIterator<Item = String>) -> Vec<String> {
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
@@ -90,7 +90,7 @@ pub fn merge(first: &[String], more: impl IntoIterator<Item = String>) -> Vec<St
     out
 }
 
-/// Początek listy w granicy znaków — tylko CAŁE terminy, kolejność jak w configu.
+/// The beginning of the list within the character limit — only WHOLE terms, in config order.
 fn take_within<'a>(terms: &'a [String], sep: &str, max_chars: usize) -> Vec<&'a str> {
     let mut used = 0usize;
     let mut out = Vec::new();
@@ -110,15 +110,15 @@ fn take_within<'a>(terms: &'a [String], sep: &str, max_chars: usize) -> Vec<&'a 
     out
 }
 
-/// Prompt transkrypcji (`initial_prompt` Whispera): „A, B, C.” z początku listy.
-/// `None` przy pustej liście — wtedy pole w ogóle nie jest wysyłane.
+/// Transcription prompt (Whisper's `initial_prompt`): "A, B, C." from the beginning of the list.
+/// `None` for an empty list — then the field is not sent at all.
 pub fn whisper_prompt(terms: &[String]) -> Option<String> {
     let head = take_within(terms, ", ", WHISPER_PROMPT_MAX_CHARS);
     (!head.is_empty()).then(|| format!("{}.", head.join(", ")))
 }
 
-/// Sekcja dopisywana do promptu systemowego LLM (po angielsku jak `DEFAULT_SYSTEM_PROMPT`,
-/// treść jak w `AIPrompts.swift`). `None` przy pustej liście — prompt zostaje bez zmian.
+/// A section appended to the LLM system prompt (in English like `DEFAULT_SYSTEM_PROMPT`,
+/// content as in `AIPrompts.swift`). `None` for an empty list — the prompt stays unchanged.
 pub fn llm_section(terms: &[String]) -> Option<String> {
     let head = take_within(terms, ", ", LLM_SECTION_MAX_CHARS);
     (!head.is_empty()).then(|| {
@@ -194,7 +194,7 @@ mod tests {
             p.len()
         );
         assert!(p.starts_with("termin000, termin001"));
-        // ostatni termin jest cały (nie ucięty w środku)
+                // the last term is whole (not cut in the middle)
         let last = p.trim_end_matches('.').rsplit(", ").next().unwrap();
         assert_eq!(last.len(), "termin000".len());
     }
@@ -215,7 +215,7 @@ mod tests {
         let f = dir.join("slownik.txt");
         std::fs::write(&f, "# c\nFable\nHaiku\n").unwrap();
         assert_eq!(load_file(&f), v(&["Fable", "Haiku"]));
-        // katalog zamiast pliku i plik ponad limitem nie blokują ani nie dają terminów
+                // a directory instead of a file and a file over the limit neither block nor yield terms
         assert!(load_file(&dir).is_empty());
         let big = dir.join("duzy.txt");
         std::fs::write(&big, "x\n".repeat(MAX_FILE_BYTES as usize)).unwrap();

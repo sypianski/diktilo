@@ -1,11 +1,11 @@
-//! Drobne narzędzia bez zewnętrznych crate'ów (TASK-47): czas RFC 3339, identyfikatory
-//! w stylu ULID, zwijanie znaków diakrytycznych do wyszukiwania, slug.
+//! Small utilities without external crates (TASK-47): RFC 3339 time, ULID-style
+//! identifiers, folding diacritics for search, slug.
 
 use std::hash::{BuildHasher, Hasher};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Data i czas „cywilny” (bez strefy — strefę wybiera wywołujący przez przesunięcie).
+/// "Civil" date and time (no zone — the caller picks the zone via an offset).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Civil {
     pub year: i64,
@@ -18,7 +18,7 @@ pub struct Civil {
 }
 
 impl Civil {
-    /// Rozkład chwili `t` przesuniętej o `offset_secs` (0 = UTC).
+    /// Breakdown of moment `t` shifted by `offset_secs` (0 = UTC).
     pub fn from_system_time(t: SystemTime, offset_secs: i64) -> Self {
         let (secs, millis) = match t.duration_since(UNIX_EPOCH) {
             Ok(d) => (d.as_secs() as i64, d.subsec_millis()),
@@ -27,7 +27,7 @@ impl Civil {
         Self::from_unix(secs + offset_secs, millis)
     }
 
-    /// Rozkład sekund od epoki (algorytm `civil_from_days`, H. Hinnant).
+    /// Breakdown of seconds since the epoch (the `civil_from_days` algorithm, H. Hinnant).
     pub fn from_unix(secs: i64, millis: u32) -> Self {
         let days = secs.div_euclid(86_400);
         let sod = secs.rem_euclid(86_400);
@@ -56,13 +56,13 @@ impl Civil {
         format!("{:04}-{:02}-{:02}", self.year, self.month, self.day)
     }
 
-    /// `14-05-09` (dwukropki niebezpieczne w nazwach plików na niektórych systemach).
+    /// `14-05-09` (colons are unsafe in file names on some systems).
     pub fn time_for_filename(&self) -> String {
         format!("{:02}-{:02}-{:02}", self.hour, self.minute, self.second)
     }
 }
 
-/// Chwila `t` jako RFC 3339 w UTC z milisekundami: `2026-10-07T12:34:56.789Z`.
+/// Moment `t` as RFC 3339 in UTC with milliseconds: `2026-10-07T12:34:56.789Z`.
 pub fn rfc3339_utc(t: SystemTime) -> String {
     let c = Civil::from_system_time(t, 0);
     format!(
@@ -87,7 +87,7 @@ fn random80() -> u128 {
         .unwrap_or_default();
     let mut words = [0u64; 2];
     for (i, w) in words.iter_mut().enumerate() {
-        // RandomState ma losowe klucze (ziarno z systemu) — wystarczy na unikalność id
+        // RandomState has random keys (a seed from the system) — enough for id uniqueness
         let mut h = std::collections::hash_map::RandomState::new().build_hasher();
         h.write_u128(nanos);
         h.write_u32(std::process::id());
@@ -97,8 +97,8 @@ fn random80() -> u128 {
     ((u128::from(words[0]) << 64) | u128::from(words[1])) & RAND_MASK
 }
 
-/// Nowy identyfikator w stylu ULID: 26 znaków base32 Crockforda, 48 bitów czasu [ms] +
-/// 80 bitów losowych; w obrębie procesu ściśle rosnący (sortowanie = kolejność utworzenia).
+/// New ULID-style identifier: 26 Crockford base32 characters, 48 bits of time [ms] +
+/// 80 random bits; strictly increasing within a process (sorting = creation order).
 pub fn new_id() -> String {
     let ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -108,7 +108,7 @@ pub fn new_id() -> String {
     let (ms, rand) = {
         let mut last = LAST_ID.lock().unwrap_or_else(|e| e.into_inner());
         let next = if ms <= last.0 {
-            // ta sama (albo cofnięta) milisekunda — zwiększ część losową
+            // the same (or rolled-back) millisecond — increase the random part
             (last.0, (last.1 + 1) & RAND_MASK)
         } else {
             (ms, random80())
@@ -123,8 +123,8 @@ pub fn new_id() -> String {
         .collect()
 }
 
-/// Małe litery bez znaków diakrytycznych (polskie, esperanckie, typowe zachodnie):
-/// „Zażółć Gęślą” → „zazolc gesla”. Do wyszukiwania bez rozróżniania wielkości liter.
+/// Lowercase without diacritics (Polish, Esperanto, typical Western):
+/// "Zażółć Gęślą" → "zazolc gesla". For case-insensitive search.
 pub fn fold(s: &str) -> String {
     s.chars()
         .flat_map(char::to_lowercase)
@@ -151,8 +151,8 @@ pub fn fold(s: &str) -> String {
         .collect()
 }
 
-/// Slug do nazw plików: pierwsze słowa tekstu, ASCII, małe litery, łączniki, ≤ `max` znaków.
-/// Pusty tekst → `"notatka"`.
+/// Slug for file names: the first words of the text, ASCII, lowercase, hyphens, ≤ `max` characters.
+/// Empty text → `"notatka"`.
 pub fn slug(text: &str, max: usize) -> String {
     let mut out = String::new();
     for word in fold(text).split(|c: char| !c.is_ascii_alphanumeric()) {
@@ -189,10 +189,10 @@ mod tests {
         // 2026-10-07T12:34:56.789Z = 1791376496 s
         let t = UNIX_EPOCH + Duration::from_millis(1_791_376_496_789);
         assert_eq!(rfc3339_utc(t), "2026-10-07T12:34:56.789Z");
-        // rok przestępny: 2024-02-29
+        // leap year: 2024-02-29
         let c = Civil::from_unix(1_709_164_800, 0);
         assert_eq!((c.year, c.month, c.day), (2024, 2, 29));
-        // przesunięcie strefy przez północ
+        // time zone shift across midnight
         let c = Civil::from_unix(1_791_331_200 - 1, 0); // 2026-10-06T23:59:59Z
         assert_eq!(c.date(), "2026-10-06");
         assert_eq!(c.time_for_filename(), "23-59-59");

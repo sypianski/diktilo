@@ -6,7 +6,7 @@
 # Budowanie x86_64 dla Decka: ../scripts/build-tauri-x86_64.sh (../docs/budowanie-tauri.md).
 [package]
 name = "diktilo-okno"
-version = "0.2.50"
+version = "0.2.57"
 edition = "2021"
 publish = false
 

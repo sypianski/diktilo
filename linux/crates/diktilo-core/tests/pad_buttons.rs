@@ -1,5 +1,5 @@
-//! TASK-49 AC2: `przyciski.json` w formacie starego klienta z Decka i dopasowanie
-//! kombinacji per aplikacja (klasa okna z fokusem).
+//! TASK-49 AC2: `przyciski.json` in the format of the old Deck client and matching of the
+//! combination per app (class of the focused window).
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -25,12 +25,12 @@ fn tmp(name: &str) -> PathBuf {
 const EXAMPLE: &str = r#"{"domyslnie": ["BTN_THUMBL","BTN_THUMBR"],
   "aplikacje": {"konsole": ["BTN_NORTH"], "vivaldi-stable": ["BTN_SELECT","BTN_START"]}}"#;
 
-/// Jak `EXAMPLE`, ale z przytrzymaniem wszędzie (testy mechaniki „przytrzymaj i mów”).
+/// Like `EXAMPLE`, but with a hold everywhere (tests of the "hold and speak" mechanics).
 const EXAMPLE_HOLD: &str = r#"{"domyslnie": ["BTN_THUMBL","BTN_THUMBR"],
   "aplikacje": {"konsole": ["BTN_NORTH"], "vivaldi-stable": ["BTN_SELECT","BTN_START"]},
   "tryb": {"domyslnie": "trzymaj"}}"#;
 
-/// PC-020 (wcześniej TASK-88, PC-006): wbudowane domyślne — Deck stuknięcie View, zwykły pad Select + Start.
+/// PC-020 (earlier TASK-88, PC-006): built-in defaults — Deck View tap, plain gamepad Select + Start.
 #[test]
 fn builtin_defaults_are_the_deck_layout() {
     let m = ButtonMap::default();
@@ -41,7 +41,7 @@ fn builtin_defaults_are_the_deck_layout() {
     assert_eq!(m.tap_button(None, PadKind::Deck), Some(c("BTN_SELECT")));
     assert_eq!(m.tap_button(None, PadKind::Pad), None);
     assert_eq!(m.tap_button(Some("mpv"), PadKind::Deck), None, "mpv: komentarz głosowy robi Lua");
-    // od 0.2.48 Konsole i Herdr nie mają wyjątku: dyktują na View + ≡ jak reszta, L2 jest wolne
+    // since 0.2.48 Konsole and Herdr have no exception: they dictate on View + ≡ like the rest, L2 is free
     assert!(!m.apps.contains_key("konsole"));
     assert!(!m.apps.contains_key("herdr-app"));
     assert!(m.apps["mpv"].is_empty(), "mpv: komentarz głosowy robi Lua");
@@ -63,11 +63,11 @@ fn mode_section_overrides_and_bad_values_are_skipped() {
     assert_eq!(m.mode_for(Some("vivaldi-stable")), Some(PadMode::Toggle));
     assert_eq!(m.mode_for(Some("konsole")), Some(PadMode::Toggle));
     assert_eq!(m.mode_for(Some("x")), Some(PadMode::Hold), "nieznana wartość pominięta");
-    // plik bez sekcji `tryb` zostawia wbudowane tryby
+    // a file without a `tryb` section keeps the built-in modes
     let plain = ButtonMap::from_json(r#"{"domyslnie": ["BTN_NORTH"]}"#).unwrap();
     assert_eq!(plain.mode_for(None), Some(PadMode::Toggle));
     assert_eq!(plain.mode_for(Some("konsole")), Some(PadMode::Toggle));
-    // zły typ sekcji = zły plik (wbudowane + ostrzeżenie, jak inne błędy formatu)
+    // a wrong section type = a bad file (built-ins + a warning, like other format errors)
     assert!(ButtonMap::from_json(r#"{"tryb": {"domyslnie": 5}}"#).is_err());
 }
 
@@ -77,7 +77,7 @@ fn parses_existing_format() {
     assert_eq!(m.default, set(&["BTN_THUMBL", "BTN_THUMBR"]));
     assert_eq!(m.apps["konsole"], set(&["BTN_NORTH"]));
     assert_eq!(m.apps["vivaldi-stable"], set(&["BTN_SELECT", "BTN_START"]));
-    // wbudowane wpisy, których plik nie nadpisuje, zostają (jak dict.update w Pythonie)
+    // built-in entries that the file does not override stay (like dict.update in Python)
     assert!(m.apps["mpv"].is_empty());
 }
 
@@ -85,21 +85,21 @@ fn parses_existing_format() {
 fn per_app_matching() {
     let m = ButtonMap::from_json(EXAMPLE).unwrap();
     let both = set(&["BTN_THUMBL", "BTN_THUMBR"]);
-    // domyślna kombinacja w nieznanej aplikacji i bez fokusu
+    // default combination in an unknown app and with no focus
     assert!(m.closes(c("BTN_THUMBR"), &both, Some("steam")));
     assert!(m.closes(c("BTN_THUMBR"), &both, None));
     assert!(!m.closes(c("BTN_THUMBL"), &set(&["BTN_THUMBL"]), None));
-    // Konsole: △ samo, L3+R3 tam nie działa
+    // Konsole: △ alone, L3+R3 does not work there
     assert!(m.closes(c("BTN_NORTH"), &set(&["BTN_NORTH"]), Some("konsole")));
     assert!(!m.closes(c("BTN_THUMBR"), &both, Some("konsole")));
-    // Vivaldi: View+Menu; klasa porównywana bez względu na wielkość liter
+    // Vivaldi: View+Menu; class compared case-insensitively
     let vm = set(&["BTN_SELECT", "BTN_START"]);
     assert!(m.closes(c("BTN_START"), &vm, Some("Vivaldi-Stable")));
-    // dodatkowy przycisk trzymany obok kombinacji nie przeszkadza (podzbiór)
+    // an extra button held beside the combination does not interfere (subset)
     let mut more = vm.clone();
     more.insert(c("BTN_SOUTH"));
     assert!(m.closes(c("BTN_SELECT"), &more, Some("vivaldi-stable")));
-    // wciśnięcie spoza kombinacji jej nie domyka, nawet gdy reszta jest trzymana
+    // a press from outside the combination does not close it, even when the rest is held
     assert!(!m.closes(c("BTN_SOUTH"), &more, Some("vivaldi-stable")));
 }
 
@@ -110,10 +110,10 @@ fn empty_list_disables_pad_in_app() {
     assert!(!m.closes(c("BTN_THUMBR"), &both, Some("mpv")));
     assert!(!m.closes(c("BTN_THUMBR"), &both, Some("retroarch")));
     assert!(m.closes(c("BTN_THUMBR"), &both, Some("dolphin")));
-    // pusta lista domyślna = pad wyłączony wszędzie poza wpisami aplikacji
+    // empty default list = gamepad disabled everywhere except app entries
     let off = ButtonMap::from_json(r#"{"domyslnie": []}"#).unwrap();
     assert!(!off.closes(c("BTN_THUMBR"), &both, None));
-    // wbudowane wpisy aplikacji niczego nie włączają: Konsole nie ma wyjątku (od 0.2.48)
+    // built-in app entries enable nothing: Konsole has no exception (since 0.2.48)
     assert!(!off.closes(c("BTN_TL2"), &set(&["BTN_TL2"]), Some("konsole")));
     assert!(!off.closes(c("BTN_START"), &set(&["BTN_SELECT", "BTN_START"]), Some("konsole")));
 }
@@ -184,14 +184,14 @@ fn hold_mode_starts_on_combo_and_stops_on_release_of_any_combo_button() {
     let map = ButtonMap::from_json(EXAMPLE_HOLD).unwrap();
     let mut m = PadMatcher::new(map, HotkeyMode::PushToTalk).with_hold(true);
     let (l, r) = (c("BTN_THUMBL"), c("BTN_THUMBR"));
-    // L3 samo nie zamyka kombinacji
+    // L3 alone does not close the combination
     assert!(m.on_press(l, &set(&["BTN_THUMBL"]), || None).is_empty());
-    // R3 zamyka → start
+    // R3 closes → start
     let down = set(&["BTN_THUMBL", "BTN_THUMBR"]);
     assert_eq!(m.on_press(r, &down, || None), vec![HotkeyEvent::Pressed]);
-    // puszczenie obcego przycisku nie kończy
+    // releasing a foreign button does not end it
     assert!(m.on_release(c("BTN_SOUTH")).is_empty());
-    // puszczenie którego z przycisków kombinacji → stop, tylko raz
+    // releasing any of the combination's buttons → stop, only once
     assert_eq!(m.on_release(r), vec![HotkeyEvent::Released]);
     assert!(m.on_release(l).is_empty());
 }
@@ -217,8 +217,8 @@ fn hold_flag_does_not_change_toggle_mode() {
 
 #[test]
 fn held_r2_blocks_dictation_but_not_a_combo_that_contains_r2() {
-    // Skrót fidbeku to L2+R2+View+Menu; View+Menu (dyktowanie) i L2 ustawione w przyciski.json (tu: Konsole) domknięte
-    // przy trzymanym R2 należą do fidbeku.
+    // The feedback shortcut is L2+R2+View+Menu; View+Menu (dictation) and L2 set in przyciski.json (here: Konsole) closed
+    // while R2 is held belong to feedback.
     let m = ButtonMap::from_json(r#"{"domyslnie": ["BTN_SELECT","BTN_START"], "aplikacje": {"konsole": ["BTN_TL2"], "gra": ["BTN_TR2"]}}"#).unwrap();
     let vm = set(&["BTN_SELECT", "BTN_START"]);
     assert!(m.closes(c("BTN_START"), &vm, None), "bez R2 dyktowanie działa");
@@ -227,13 +227,13 @@ fn held_r2_blocks_dictation_but_not_a_combo_that_contains_r2() {
     assert!(!m.closes(c("BTN_START"), &with_r2, None), "z trzymanym R2 dyktowanie milczy");
     assert!(!m.closes(c("BTN_SELECT"), &with_r2, None));
     assert!(!m.closes(c("BTN_TL2"), &set(&["BTN_TR2", "BTN_TL2"]), Some("konsole")), "R2 przed L2 w Konsole też");
-    // zestaw zawierający samo R2 nadal działa
+    // a set containing R2 alone still works
     assert!(m.closes(c("BTN_TR2"), &set(&["BTN_TR2"]), Some("gra")));
 }
 
-// ── TASK-88 (PC-006): przełącznik View + ≡ (także w Konsole i Herdr), okno akordu ──
-// Od PC-020 to zachowanie zwykłego pada (Select + Start; `on_press_at` = `PadKind::Pad`) i starego pliku z View + ≡;
-// Deck dyktuje stuknięciem View (sekcja PC-020 niżej).
+// ── TASK-88 (PC-006): the View + ≡ toggle (also in Konsole and Herdr), the chord window ──
+// Since PC-020 this is the behaviour of a plain gamepad (Select + Start; `on_press_at` = `PadKind::Pad`) and of an old file with View + ≡;
+// the Deck dictates with a View tap (the PC-020 section below).
 
 fn pad_matcher() -> PadMatcher {
     PadMatcher::new(ButtonMap::default(), HotkeyMode::PushToTalk).with_hold(true)
@@ -249,7 +249,7 @@ fn view_menu_is_a_toggle_and_release_does_nothing() {
     assert_eq!(m.on_press_at(menu, &vm, t0 + Duration::from_millis(40), || None), vec![HotkeyEvent::Tap]);
     assert!(m.on_release(menu).is_empty(), "puszczenie nie kończy (przełącznik)");
     assert!(m.on_release(v).is_empty());
-    // drugie naciśnięcie = drugi Tap (maszyna skrótu kończy nim nagranie)
+    // second press = a second Tap (the shortcut machine ends the recording with it)
     let t1 = t0 + Duration::from_secs(3);
     assert!(m.on_press_at(menu, &set(&["BTN_START"]), t1, || None).is_empty());
     assert_eq!(m.on_press_at(v, &vm, t1 + Duration::from_millis(10), || None), vec![HotkeyEvent::Tap]);
@@ -257,13 +257,13 @@ fn view_menu_is_a_toggle_and_release_does_nothing() {
 
 #[test]
 fn both_buttons_in_one_report_toggle_once() {
-    // hidraw: View i ≡ w jednym raporcie = dwa wciśnięcia, każde z pełnym stanem
+    // hidraw: View and ≡ in one report = two presses, each with the full state
     let mut m = pad_matcher();
     let t0 = Instant::now();
     let vm = set(&["BTN_SELECT", "BTN_START"]);
     assert_eq!(m.on_press_at(c("BTN_SELECT"), &vm, t0, || None), vec![HotkeyEvent::Tap]);
     assert!(m.on_press_at(c("BTN_START"), &vm, t0, || None).is_empty(), "jeden Tap na naciśnięcie");
-    // puszczenie bez on_release (np. sonda) widać po stanie — następne naciśnięcie znów przełącza
+    // a release without on_release (e.g. a probe) is visible from the state — the next press toggles again
     assert!(m.on_press_at(c("BTN_SELECT"), &set(&["BTN_SELECT"]), t0 + Duration::from_secs(1), || None).is_empty());
     assert_eq!(
         m.on_press_at(c("BTN_START"), &vm, t0 + Duration::from_millis(1050), || None),
@@ -273,8 +273,8 @@ fn both_buttons_in_one_report_toggle_once() {
 
 #[test]
 fn held_menu_for_cheat_sheet_then_view_does_not_dictate() {
-    // przytrzymane ≡ (> 400 ms) otwiera ściągawkę w aplikacji (F1 z układu Steam Input);
-    // View dociśnięte później nie może zaczynać dyktowania
+    // a held ≡ (> 400 ms) opens the cheat sheet in the app (F1 from the Steam Input layout);
+    // a View pressed later must not start dictation
     let mut m = pad_matcher();
     let t0 = Instant::now();
     assert!(m.on_press_at(c("BTN_START"), &set(&["BTN_START"]), t0, || None).is_empty());
@@ -285,7 +285,7 @@ fn held_menu_for_cheat_sheet_then_view_does_not_dictate() {
     assert!(m
         .on_press_at(c("BTN_SELECT"), &set(&["BTN_SELECT", "BTN_START"]), t0 + Duration::from_millis(500), || None)
         .is_empty());
-    // granica okna jeszcze się liczy
+    // the window boundary still counts
     let mut m = pad_matcher();
     assert!(m.on_press_at(c("BTN_START"), &set(&["BTN_START"]), t0, || None).is_empty());
     assert_eq!(
@@ -296,7 +296,7 @@ fn held_menu_for_cheat_sheet_then_view_does_not_dictate() {
 
 #[test]
 fn menu_and_view_pressed_one_after_another_do_not_combine() {
-    // ≡ puszczone, potem View (po kolei, nie naraz): kombinacja się nie domyka
+    // ≡ released, then View (one after another, not together): the combination does not close
     let mut m = pad_matcher();
     let t0 = Instant::now();
     assert!(m.on_press_at(c("BTN_START"), &set(&["BTN_START"]), t0, || None).is_empty());
@@ -304,7 +304,7 @@ fn menu_and_view_pressed_one_after_another_do_not_combine() {
     assert!(m
         .on_press_at(c("BTN_SELECT"), &set(&["BTN_SELECT"]), t0 + Duration::from_millis(160), || None)
         .is_empty());
-    // samo ≡ (ściągawka) nigdy nie dyktuje
+    // ≡ alone (cheat sheet) never dictates
     assert!(m.on_press_at(c("BTN_START"), &set(&["BTN_START"]), t0 + Duration::from_secs(2), || None).is_empty());
 }
 
@@ -314,7 +314,7 @@ fn konsole_and_herdr_dictate_on_view_menu_l2_is_free_and_mpv_stays_off() {
     let l2 = c("BTN_TL2");
     let t0 = Instant::now();
     let vm = set(&["BTN_SELECT", "BTN_START"]);
-    // View + ≡ w Konsole i Herdr: jedno naciśnięcie = jedno przełączenie (Tap), puszczenie nic nie robi
+    // View + ≡ in Konsole and Herdr: one press = one toggle (Tap), a release does nothing
     for (i, class) in ["konsole", "herdr-app"].into_iter().enumerate() {
         let t = t0 + Duration::from_secs(5 * i as u64);
         assert!(m.on_press_at(c("BTN_SELECT"), &set(&["BTN_SELECT"]), t, || Some(class.into())).is_empty(), "{class}");
@@ -326,12 +326,12 @@ fn konsole_and_herdr_dictate_on_view_menu_l2_is_free_and_mpv_stays_off() {
         assert!(m.on_release(c("BTN_START")).is_empty());
         assert!(m.on_release(c("BTN_SELECT")).is_empty());
     }
-    // L2 jest wolne wszędzie (od 0.2.48 nie dyktuje już w Konsole ani Herdr)
+    // L2 is free everywhere (since 0.2.48 it no longer dictates in Konsole or Herdr)
     for class in ["konsole", "herdr-app", "vivaldi-stable"] {
         assert!(m.on_press_at(l2, &set(&["BTN_TL2"]), t0, || Some(class.into())).is_empty(), "L2 w {class}");
         assert!(m.on_release(l2).is_empty());
     }
-    // w mpv i oknie Diktilo View + ≡ nie dyktuje
+    // in mpv and the Diktilo window View + ≡ does not dictate
     for class in ["mpv", "diktilo-okno"] {
         assert!(m.on_press_at(c("BTN_START"), &vm, t0, || Some(class.into())).is_empty(), "{class}");
         m.on_release(c("BTN_START"));
@@ -340,7 +340,7 @@ fn konsole_and_herdr_dictate_on_view_menu_l2_is_free_and_mpv_stays_off() {
 
 #[test]
 fn global_toggle_mode_keeps_old_tap_events() {
-    // hotkey_mode = "toggle": każda kombinacja (także w Konsole) = Pressed+Released, jak przed TASK-88
+    // hotkey_mode = "toggle": every combination (also in Konsole) = Pressed+Released, as before TASK-88
     let mut m = PadMatcher::new(ButtonMap::default(), HotkeyMode::Toggle).with_hold(true);
     let tap = vec![HotkeyEvent::Pressed, HotkeyEvent::Released];
     assert_eq!(m.on_press(c("BTN_START"), &set(&["BTN_SELECT", "BTN_START"]), || Some("konsole".into())), tap);
@@ -350,7 +350,7 @@ fn global_toggle_mode_keeps_old_tap_events() {
 
 #[test]
 fn l4_r4_are_not_dictation() {
-    // L4/R4 to przełączanie aplikacji (saltilo) i fidbek (L4 + R4) — nie dyktowanie
+    // L4/R4 are app switching (saltilo) and feedback (L4 + R4) — not dictation
     let mut m = pad_matcher();
     let t0 = Instant::now();
     for (code, down) in [("DECK_L4", &["DECK_L4"][..]), ("DECK_R4", &["DECK_L4", "DECK_R4"][..])] {
@@ -361,19 +361,19 @@ fn l4_r4_are_not_dictation() {
     }
 }
 
-// ── PC-020: stuknięcie View na Decku ──
+// ── PC-020: View tap on the Deck ──
 
 fn deck() -> PadMatcher {
     PadMatcher::new(ButtonMap::default(), HotkeyMode::PushToTalk).with_hold(true)
 }
 
-/// Wciśnięcie z kontrolera Decka.
+/// A press from the Deck controller.
 fn dp(m: &mut PadMatcher, name: &str, down: &[&str], t: Instant, class: Option<&str>) -> Vec<HotkeyEvent> {
     let class = class.map(str::to_owned);
     m.on_press_from(PadKind::Deck, c(name), &set(down), t, || class)
 }
 
-/// Puszczenie na kontrolerze Decka.
+/// A release on the Deck controller.
 fn dr(m: &mut PadMatcher, name: &str, t: Instant) -> Vec<HotkeyEvent> {
     m.on_release_at(c(name), t, PadKind::Deck)
 }
@@ -388,24 +388,24 @@ fn view_tap_toggles_on_release() {
     let t0 = Instant::now();
     assert!(dp(&mut m, "BTN_SELECT", &["BTN_SELECT"], t0, None).is_empty(), "wciśnięcie jeszcze nic");
     assert_eq!(dr(&mut m, "BTN_SELECT", t0 + ms(120)), vec![HotkeyEvent::Tap], "puszczenie = przełącz");
-    // drugie stuknięcie = drugi Tap (maszyna skrótu kończy nim nagranie)
+    // second tap = a second Tap (the shortcut machine ends the recording with it)
     let t1 = t0 + Duration::from_secs(4);
     assert!(dp(&mut m, "BTN_SELECT", &["BTN_SELECT"], t1, None).is_empty());
     assert_eq!(dr(&mut m, "BTN_SELECT", t1 + ms(60)), vec![HotkeyEvent::Tap]);
-    // puszczenie bez wciśnięcia nic nie robi
+    // a release without a press does nothing
     assert!(dr(&mut m, "BTN_SELECT", t1 + ms(200)).is_empty());
 }
 
 #[test]
 fn held_view_is_the_cheat_sheet_not_dictation() {
-    // przytrzymane View (≥ 0,4 s) to ściągawka z układu Steam Input (PC-016)
+    // a held View (≥ 0.4 s) is the cheat sheet from the Steam Input layout (PC-016)
     let mut m = deck();
     let t0 = Instant::now();
     assert!(dp(&mut m, "BTN_SELECT", &["BTN_SELECT"], t0, None).is_empty());
     assert!(dr(&mut m, "BTN_SELECT", t0 + TAP_MAX).is_empty(), "dokładnie próg = przytrzymanie");
     assert!(dp(&mut m, "BTN_SELECT", &["BTN_SELECT"], t0 + ms(1000), None).is_empty());
     assert!(dr(&mut m, "BTN_SELECT", t0 + ms(3000)).is_empty());
-    // tuż poniżej progu jeszcze stuknięcie
+    // just below the threshold it is still a tap
     let t1 = t0 + Duration::from_secs(5);
     assert!(dp(&mut m, "BTN_SELECT", &["BTN_SELECT"], t1, None).is_empty());
     assert_eq!(dr(&mut m, "BTN_SELECT", t1 + TAP_MAX - ms(1)), vec![HotkeyEvent::Tap]);
@@ -416,7 +416,7 @@ fn view_menu_chord_does_nothing_in_either_order() {
     let mut m = deck();
     let t0 = Instant::now();
     let vm = ["BTN_SELECT", "BTN_START"];
-    // View, potem ≡; puszczenie w obu kolejnościach
+    // View, then ≡; release in both orders
     for (i, first_release) in ["BTN_START", "BTN_SELECT"].into_iter().enumerate() {
         let t = t0 + Duration::from_secs(i as u64);
         assert!(dp(&mut m, "BTN_SELECT", &["BTN_SELECT"], t, None).is_empty());
@@ -425,23 +425,23 @@ fn view_menu_chord_does_nothing_in_either_order() {
         assert!(dr(&mut m, first_release, t + ms(80)).is_empty());
         assert!(dr(&mut m, other, t + ms(100)).is_empty(), "View puszczone po akordzie to nie stuknięcie");
     }
-    // ≡ najpierw, potem View
+    // ≡ first, then View
     let t = t0 + Duration::from_secs(5);
     assert!(dp(&mut m, "BTN_START", &["BTN_START"], t, None).is_empty());
     assert!(dp(&mut m, "BTN_SELECT", &vm, t + ms(30), None).is_empty());
     assert!(dr(&mut m, "BTN_SELECT", t + ms(90)).is_empty());
     assert!(dr(&mut m, "BTN_START", t + ms(120)).is_empty());
-    // oba w jednym raporcie hidraw (dwa wciśnięcia, każde z pełnym stanem)
+    // both in one hidraw report (two presses, each with the full state)
     let t = t0 + Duration::from_secs(6);
     assert!(dp(&mut m, "BTN_SELECT", &vm, t, None).is_empty());
     assert!(dp(&mut m, "BTN_START", &vm, t, None).is_empty());
     assert!(dr(&mut m, "BTN_SELECT", t + ms(50)).is_empty());
     assert!(dr(&mut m, "BTN_START", t + ms(50)).is_empty());
-    // samo ≡ (stuknięcie = klawiatura z frapo, przytrzymanie = menu apki) nigdy nie dyktuje
+    // ≡ alone (tap = keyboard from frapo, hold = app menu) never dictates
     let t = t0 + Duration::from_secs(7);
     assert!(dp(&mut m, "BTN_START", &["BTN_START"], t, None).is_empty());
     assert!(dr(&mut m, "BTN_START", t + ms(50)).is_empty());
-    // po akordach zwykłe stuknięcie View działa
+    // after chords a plain View tap works
     let t = t0 + Duration::from_secs(8);
     assert!(dp(&mut m, "BTN_SELECT", &["BTN_SELECT"], t, None).is_empty());
     assert_eq!(dr(&mut m, "BTN_SELECT", t + ms(70)), vec![HotkeyEvent::Tap]);
@@ -449,7 +449,7 @@ fn view_menu_chord_does_nothing_in_either_order() {
 
 #[test]
 fn view_tapped_while_menu_is_held_does_not_dictate() {
-    // ≡ przytrzymane (menu apki, PC-016), w trakcie krótkie View: to akord, nie dyktowanie
+    // ≡ held (app menu, PC-016), a short View during it: this is a chord, not dictation
     let mut m = deck();
     let t0 = Instant::now();
     assert!(dp(&mut m, "BTN_START", &["BTN_START"], t0, None).is_empty());
@@ -460,17 +460,17 @@ fn view_tapped_while_menu_is_held_does_not_dictate() {
 
 #[test]
 fn any_other_button_makes_view_a_chord() {
-    // R2 (fidbek na zwykłym padzie), A, łopatki: każdy inny przycisk razem z View = nie stuknięcie
+    // R2 (feedback on a plain gamepad), A, shoulder buttons: any other button together with View = not a tap
     let mut m = deck();
     let t0 = Instant::now();
     for (i, other) in ["BTN_TR2", "BTN_SOUTH", "DECK_L4"].into_iter().enumerate() {
         let t = t0 + Duration::from_secs(i as u64);
-        // inny trzymany wcześniej
+        // another one held earlier
         assert!(dp(&mut m, other, &[other], t, None).is_empty());
         assert!(dp(&mut m, "BTN_SELECT", &[other, "BTN_SELECT"], t + ms(20), None).is_empty());
         assert!(dr(&mut m, "BTN_SELECT", t + ms(60)).is_empty(), "{other} trzymany przed View");
         assert!(dr(&mut m, other, t + ms(80)).is_empty());
-        // inny wciśnięty w trakcie
+        // another one pressed in the meantime
         let t = t + ms(500);
         assert!(dp(&mut m, "BTN_SELECT", &["BTN_SELECT"], t, None).is_empty());
         assert!(dp(&mut m, other, &["BTN_SELECT", other], t + ms(20), None).is_empty());
@@ -493,7 +493,7 @@ fn view_tap_works_in_konsole_and_herdr_but_not_in_mpv_and_own_window() {
         assert!(dp(&mut m, "BTN_SELECT", &["BTN_SELECT"], t, Some(class)).is_empty());
         assert!(dr(&mut m, "BTN_SELECT", t + ms(80)).is_empty(), "{class}");
     }
-    // pusta lista w przyciski.json wyłącza też stuknięcie
+    // an empty list in przyciski.json also disables the tap
     let map = ButtonMap::from_json(r#"{"aplikacje": {"konsole": []}}"#).unwrap();
     let mut m = PadMatcher::new(map, HotkeyMode::PushToTalk).with_hold(true);
     assert!(dp(&mut m, "BTN_SELECT", &["BTN_SELECT"], t0, Some("konsole")).is_empty());
@@ -502,7 +502,7 @@ fn view_tap_works_in_konsole_and_herdr_but_not_in_mpv_and_own_window() {
 
 #[test]
 fn class_is_taken_at_press_time() {
-    // fokus pytany raz, przy wciśnięciu (jak frapo): okno, które dostało fokus w trakcie, nie zmienia decyzji
+    // focus is queried once, at the press (like frapo): a window that got focus in the meantime does not change the decision
     let mut m = deck();
     let t0 = Instant::now();
     assert!(dp(&mut m, "BTN_SELECT", &["BTN_SELECT"], t0, Some("mpv")).is_empty());
@@ -515,10 +515,10 @@ fn class_is_taken_at_press_time() {
 fn ordinary_pad_keeps_select_start_and_view_alone_does_nothing() {
     let mut m = deck();
     let t0 = Instant::now();
-    // samo Select na zwykłym padzie nic nie robi (stuknięcie Select ma w układach własną akcję, np. Esc)
+    // Select alone on a plain gamepad does nothing (a Select tap has its own action in the layouts, e.g. Esc)
     assert!(m.on_press_from(PadKind::Pad, c("BTN_SELECT"), &set(&["BTN_SELECT"]), t0, || None).is_empty());
     assert!(m.on_release_at(c("BTN_SELECT"), t0 + ms(80), PadKind::Pad).is_empty());
-    // Select + Start = przełącznik na wciśnięciu
+    // Select + Start = a toggle on press
     let t = t0 + Duration::from_secs(1);
     assert!(m.on_press_from(PadKind::Pad, c("BTN_SELECT"), &set(&["BTN_SELECT"]), t, || None).is_empty());
     assert_eq!(
@@ -531,7 +531,7 @@ fn ordinary_pad_keeps_select_start_and_view_alone_does_nothing() {
 
 #[test]
 fn two_devices_do_not_mix() {
-    // ≡ na zewnętrznym padzie nie zużywa stuknięcia View na Decku (osobne urządzenia, osobny stan `down`)
+    // ≡ on an external gamepad does not use up the View tap on the Deck (separate devices, separate `down` state)
     let mut m = deck();
     let t0 = Instant::now();
     assert!(dp(&mut m, "BTN_SELECT", &["BTN_SELECT"], t0, None).is_empty());
@@ -544,10 +544,10 @@ fn lost_release_does_not_fire_later() {
     let mut m = deck();
     let t0 = Instant::now();
     assert!(dp(&mut m, "BTN_SELECT", &["BTN_SELECT"], t0, None).is_empty());
-    // puszczenie zgubione: następny raport już bez View, za to z A
+    // release lost: the next report is already without View, but with A
     assert!(dp(&mut m, "BTN_SOUTH", &["BTN_SOUTH"], t0 + ms(50), None).is_empty());
     assert!(dr(&mut m, "BTN_SELECT", t0 + ms(60)).is_empty(), "stuknięcie skasowane, nie odpala po czasie");
-    // `on_release` bez czasu (np. sonda) też je kasuje
+    // `on_release` without a time (e.g. a probe) clears it too
     assert!(dp(&mut m, "BTN_SELECT", &["BTN_SELECT"], t0 + ms(500), None).is_empty());
     assert!(m.on_release(c("BTN_SELECT")).is_empty());
     assert!(dr(&mut m, "BTN_SELECT", t0 + ms(520)).is_empty());
@@ -566,7 +566,7 @@ fn global_toggle_mode_turns_view_tap_into_pressed_released() {
 
 #[test]
 fn legacy_file_with_view_menu_keeps_the_chord_on_the_deck() {
-    // plik na Decku sprzed PC-020: zwykła lista View + ≡ — działa jak dawniej, dopóki go nie zmigrujemy
+    // a file on the Deck from before PC-020: a plain View + ≡ list — works as before until we migrate it
     let map = ButtonMap::from_json(
         r#"{"domyslnie": ["BTN_SELECT", "BTN_START"], "aplikacje": {"mpv": [], "konsole": []}}"#,
     )
@@ -583,11 +583,11 @@ fn legacy_file_with_view_menu_keeps_the_chord_on_the_deck() {
     );
     assert!(dr(&mut m, "BTN_START", t0 + ms(80)).is_empty());
     assert!(dr(&mut m, "BTN_SELECT", t0 + ms(90)).is_empty());
-    // samo stuknięcie View nic nie robi
+    // a View tap alone does nothing
     let t = t0 + Duration::from_secs(1);
     assert!(dp(&mut m, "BTN_SELECT", &["BTN_SELECT"], t, None).is_empty());
     assert!(dr(&mut m, "BTN_SELECT", t + ms(60)).is_empty());
-    // zwykła lista z jednym przyciskiem też zostaje przełącznikiem na wciśnięciu (np. dawne △ w Konsole)
+    // a plain list with one button also stays a toggle on press (e.g. the old △ in Konsole)
     let one = ButtonMap::from_json(r#"{"domyslnie": ["BTN_NORTH"]}"#).unwrap();
     assert_eq!(one.tap_button(None, PadKind::Deck), None);
 }
@@ -600,18 +600,18 @@ fn per_kind_defaults_and_tap_mode_in_the_file() {
     )
     .unwrap();
     assert_eq!(map, ButtonMap::default(), "jawny zapis wbudowanych domyślnych");
-    // klucz tylko dla jednego rodzaju zostawia drugi wbudowany
+    // a key for only one kind leaves the other built-in
     let only_pad = ButtonMap::from_json(r#"{"domyslnie": {"pad": ["BTN_THUMBL", "BTN_THUMBR"]}}"#).unwrap();
     assert_eq!(only_pad.default, set(&["BTN_THUMBL", "BTN_THUMBR"]));
     assert_eq!(only_pad.deck_default, set(&["BTN_SELECT"]));
     assert_eq!(only_pad.tap_button(None, PadKind::Deck), Some(c("BTN_SELECT")));
-    // stuknięcie dowolnego przycisku na zwykłym padzie, ustawione w pliku
+    // a tap of any button on a plain gamepad, set in the file
     let pad_tap = ButtonMap::from_json(
         r#"{"domyslnie": {"pad": ["BTN_THUMBR"]}, "tryb": {"domyslnie": {"pad": "stukniecie"}}}"#,
     )
     .unwrap();
     assert_eq!(pad_tap.tap_button(None, PadKind::Pad), Some(c("BTN_THUMBR")));
-    // tryb stuknięcia z kombinacją wielu przycisków = przełącznik na wciśnięciu
+    // tap mode with a combination of several buttons = a toggle on press
     let multi = ButtonMap::from_json(
         r#"{"aplikacje": {"gra": ["BTN_THUMBL", "BTN_THUMBR"]}, "tryb": {"aplikacje": {"gra": "stukniecie"}}}"#,
     )
@@ -624,7 +624,7 @@ fn per_kind_defaults_and_tap_mode_in_the_file() {
         dp(&mut m, "BTN_THUMBR", &["BTN_THUMBL", "BTN_THUMBR"], t0 + ms(30), Some("gra")),
         vec![HotkeyEvent::Tap]
     );
-    // nieznana wartość trybu dla jednego rodzaju pominięta, drugi przyjęty
+    // an unknown mode value for one kind skipped, the other accepted
     let bad = ButtonMap::from_json(r#"{"tryb": {"domyslnie": {"deck": "cos", "pad": "trzymaj"}}}"#).unwrap();
     assert_eq!(bad.deck_default_mode, Some(PadMode::Tap));
     assert_eq!(bad.default_mode, Some(PadMode::Hold));

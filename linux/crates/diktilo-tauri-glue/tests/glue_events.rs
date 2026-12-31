@@ -1,6 +1,6 @@
-//! TASK-55: zdarzenia okna bez okna — mapowanie `Event` → (nazwa, payload) zgodne z
-//! `bridge.js`/ekranami, śledzenie stanu, syntetyczne `idle`, brak kluczy w zdarzeniach,
-//! demon w tle okna bez skrótu globalnego.
+//! TASK-55: window events without a window — `Event` → (name, payload) mapping consistent with
+//! `bridge.js`/the screens, state tracking, synthetic `idle`, no keys in events,
+//! a daemon in the window's background without a global shortcut.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -70,7 +70,7 @@ fn maps_every_event_to_bridge_name_and_payload() {
         None
     );
 
-    // result: pola, które czytają views.js (p.final) i recorder.js (final, duration_s)
+    // result: fields read by views.js (p.final) and recorder.js (final, duration_s)
     let e = map_event(&result_event(), Some("wklej"));
     assert_eq!(e.name, "result");
     assert_eq!(
@@ -108,11 +108,11 @@ fn event_names_cover_all_variants_and_no_type_tag() {
         },
     ];
     let names: Vec<_> = all.iter().map(|e| map_event(e, None).name).collect();
-    // `service` nie pochodzi z `Event` rdzenia — emituje je pętla stanu usługi (TASK-65.1)
+    // `service` does not come from a core `Event` — it is emitted by the service state loop (TASK-65.1)
     assert_eq!(names, &EVENT_NAMES[..EVENT_NAMES.len() - 1]);
     assert_eq!(EVENT_NAMES.last(), Some(&"service"));
     for e in &all {
-        // bridge dostaje sam payload — bez tagu serde `type`
+        // the bridge gets just the payload — without the serde `type` tag
         assert!(map_event(e, None).payload.get("type").is_none());
     }
 }
@@ -187,7 +187,7 @@ async fn pump_tracks_state_and_sends_synthetic_idle_after_done() {
     .unwrap();
     tokio::time::sleep(Duration::from_millis(10)).await;
     assert_eq!(gui.state(), RecordingState::Done);
-    // wynik ma id trybu domyślnego (brak pliku trybów = wbudowany „wklej”)
+    // the result has the default mode id (no modes file = built-in "wklej" (paste))
     let result = seen
         .lock()
         .unwrap()
@@ -227,7 +227,7 @@ async fn pump_new_recording_cancels_pending_idle_and_error_holds_longer() {
     })
     .unwrap();
     tokio::time::sleep(Duration::from_millis(500)).await;
-    // nowe nagranie przed upływem DONE_HOLD — bez syntetycznego idle w środku
+    // a new recording before DONE_HOLD elapses — no synthetic idle in between
     tx.send(Event::State {
         state: RecordingState::Recording,
     })
@@ -293,8 +293,8 @@ async fn events_never_carry_api_keys() {
     }
 }
 
-/// Demon w tle okna bez skrótu globalnego: zdarzenie `error` z przyczyną, a komendy
-/// nagrywania z okna działają (kanał sterowania podpięty), zamknięcie kończy demona.
+/// A daemon in the window's background without a global shortcut: an `error` event with the cause, while the
+/// recording commands from the window work (control channel attached), closing ends the daemon.
 #[tokio::test]
 async fn daemon_without_hotkey_backend_accepts_window_commands() {
     let dir = tmp("daemon");
@@ -322,7 +322,7 @@ async fn daemon_without_hotkey_backend_accepts_window_commands() {
         Event::Error { message } => assert!(message.contains("brak portalu"), "{message}"),
         other => panic!("oczekiwano Error, jest {other:?}"),
     }
-    // kanał sterowania podłączony — anulowanie w spoczynku przyjęte
+    // control channel attached — cancelling at rest accepted
     let gui = GuiCore::new(core.clone());
     let mut ok = false;
     for _ in 0..50 {

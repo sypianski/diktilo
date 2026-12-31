@@ -1,13 +1,13 @@
-//! Regresje audytu bezpieczeństwa wartości z configu trafiających do argv/plików (po TASK-57).
+//! Regressions from the security audit of config values ending up in argv/files (after TASK-57).
 //!
-//! A1: `audio_device` trafia do `arecord -D <ciąg>`; ciągi ALSA z wtyczkami `tee`/`file`
-//! zapisują pliki albo WYKONUJĄ polecenia (`tee:null,|polecenie,raw`). Wymagana semantyczna
-//! lista dozwolonych w dwóch miejscach: `Config::validate` (zapis z GUI) i
-//! `audio::detect_capture_command_in` (przed uruchomieniem podprocesu, niezależnie od źródła).
-//! A2: `pad_buttons_file` wskazujący FIFO / urządzenie znakowe nie może zawiesić ani
-//! wyczerpać pamięci demona.
+//! A1: `audio_device` goes into `arecord -D <string>`; ALSA strings with `tee`/`file` plugins
+//! write files or EXECUTE commands (`tee:null,|command,raw`). A semantic allow-list is
+//! required in two places: `Config::validate` (write from the GUI) and
+//! `audio::detect_capture_command_in` (before launching the subprocess, regardless of the source).
+//! A2: `pad_buttons_file` pointing to a FIFO / character device must not hang or
+//! exhaust the daemon's memory.
 //!
-//! Testy celowo używają tylko API sprzed poprawki (padały na starym kodzie).
+//! The tests deliberately use only the pre-fix API (they failed on the old code).
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -19,7 +19,7 @@ use diktilo_core::config::Config;
 use diktilo_core::error::CommandError;
 use diktilo_core::hotkey::pad::ButtonMap;
 
-/// Wektory ataku i nazwy, które MUSZĄ zostać odrzucone.
+/// Attack vectors and names that MUST be rejected.
 const BAD: &[&str] = &[
     "tee:null,/tmp/x,raw",
     "tee:null,|touch /tmp/x,raw",
@@ -58,7 +58,7 @@ const BAD: &[&str] = &[
     "a'b",
 ];
 
-/// Prawdziwe nazwy, które muszą przechodzić.
+/// Real names that must pass.
 const GOOD: &[&str] = &[
     "default",
     "pulse",
@@ -85,7 +85,7 @@ fn tmp(tag: &str) -> PathBuf {
     d
 }
 
-/// Katalog z atrapą jednego narzędzia (tylko istnienie pliku ma znaczenie).
+/// Directory with a stub of a single tool (only the file's existence matters).
 fn fake_bin(tag: &str, tool: &str) -> PathBuf {
     let d = tmp(tag);
     let p = d.join(tool);
@@ -113,7 +113,7 @@ fn validate_rejects_alsa_plugin_and_shell_vectors() {
     for good in GOOD {
         assert_eq!(audio_errors(good), 0, "powinno przejść: {good:?}");
     }
-    // brak urządzenia / pusty napis = domyślny mikrofon
+    // no device / empty string = default microphone
     assert_eq!(audio_errors(""), 0);
     assert!(Config::default().validate().is_empty());
     let long = "a".repeat(257);
@@ -136,8 +136,8 @@ fn validate_message_is_polish_with_hint() {
     assert!(e.message.contains("hw:CARD="), "{}", e.message);
 }
 
-/// Miejsce wykonania: każde narzędzie (pw-record, parec, arecord, nadpisanie) odrzuca
-/// niebezpieczne urządzenie i NIE zwraca polecenia do uruchomienia.
+/// Place of execution: every tool (pw-record, parec, arecord, override) rejects
+/// an unsafe device and does NOT return a command to run.
 #[test]
 fn detect_capture_command_rejects_unsafe_device_for_every_tool() {
     for tool in ["pw-record", "parec", "arecord"] {
@@ -165,7 +165,7 @@ fn detect_capture_command_rejects_unsafe_device_for_every_tool() {
                 cmd.args
             );
         }
-        // brak urządzenia / pusty napis → bez argumentu urządzenia
+        // no device / empty string → no device argument
         for dev in [None, Some("")] {
             let cmd = detect_capture_command_in(None, dirs, dev).unwrap();
             assert!(
@@ -178,7 +178,7 @@ fn detect_capture_command_rejects_unsafe_device_for_every_tool() {
         }
         let _ = std::fs::remove_dir_all(&d);
     }
-    // nadpisanie narzędzia (DIKTILO_AUDIO_TOOL) też nie dostaje niebezpiecznego argumentu
+    // a tool override (DIKTILO_AUDIO_TOOL) does not get an unsafe argument either
     for bad in BAD {
         assert!(
             detect_capture_command_in(Some("/x/tool".into()), &[], Some(bad)).is_err(),
@@ -187,7 +187,7 @@ fn detect_capture_command_rejects_unsafe_device_for_every_tool() {
     }
 }
 
-/// Config wczytany z pliku (tylko ostrzeżenie przy wczytaniu) i tak nie uruchomi `arecord -D tee:…`.
+/// A config loaded from a file (only a warning on load) will not run `arecord -D tee:…` anyway.
 #[test]
 fn unsafe_device_from_config_file_is_blocked_at_exec() {
     let d = tmp("file");
@@ -205,7 +205,7 @@ fn unsafe_device_from_config_file_is_blocked_at_exec() {
     let _ = std::fs::remove_dir_all(&bin);
 }
 
-/// GUI: `set_config` z niebezpiecznym `audio_device` → `FieldError`, plik bajt w bajt bez zmian.
+/// GUI: `set_config` with an unsafe `audio_device` → `FieldError`, file byte for byte unchanged.
 #[tokio::test]
 async fn set_config_rejects_unsafe_audio_device_and_keeps_file() {
     let d = tmp("core");
@@ -249,7 +249,7 @@ async fn set_config_rejects_unsafe_audio_device_and_keeps_file() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// `ButtonMap::load` w osobnym wątku z limitem czasu (stary kod blokował się na FIFO).
+/// `ButtonMap::load` in a separate thread with a time limit (the old code blocked on a FIFO).
 fn load_with_timeout(path: &Path) -> Option<ButtonMap> {
     let p = path.to_path_buf();
     let (tx, rx) = std::sync::mpsc::channel();
@@ -259,7 +259,7 @@ fn load_with_timeout(path: &Path) -> Option<ButtonMap> {
     rx.recv_timeout(Duration::from_secs(5)).ok()
 }
 
-/// A2: `pad_buttons_file` (edytowalne z GUI) wskazujące FIFO nie wiesza wątku pada.
+/// A2: `pad_buttons_file` (editable from the GUI) pointing to a FIFO does not hang the gamepad thread.
 #[test]
 fn pad_buttons_file_fifo_does_not_hang() {
     let d = tmp("fifo");
@@ -278,7 +278,7 @@ fn pad_buttons_file_fifo_does_not_hang() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// A2: urządzenie znakowe (`/dev/zero` = nieskończony odczyt) i plik > 1 MiB → wbudowane.
+/// A2: a character device (`/dev/zero` = endless read) and a file > 1 MiB → built-in defaults.
 #[test]
 fn pad_buttons_file_device_and_huge_file_fall_back_to_defaults() {
     let map = load_with_timeout(Path::new("/dev/zero")).expect("load /dev/zero zawisło");
@@ -290,16 +290,16 @@ fn pad_buttons_file_device_and_huge_file_fall_back_to_defaults() {
     std::fs::write(&f, body).unwrap();
     let map = load_with_timeout(&f).expect("load zawisło");
     assert_eq!(map.combo_for(None), ButtonMap::default().combo_for(None));
-    // zwykły mały plik nadal działa
+    // a regular small file still works
     std::fs::write(&f, "{\"domyslnie\": [\"BTN_NORTH\"]}").unwrap();
     let map = load_with_timeout(&f).unwrap();
     assert_ne!(map.combo_for(None), ButtonMap::default().combo_for(None));
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// DOKUMENTACJA (nie w domyślnym zestawie): dowód, że bez filtra wektor naprawdę działa na
-/// prawdziwym `arecord` — wtyczka `tee` wykonuje `|polecenie` i zapisuje plik. Wszystko
-/// w katalogu tymczasowym testu. Uruchom:
+/// DOCUMENTATION (not in the default set): proof that without the filter the vector really works on
+/// a real `arecord` — the `tee` plugin executes `|command` and writes a file. Everything
+/// in the test's temporary directory. Run:
 /// `cargo test -p diktilo-core --test audio_device_regress arecord_alsa_tee_vector_is_real -- --ignored --nocapture`
 #[test]
 #[ignore = "uruchamia prawdziwy arecord (ALSA) — tylko dokumentacja wektora ataku"]
@@ -346,7 +346,7 @@ fn arecord_alsa_tee_vector_is_real() {
     );
     assert!(marker.exists(), "ALSA tee nie wykonało polecenia");
     assert!(out.exists(), "ALSA tee nie zapisało pliku");
-    // a filtr te wektory odrzuca
+    // and the filter rejects these vectors
     let bin = fake_bin("arecord-live-bin", "arecord");
     for v in [&exec_vec, &file_vec] {
         assert!(detect_capture_command_in(None, std::slice::from_ref(&bin), Some(v)).is_err());

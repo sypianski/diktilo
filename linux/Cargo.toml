@@ -14,8 +14,10 @@ members = ["crates/diktilo-core", "crates/diktilo-cli", "crates/diktilo-tauri-gl
 exclude = ["src-tauri"]
 
 [workspace.package]
-version = "0.2.50"
+version = "0.2.57"
 edition = "2021"
+license = "GPL-3.0-only"
+repository = "https://github.com/sypianski/diktilo"
 
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }

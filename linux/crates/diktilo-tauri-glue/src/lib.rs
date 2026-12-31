@@ -1,17 +1,18 @@
-//! Warstwa okna Tauri dla `diktilo-core` — bez zależności od Tauri/WebKit (TASK-55).
+//! Tauri window layer for `diktilo-core` — no dependency on Tauri/WebKit (TASK-55).
 //!
-//! `src-tauri/` to cienka powłoka: każde `invoke` z WebView trafia do
-//! [`GuiCore::dispatch`], a zdarzenia rdzenia przechodzą przez [`events::pump`] i są
-//! emitowane pod nazwami, których oczekuje `ui/js/bridge.js` (`state`, `live_text`, `level`,
-//! `result`, `error`). Dzięki temu cały kontrakt okna jest testowany na VPS bez okna.
+//! `src-tauri/` is a thin shell: every `invoke` from the WebView goes to
+//! [`GuiCore::dispatch`], and core events pass through [`events::pump`] and are
+//! emitted under the names `ui/js/bridge.js` expects (`state`, `live_text`, `level`,
+//! `result`, `error`). This way the whole window contract is tested on the VPS without a window.
 //!
-//! - [`commands`]: dyspozytor komend (argumenty serde, odpowiedzi JSON, `CommandError`),
-//! - [`events`]: mapowanie `Event` → (nazwa, payload), śledzenie stanu, syntetyczne `idle`,
-//! - [`daemon`]: demon push-to-talk w tle okna (jak `diktilo run`, z awaryjnym brakiem skrótu),
-//! - [`fidbek_window`]: fidbek z oknem (komendy `fidbek_*`, kiedy pokazać formularz),
-//! - [`service`]: okno jako interfejs usługi `diktilo` (stan, start przez systemd, ctl, stosowanie zmian),
-//! - [`single_instance`]: jedna instancja okna (blokada + gniazdo uniksowe „pokaż okno”),
-//! - [`window`]: geometria panelu nagrywania.
+//! - [`commands`]: command dispatcher (serde arguments, JSON responses, `CommandError`),
+//! - [`events`]: mapping `Event` → (name, payload), state tracking, synthetic `idle`,
+//! - [`daemon`]: push-to-talk daemon in the window's background (like `diktilo run`, with a fallback for a missing shortcut),
+//! - [`fidbek_window`]: feedback with a window (`fidbek_*` commands, when to show the form),
+//! - [`service`]: the window as the interface of the `diktilo` service (state, start via systemd, ctl, applying changes),
+//! - [`single_instance`]: a single window instance (lock + Unix socket "show window"),
+//! - [`tikety`], [`tiketilo`]: the Tikety (tickets) app and the tiketilo window (separate processes of the same binary),
+//! - [`window`]: geometry of the recording panel.
 
 pub mod commands;
 pub mod daemon;
@@ -20,6 +21,7 @@ pub mod fidbek_window;
 pub mod service;
 pub mod single_instance;
 pub mod tikety;
+pub mod tiketilo;
 pub mod window;
 
 include!("command_names.rs");

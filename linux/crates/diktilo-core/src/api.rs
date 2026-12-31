@@ -1,13 +1,13 @@
-//! Publiczne API rdzenia dla okna (Tauri) — TASK-47.
+//! Public core API for the window (Tauri) — TASK-47.
 //!
-//! - **Zdarzenia** ([`Event`]): `tokio::sync::broadcast`, serializowalne serde (JSON z polem
-//!   `type`). Powstają w pętli demona ([`crate::app::App::with_events`]) bez zmiany jego
-//!   zachowania: zmiana stanu, tekst na żywo, poziom RMS (~20 Hz), wynik, błąd (po polsku).
-//! - **Komendy** ([`Core`]): start/stop/anuluj nagrania (kanał do demona —
-//!   [`Core::attach`]), config (odczyt z maskowaniem kluczy, zapis z walidacją, atomowo
-//!   `0600`), tryby i cele zapisu ([`crate::modes`]), historia ([`crate::history`]).
+//! - **Events** ([`Event`]): `tokio::sync::broadcast`, serde-serializable (JSON with a
+//!   `type` field). They arise in the daemon loop ([`crate::app::App::with_events`]) without changing its
+//!   behaviour: state change, live text, RMS level (~20 Hz), result, error (in Polish).
+//! - **Commands** ([`Core`]): start/stop/cancel recording (a channel to the daemon —
+//!   [`Core::attach`]), config (read with key masking, write with validation, atomically
+//!   `0600`), modes and write targets ([`crate::modes`]), history ([`crate::history`]).
 //!
-//! Zdarzenia nigdy nie zawierają kluczy API (config nie jest w nich przesyłany).
+//! Events never contain API keys (the config is not sent in them).
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -23,12 +23,12 @@ use crate::modes::{ModesFile, ModesStore, OutputProfile, SaveTarget};
 
 pub use crate::error::FieldError;
 
-/// Pojemność kanału zdarzeń (wolny odbiorca gubi najstarsze — `RecvError::Lagged`).
+/// Event channel capacity (a slow receiver loses the oldest — `RecvError::Lagged`).
 pub const EVENT_CAPACITY: usize = 256;
-/// Ile próbek (24 kHz) na jeden pomiar poziomu: 1200 = 50 ms → ~20 Hz.
+/// How many samples (24 kHz) per level measurement: 1200 = 50 ms → ~20 Hz.
 pub const LEVEL_WINDOW_SAMPLES: usize = 1_200;
 
-/// Stan nagrywania widziany przez okno.
+/// Recording state as seen by the window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RecordingState {
@@ -39,53 +39,53 @@ pub enum RecordingState {
     Error,
 }
 
-/// Zdarzenie rdzenia (JSON: `{"type": "state", "state": "recording"}` itd.).
+/// Core event (JSON: `{"type": "state", "state": "recording"}` etc.).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
-    /// Zmiana stanu nagrywania.
+    /// Recording state change.
     State { state: RecordingState },
-    /// Bieżący podgląd transkrypcji realtime (cały tekst, nie przyrost).
+    /// Current realtime transcription preview (the whole text, not an increment).
     LiveText { text: String },
-    /// Poziom dźwięku RMS 0.0–1.0 (okno 50 ms, ~20 Hz) — do wskaźnika.
+    /// RMS sound level 0.0–1.0 (50 ms window, ~20 Hz) — for the indicator.
     Level { rms: f32 },
-    /// Wynik nagrania.
+    /// Recording result.
     Result {
-        /// Numer zadania w demonie (kolejne nagrania).
+        /// Job number in the daemon (consecutive recordings).
         job: u64,
         raw_text: String,
         text: String,
         source: HistorySource,
         duration_secs: f64,
         language: Option<String>,
-        /// Chwila wyniku, RFC 3339 UTC.
+        /// Moment of the result, RFC 3339 UTC.
         time: String,
     },
-    /// Błąd (komunikat po polsku).
+    /// Error (message in Polish).
     Error { message: String },
 }
 
-/// Nowy kanał zdarzeń.
+/// New event channel.
 pub fn event_channel() -> (broadcast::Sender<Event>, broadcast::Receiver<Event>) {
     broadcast::channel(EVENT_CAPACITY)
 }
 
-/// Komenda sterująca demonem (z okna).
+/// Command controlling the daemon (from the window).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ControlCommand {
-    /// Zacznij nagrywać (jak wciśnięcie skrótu).
+    /// Start recording (like pressing the shortcut).
     Start,
-    /// Zacznij nagrywać, a wynik oddaj tylko zdarzeniem `Result` — bez wklejania (cel „plik”
-    /// mostu dla aplikacji, [`crate::stato`]).
+    /// Start recording and hand over the result only as a `Result` event — without pasting (the "file" target
+    /// of the app bridge, [`crate::stato`]).
     StartFile,
-    /// Zakończ i przetwórz (jak puszczenie skrótu).
+    /// Finish and process (like releasing the shortcut).
     Stop,
-    /// Przerwij bez przetwarzania (nagranie odrzucone).
+    /// Abort without processing (the recording is discarded).
     Cancel,
 }
 
-/// RMS fragmentu PCM16 znormalizowany do 0.0–1.0.
+/// RMS of a PCM16 fragment normalized to 0.0–1.0.
 pub fn rms(samples: &[i16]) -> f32 {
     if samples.is_empty() {
         return 0.0;
@@ -94,8 +94,8 @@ pub fn rms(samples: &[i16]) -> f32 {
     ((sum / samples.len() as f64).sqrt() / 32_768.0).clamp(0.0, 1.0) as f32
 }
 
-/// Licznik poziomu: zbiera próbki i co [`LEVEL_WINDOW_SAMPLES`] oddaje RMS okna.
-/// Rytm liczony po próbkach (nie zegarze) — deterministyczny w testach.
+/// Level counter: collects samples and every [`LEVEL_WINDOW_SAMPLES`] emits the window's RMS.
+/// The rhythm is counted in samples (not by the clock) — deterministic in tests.
 #[derive(Debug, Default)]
 pub struct LevelMeter {
     sum_sq: f64,
@@ -103,7 +103,7 @@ pub struct LevelMeter {
 }
 
 impl LevelMeter {
-    /// Dodaje chunk; zwraca pomiary dla każdego domkniętego okna.
+    /// Adds a chunk; returns measurements for each completed window.
     pub fn push(&mut self, samples: &[i16]) -> Vec<f32> {
         let mut out = Vec::new();
         for &s in samples {
@@ -120,7 +120,7 @@ impl LevelMeter {
     }
 }
 
-/// Ścieżki plików rdzenia.
+/// Core file paths.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CorePaths {
     pub config: PathBuf,
@@ -129,7 +129,7 @@ pub struct CorePaths {
 }
 
 impl CorePaths {
-    /// Domyślne (respektują `DIKTILO_CONFIG`, `DIKTILO_MODES`, `DIKTILO_DATA_DIR`, `XDG_*`).
+    /// Defaults (respecting `DIKTILO_CONFIG`, `DIKTILO_MODES`, `DIKTILO_DATA_DIR`, `XDG_*`).
     pub fn from_env() -> Result<Self> {
         Ok(Self {
             config: crate::config::config_path()?,
@@ -138,7 +138,7 @@ impl CorePaths {
         })
     }
 
-    /// Wszystko w jednym katalogu (testy).
+    /// Everything in one directory (tests).
     pub fn in_dir(dir: impl Into<PathBuf>) -> Self {
         let d = dir.into();
         Self {
@@ -149,9 +149,9 @@ impl CorePaths {
     }
 }
 
-/// Podpina historię do demona uruchomionego BEZ okna (`diktilo run`, TASK-65.2): każdy wynik
-/// trafia do tego samego pliku `historia.jsonl`, który czyta okno ([`CorePaths::from_env`] —
-/// ten sam `DIKTILO_DATA_DIR`), z id trybu domyślnego jak w [`Core::attach`].
+/// Attaches history to a daemon started WITHOUT a window (`diktilo run`, TASK-65.2): every result
+/// goes to the same `historia.jsonl` file that the window reads ([`CorePaths::from_env`] —
+/// the same `DIKTILO_DATA_DIR`), with the default mode id as in [`Core::attach`].
 pub fn attach_history(app: App, paths: &CorePaths) -> App {
     let store = Arc::new(HistoryStore::new(paths.history.clone()));
     let mode = ModesStore::new(paths.modes.clone())
@@ -161,7 +161,7 @@ pub fn attach_history(app: App, paths: &CorePaths) -> App {
     app.with_history(store, mode)
 }
 
-/// Rdzeń dla okna: zdarzenia + komendy.
+/// Core for the window: events + commands.
 pub struct Core {
     paths: CorePaths,
     modes: ModesStore,
@@ -169,9 +169,9 @@ pub struct Core {
     events: broadcast::Sender<Event>,
     control: Mutex<Option<mpsc::UnboundedSender<ControlCommand>>>,
     config_lock: tokio::sync::Mutex<()>,
-    /// Autorytatywny bieżący stan nagrywania (F4, TASK-57): ustawiany przez demona w miejscu
-    /// emisji `Event::State` — odbiorca zdarzeń, który zgubił część z nich (`Lagged`), może
-    /// się z nim zsynchronizować ([`Core::current_state`]).
+    /// Authoritative current recording state (F4, TASK-57): set by the daemon at the place
+    /// where it emits `Event::State` — an event receiver that lost some of them (`Lagged`) can
+    /// synchronize with it ([`Core::current_state`]).
     state: watch::Sender<RecordingState>,
 }
 
@@ -197,23 +197,23 @@ impl Core {
         &self.paths
     }
 
-    /// Nowy odbiorca zdarzeń.
+    /// New event receiver.
     pub fn subscribe(&self) -> broadcast::Receiver<Event> {
         self.events.subscribe()
     }
 
-    /// Nadajnik zdarzeń (np. do własnych zdarzeń okna).
+    /// Event sender (e.g. for the window's own events).
     pub fn event_sender(&self) -> broadcast::Sender<Event> {
         self.events.clone()
     }
 
-    /// Bieżący stan nagrywania wg demona (niezależny od kanału zdarzeń — nie ginie przy
-    /// `RecvError::Lagged`). Bez demona: `Idle`.
+    /// Current recording state according to the daemon (independent of the event channel — not lost on
+    /// `RecvError::Lagged`). Without a daemon: `Idle`.
     pub fn current_state(&self) -> RecordingState {
         *self.state.borrow()
     }
 
-    /// Nadajnik autorytatywnego stanu (podpinany do demona w [`Self::attach`]; testy).
+    /// Sender of the authoritative state (attached to the daemon in [`Self::attach`]; tests).
     pub fn state_sender(&self) -> watch::Sender<RecordingState> {
         self.state.clone()
     }
@@ -222,8 +222,8 @@ impl Core {
         self.history.clone()
     }
 
-    /// Podłącza demona: zdarzenia → [`Self::subscribe`], komendy start/stop/anuluj → demon,
-    /// wyniki → historia (z id trybu domyślnego). Wywołać przed `App::run`.
+    /// Connects the daemon: events → [`Self::subscribe`], start/stop/cancel commands → daemon,
+    /// results → history (with the default mode id). Call before `App::run`.
     pub fn attach(&self, app: App) -> App {
         let (tx, rx) = mpsc::unbounded_channel();
         *self.control.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
@@ -234,8 +234,8 @@ impl Core {
             .with_history(self.history.clone(), mode)
     }
 
-    /// Nadajnik komend do demona (po [`Self::attach`]) — dla mostu dla aplikacji
-    /// ([`crate::stato`]), który zlecając nagrania z kolejki `ctl` idzie tą samą drogą co okno.
+    /// Command sender to the daemon (after [`Self::attach`]) — for the app bridge
+    /// ([`crate::stato`]), which, commissioning recordings from the `ctl` queue, goes the same way as the window.
     pub fn control_sender(&self) -> Option<mpsc::UnboundedSender<ControlCommand>> {
         self.control
             .lock()
@@ -243,7 +243,7 @@ impl Core {
             .clone()
     }
 
-    /// Id trybu domyślnego z pliku trybów (`None` przy błędzie odczytu).
+    /// Default mode id from the modes file (`None` on a read error).
     pub fn default_mode_id(&self) -> Option<String> {
         self.modes
             .load()
@@ -275,21 +275,21 @@ impl Core {
         Ok(Config::load_from(&self.paths.config)?)
     }
 
-    /// Config z zamaskowanymi kluczami `*_api_key` (`"***"`); nigdy jawnie.
+    /// Config with masked `*_api_key` keys (`"***"`); never in clear.
     pub async fn get_config(&self) -> std::result::Result<Config, CommandError> {
         Ok(self.load_config()?.masked()?)
     }
 
-    /// Waliduje i zapisuje config (atomowo, `0600`) — tylko do pliku configu rdzenia.
-    /// Klucz `"***"` = bez zmian (zachowuje zapisany) — ale tylko gdy powiązany z nim adres
-    /// ([`crate::config::API_KEY_ENDPOINTS`]) się nie zmienił; zmiana adresu z `"***"` →
-    /// błąd pola klucza („zmieniono adres — wpisz klucz ponownie”), nic nie jest zapisywane.
-    /// Klucz do `http://`/`ws://` hosta spoza localhost/tailnetu też jest odrzucany.
-    /// Błędy pól → `CommandError::Invalid`.
+    /// Validates and saves the config (atomically, `0600`) — only to the core's config file.
+    /// Key `"***"` = unchanged (keeps the saved one) — but only when the address associated with it
+    /// ([`crate::config::API_KEY_ENDPOINTS`]) has not changed; an address change with `"***"` →
+    /// a key field error ("zmieniono adres — wpisz klucz ponownie" (address changed — enter the key again)), nothing is saved.
+    /// A key for an `http://`/`ws://` host outside localhost/tailnet is rejected too.
+    /// Field errors → `CommandError::Invalid`.
     pub async fn set_config(&self, cfg: Config) -> std::result::Result<(), CommandError> {
         let _g = self.config_lock.lock().await;
         let old = self.load_config()?;
-        // F1: pola wskazujące program (`config::PROTECTED_FIELDS`) — tylko ręcznie w pliku.
+        // F1: fields pointing to a program (`config::PROTECTED_FIELDS`) — only manually in the file.
         let protected = cfg.protected_changes(&old)?;
         if !protected.is_empty() {
             return Err(CommandError::Invalid(protected));
@@ -307,7 +307,7 @@ impl Core {
         Ok(())
     }
 
-    /// Tryby, cele zapisu i tryb domyślny.
+    /// Modes, write targets and the default mode.
     pub async fn list_modes(&self) -> std::result::Result<ModesFile, CommandError> {
         self.modes.load()
     }
@@ -331,7 +331,7 @@ impl Core {
         self.modes.set_default_mode(id)
     }
 
-    /// Cele zapisu.
+    /// Write targets.
     pub async fn list_targets(&self) -> std::result::Result<Vec<SaveTarget>, CommandError> {
         Ok(self.modes.load()?.targets)
     }
@@ -351,7 +351,7 @@ impl Core {
         self.modes.remove_target(id)
     }
 
-    /// Historia od najnowszych.
+    /// History, newest first.
     pub async fn history_list(
         &self,
         offset: usize,
@@ -371,7 +371,7 @@ impl Core {
 
     pub async fn history_delete(&self, id: &str) -> std::result::Result<(), CommandError> {
         if self.history.delete(id)? {
-            // nagranie wpisu (TASK-70 AC5) znika razem z nim
+            // the recording of the entry (TASK-70 AC5) disappears together with it
             crate::recordings::remove_beside_history(&self.paths.history, id);
             Ok(())
         } else {
@@ -395,7 +395,7 @@ mod tests {
         assert!((rms(&[i16::MIN; 10]) - 1.0).abs() < 1e-6);
         let mut m = LevelMeter::default();
         assert!(m.push(&[1000; 1000]).is_empty());
-        let v = m.push(&[1000; 1500]); // domyka okno 1200, zostaje 1300 → jeszcze jedno
+        let v = m.push(&[1000; 1500]); // closes the 1200 window, 1300 remains → one more
         assert_eq!(v.len(), 2);
         assert!((v[0] - 1000.0 / 32_768.0).abs() < 1e-6);
     }

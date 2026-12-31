@@ -1,30 +1,30 @@
-//! Czysta maszyna stanów push-to-talk: zdarzenia klawisza + czas → akcje start/stop.
+//! Pure push-to-talk state machine: key events + time → start/stop actions.
 //!
-//! Bez I/O i bez zegara systemowego: każde wejście niesie `now`, a [`PttMachine::deadline`]
-//! mówi, kiedy wywołać [`PttMachine::tick`]. Pętla async ([`run`]) używa wstrzykiwanego
-//! [`Clock`], więc testy z `ManualClock` są deterministyczne.
+//! No I/O and no system clock: every input carries `now`, and [`PttMachine::deadline`]
+//! says when to call [`PttMachine::tick`]. The async loop ([`run`]) uses an injected
+//! [`Clock`], so tests with `ManualClock` are deterministic.
 //!
-//! Reguły:
-//! - **Powtórzenia**: `Pressed`, gdy klawisz już jest wciśnięty (auto-repeat evdev
-//!   value=2, zdublowane `Activated`), jest ignorowane; `Released` bez `Pressed` też.
-//! - **Debounce** (`debounce`): w `PushToTalk` puszczenie nie kończy nagrania od razu —
-//!   stop zapada dopiero, gdy klawisz pozostanie puszczony przez `debounce`; ponowne
-//!   wciśnięcie w tym oknie (drganie styku) kontynuuje nagranie. W `Toggle` wciśnięcie
-//!   w ciągu `debounce` od poprzedniego przełączenia jest ignorowane.
-//! - **Utrata `Released`**: (a) nagranie kończy się po `max_recording` (domyślnie 120 s,
-//!   `StopReason::Timeout`); (b) `Pressed` przy „wciśniętym” klawiszu, gdy od ostatniego
-//!   zdarzenia minęło ≥ `stale_after`, traktowane jest jako nowe wciśnięcie (auto-repeat
-//!   przychodzi co ~30 ms, portal w ogóle nie powtarza — taka przerwa oznacza zgubione
-//!   puszczenie). W `PushToTalk` takie wciśnięcie w trakcie nagrania kończy je
-//!   (`StopReason::ReleaseLost`), w `Toggle` działa jak zwykłe przełączenie.
-//! - **Przełącznik pada** (`HotkeyEvent::Tap`, TASK-88): w każdym trybie przełącza nagrywanie jak
-//!   wciśnięcie w `Toggle` (z tym samym debounce), nie zmieniając stanu klawisza — więc w jednej
-//!   maszynie PTT działa i View + ≡ (przełącznik), i przytrzymanie (`trzymaj` z `przyciski.json`; wbudowane nie używają go od 0.2.48).
-//! - **Ciągły bufor** (TASK-70, [`PttMachine::with_segments`]): `max_recording` staje się
-//!   długością ODCINKA — po jej upływie maszyna wysyła `PttAction::Split` (demon rozpoznaje
-//!   odcinek i nagrywa dalej bez luki), a nagranie trwa. Bezpiecznikiem na zgubione puszczenie
-//!   jest wtedy `Segments::max_total` (cała wypowiedź) → `Stop(Timeout)`; `warn_before` przed
-//!   nim idzie jednorazowo `PttAction::Warn`. Bez `with_segments` zachowanie jak dawniej.
+//! Rules:
+//! - **Repeats**: `Pressed` when the key is already down (evdev auto-repeat
+//!   value=2, duplicated `Activated`) is ignored; so is `Released` without `Pressed`.
+//! - **Debounce** (`debounce`): in `PushToTalk` a release does not end the recording right away —
+//!   the stop happens only when the key stays released for `debounce`; pressing again
+//!   within that window (contact bounce) continues the recording. In `Toggle` a press
+//!   within `debounce` of the previous toggle is ignored.
+//! - **Lost `Released`**: (a) the recording ends after `max_recording` (default 120 s,
+//!   `StopReason::Timeout`); (b) `Pressed` while the key is "pressed", when at least `stale_after` has passed since the last
+//!   event, is treated as a new press (auto-repeat
+//!   arrives every ~30 ms, the portal does not repeat at all — such a gap means a lost
+//!   release). In `PushToTalk` such a press during recording ends it
+//!   (`StopReason::ReleaseLost`), in `Toggle` it acts as an ordinary toggle.
+//! - **Gamepad toggle** (`HotkeyEvent::Tap`, TASK-88): in every mode it toggles recording like a
+//!   press in `Toggle` (with the same debounce), without changing the key state — so a single
+//!   PTT machine handles both View + ≡ (the toggle) and holding (`trzymaj` from `przyciski.json`; the built-ins have not used it since 0.2.48).
+//! - **Continuous buffer** (TASK-70, [`PttMachine::with_segments`]): `max_recording` becomes
+//!   the SEGMENT length — when it elapses the machine emits `PttAction::Split` (the daemon recognizes the
+//!   segment and keeps recording with no gap), and the recording continues. The safeguard against a lost release
+//!   is then `Segments::max_total` (the whole utterance) → `Stop(Timeout)`; `warn_before` ahead of
+//!   it a one-off `PttAction::Warn` goes out. Without `with_segments` the behavior is as before.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -35,24 +35,24 @@ use tokio::sync::mpsc;
 use super::HotkeyEvent;
 use crate::enhance::clock::Clock;
 
-/// Tryb działania skrótu.
+/// Shortcut operating mode.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HotkeyMode {
-    /// Trzymanie = nagrywanie: wciśnięcie → start, puszczenie → stop.
+    /// Hold = record: press → start, release → stop.
     #[default]
     PushToTalk,
-    /// Każde wciśnięcie przełącza nagrywanie.
+    /// Each press toggles recording.
     Toggle,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StopReason {
-    /// Puszczenie (PTT) albo ponowne wciśnięcie (Toggle).
+    /// Release (PTT) or a repeated press (Toggle).
     User,
-    /// Przekroczony `max_recording`.
+    /// `max_recording` exceeded.
     Timeout,
-    /// Wykryto zgubione `Released` (PTT).
+    /// A lost `Released` was detected (PTT).
     ReleaseLost,
 }
 
@@ -60,16 +60,16 @@ pub enum StopReason {
 pub enum PttAction {
     Start,
     Stop(StopReason),
-    /// Ciągły bufor (TASK-70): koniec odcinka — rozpoznaj go, nagrywaj dalej bez przerwy.
+    /// Continuous buffer (TASK-70): end of segment — recognize it, keep recording without a break.
     Split,
-    /// Zbliża się `Segments::max_total` (TASK-70 AC2) — sygnał dla użytkownika.
+    /// `Segments::max_total` is approaching (TASK-70 AC2) — a signal for the user.
     Warn,
 }
 
-/// Informacja zwrotna od konsumenta akcji do maszyny.
+/// Feedback from the action consumer to the machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PttFeedback {
-    /// `PttAction::Start` nie wystartował nagrania (pełna kolejka, błąd audio) — patrz
+    /// `PttAction::Start` did not start a recording (full queue, audio error) — see
     /// [`PttMachine::start_rejected`].
     StartRejected,
 }
@@ -85,13 +85,13 @@ pub struct PttConfig {
 pub const DEFAULT_DEBOUNCE: Duration = Duration::from_millis(30);
 pub const DEFAULT_MAX_RECORDING: Duration = Duration::from_secs(120);
 pub const DEFAULT_STALE_AFTER: Duration = Duration::from_secs(1);
-/// Domyślny limit całej wypowiedzi przy ciągłym buforze (`hotkey_max_total_secs`).
+/// Default limit of the whole utterance with the continuous buffer (`hotkey_max_total_secs`).
 pub const DEFAULT_MAX_TOTAL: Duration = Duration::from_secs(1800);
-/// Ile przed `max_total` ostrzegać (najwyżej ćwierć limitu — przy krótkim limicie wcześniej).
+/// How long before `max_total` to warn (at most a quarter of the limit — earlier with a short limit).
 pub const DEFAULT_WARN_BEFORE: Duration = Duration::from_secs(15);
 
-/// Ciągły bufor (TASK-70 AC1): po każdym `max_recording` → `Split`, koniec dopiero po
-/// `max_total` całej wypowiedzi (albo puszczeniu).
+/// Continuous buffer (TASK-70 AC1): `Split` after every `max_recording`, the end only after
+/// `max_total` of the whole utterance (or a release).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Segments {
     pub max_total: Duration,
@@ -99,8 +99,8 @@ pub struct Segments {
 }
 
 impl Segments {
-    /// `max_total` z `hotkey_max_total_secs`; ostrzeżenie [`DEFAULT_WARN_BEFORE`] przed końcem,
-    /// ale nie wcześniej niż w ostatniej ćwiartce limitu.
+    /// `max_total` from `hotkey_max_total_secs`; the warning [`DEFAULT_WARN_BEFORE`] before the end,
+    /// but not earlier than in the last quarter of the limit.
     pub fn new(max_total: Duration) -> Self {
         Self {
             max_total,
@@ -140,11 +140,11 @@ enum State {
     Idle,
     Recording {
         started: Instant,
-        /// PTT: puszczono klawisz; stop zapadnie w tej chwili, o ile nie wróci wciśnięcie.
+        /// PTT: the key was released; the stop takes effect at this moment unless a press comes back.
         stop_at: Option<Instant>,
     },
-    /// PTT: nagranie zakończone przez timeout/utratę puszczenia, a klawisz wciąż
-    /// (formalnie) wciśnięty — czekamy na `Released`, nie startujemy ponownie.
+    /// PTT: recording ended by timeout/lost release, and the key is still
+    /// (formally) pressed — we wait for `Released`, we do not start again.
     Latched,
 }
 
@@ -155,11 +155,11 @@ pub struct PttMachine {
     key_down: bool,
     last_event: Option<Instant>,
     last_toggle: Option<Instant>,
-    /// Ciągły bufor (TASK-70); `None` = `max_recording` kończy nagranie jak dawniej.
+    /// Continuous buffer (TASK-70); `None` = `max_recording` ends the recording as before.
     segments: Option<Segments>,
-    /// Początek całej wypowiedzi (pierwszego odcinka) — dla `Segments::max_total`.
+    /// Start of the whole utterance (the first segment) — for `Segments::max_total`.
     utterance_started: Option<Instant>,
-    /// `Warn` już wysłany dla tej wypowiedzi.
+    /// `Warn` already sent for this utterance.
     warned: bool,
 }
 
@@ -177,13 +177,13 @@ impl PttMachine {
         }
     }
 
-    /// Włącza ciągły bufor (TASK-70 AC1): `max_recording` = długość odcinka.
+    /// Enables the continuous buffer (TASK-70 AC1): `max_recording` = segment length.
     pub fn with_segments(mut self, segments: Segments) -> Self {
         self.segments = Some(segments);
         self
     }
 
-    /// Nowe nagranie (pierwszy odcinek wypowiedzi).
+    /// New recording (the first segment of an utterance).
     fn begin(&mut self, now: Instant) -> Option<PttAction> {
         self.state = State::Recording {
             started: now,
@@ -194,7 +194,7 @@ impl PttMachine {
         Some(PttAction::Start)
     }
 
-    /// Koniec całej wypowiedzi i chwila ostrzeżenia (przy ciągłym buforze).
+    /// End of the whole utterance and the warning moment (with the continuous buffer).
     fn total_deadlines(&self, started: Instant) -> Option<(Instant, Option<Instant>)> {
         let seg = self.segments?;
         let ut = self.utterance_started.unwrap_or(started);
@@ -208,15 +208,15 @@ impl PttMachine {
         &self.cfg
     }
 
-    /// Czy trwa nagranie (z punktu widzenia konsumenta akcji).
+    /// Whether a recording is in progress (from the action consumer's point of view).
     pub fn is_recording(&self) -> bool {
         matches!(self.state, State::Recording { .. })
     }
 
-    /// Konsument odrzucił ostatni `Start` (nic nie nagrywa). Bez tego maszyna zostałaby
-    /// w `Recording` i w `Toggle` następne wciśnięcie dałoby `Stop` (no-op), a dopiero
-    /// trzecie — start (TASK-45/A12). W PTT przy wciśniętym klawiszu → `Latched` (puszczenie
-    /// nie wysyła już `Stop`), inaczej → `Idle`.
+    /// The consumer rejected the last `Start` (nothing is recording). Without this the machine would stay
+    /// in `Recording` and in `Toggle` the next press would give `Stop` (a no-op), and only the
+    /// third — a start (TASK-45/A12). In PTT with the key held → `Latched` (the release
+    /// no longer sends `Stop`), otherwise → `Idle`.
     pub fn start_rejected(&mut self) {
         if let State::Recording { .. } = self.state {
             self.state = if self.cfg.mode == HotkeyMode::PushToTalk && self.key_down {
@@ -227,7 +227,7 @@ impl PttMachine {
         }
     }
 
-    /// Najbliższa chwila, w której trzeba wywołać [`Self::tick`] (stop po debounce albo timeout).
+    /// The nearest moment at which [`Self::tick`] must be called (stop after debounce or timeout).
     pub fn deadline(&self) -> Option<Instant> {
         match self.state {
             State::Recording { started, stop_at } => {
@@ -244,13 +244,13 @@ impl PttMachine {
         }
     }
 
-    /// Upływ czasu: odpala odroczony stop albo timeout.
+    /// Passage of time: fires the deferred stop or the timeout.
     pub fn tick(&mut self, now: Instant) -> Option<PttAction> {
         let State::Recording { started, stop_at } = self.state else {
             return None;
         };
         if let Some((end, warn)) = self.total_deadlines(started) {
-            // ciągły bufor: limit całej wypowiedzi > puszczenie > ostrzeżenie > koniec odcinka
+            // continuous buffer: whole-utterance limit > release > warning > end of segment
             if now >= end {
                 self.state = if self.key_down {
                     State::Latched
@@ -291,8 +291,8 @@ impl PttMachine {
         None
     }
 
-    /// Zdarzenie klawisza. Najpierw rozlicza zaległy termin (`tick`) — pętla mogła
-    /// obudzić się po nim — więc wynik może mieć 0–2 akcji (np. `Stop(Timeout)`, `Start`).
+    /// Key event. First settles the overdue deadline (`tick`) — the loop may have
+    /// woken up after it — so the result may have 0–2 actions (e.g. `Stop(Timeout)`, `Start`).
     pub fn on_event(&mut self, ev: HotkeyEvent, now: Instant) -> Vec<PttAction> {
         self.tick(now)
             .into_iter()
@@ -302,8 +302,8 @@ impl PttMachine {
 
     fn handle(&mut self, ev: HotkeyEvent, now: Instant) -> Option<PttAction> {
         if ev == HotkeyEvent::Tap {
-            // przełącznik pada (TASK-88): nie rusza `key_down` ani `last_event`, więc nie myli się
-            // z trwającym przytrzymaniem innego skrótu; debounce jak w `Toggle`
+            // gamepad toggle (TASK-88): does not touch `key_down` or `last_event`, so it does not get mixed up
+            // with an ongoing hold of another shortcut; debounce as in `Toggle`
             return self.toggle_press(now);
         }
         let stale = self
@@ -314,7 +314,7 @@ impl PttMachine {
             HotkeyEvent::Pressed => {
                 let lost_release = self.key_down && stale;
                 if self.key_down && !lost_release {
-                    return None; // auto-repeat / zdublowane wciśnięcie
+                    return None; // auto-repeat / duplicated press
                 }
                 self.key_down = true;
                 match self.cfg.mode {
@@ -352,7 +352,7 @@ impl PttMachine {
                     _ => None,
                 }
             }
-            HotkeyEvent::Tap => None, // obsłużone na początku `handle`
+            HotkeyEvent::Tap => None, // handled at the start of `handle`
         }
     }
 
@@ -363,7 +363,7 @@ impl PttMachine {
                 started,
                 stop_at: Some(_),
             } => {
-                // drganie: ponowne wciśnięcie w oknie debounce — nagrywamy dalej
+                // bounce: pressed again within the debounce window — we keep recording
                 self.state = State::Recording {
                     started,
                     stop_at: None,
@@ -374,7 +374,7 @@ impl PttMachine {
                 self.state = State::Latched;
                 Some(PttAction::Stop(StopReason::ReleaseLost))
             }
-            // Latched + zgubione puszczenie: traktuj jak świeży start
+            // Latched + lost release: treat as a fresh start
             State::Latched if lost_release => self.begin(now),
             _ => None,
         }
@@ -398,9 +398,9 @@ impl PttMachine {
     }
 }
 
-/// Pętla async: zdarzenia z backendu → maszyna → akcje do `actions`. Kończy się, gdy
-/// zamknie się źródło zdarzeń (trwające nagranie dostaje wtedy `Stop(ReleaseLost)`)
-/// albo odbiorca akcji.
+/// Async loop: events from the backend → machine → actions to `actions`. Ends when
+/// the event source closes (a recording in progress then gets `Stop(ReleaseLost)`)
+/// or the action receiver does.
 pub async fn run(
     events: mpsc::Receiver<HotkeyEvent>,
     machine: PttMachine,
@@ -410,8 +410,8 @@ pub async fn run(
     run_with_feedback(events, machine, clock, actions, None).await
 }
 
-/// Jak [`run`], plus kanał informacji zwrotnej od konsumenta akcji ([`PttFeedback`]),
-/// obsługiwany przed zdarzeniami klawisza.
+/// Like [`run`], plus a feedback channel from the action consumer ([`PttFeedback`]),
+/// handled before key events.
 pub async fn run_with_feedback(
     mut events: mpsc::Receiver<HotkeyEvent>,
     mut machine: PttMachine,

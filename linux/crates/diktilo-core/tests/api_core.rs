@@ -1,6 +1,6 @@
-//! TASK-47: komendy rdzenia bez demona — config (maskowanie, walidacja, zapis 0600),
-//! tryby i cele zapisu (model, walidacja, CRUD), historia (dopisz/lista/szukaj/usuń,
-//! paginacja, uprawnienia, polskie znaki). Wszystko w katalogach tymczasowych — bez `$HOME`.
+//! TASK-47: core commands without the daemon — config (masking, validation, 0600 write),
+//! modes and write targets (model, validation, CRUD), history (append/list/search/delete,
+//! pagination, permissions, Polish characters). Everything in temporary directories — without `$HOME`.
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -59,7 +59,7 @@ async fn get_config_masks_keys_and_set_config_keeps_them() {
     );
     assert!(!dump.contains("tajny"), "{dump}");
 
-    // okno odsyła zamaskowany config ze zmianą innego pola → klucze zostają prawdziwe
+    // the window sends back the masked config with another field changed → the keys stay real
     let mut edited = got.clone();
     edited.hotkey = "Ctrl+Alt+Space".into();
     core.set_config(edited).await.unwrap();
@@ -68,7 +68,7 @@ async fn get_config_masks_keys_and_set_config_keeps_them() {
     assert_eq!(on_disk.llm_api_key.as_deref(), Some("sk-or-tajny"));
     assert_eq!(on_disk.speaches_api_key.as_deref(), Some("speaches-tajny"));
 
-    // nowy klucz podany jawnie → zapisany
+    // a new key given explicitly → saved
     let mut edited = core.get_config().await.unwrap();
     edited.llm_api_key = Some("sk-nowy".into());
     core.set_config(edited).await.unwrap();
@@ -123,8 +123,8 @@ async fn set_config_validates_fields_and_does_not_write() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// TASK-70: config sprzed ciągłego bufora (tylko `hotkey_max_recording_secs = 120`, jak na
-/// Decku) wczytuje się bez zmian — 120 s to teraz długość odcinka, a nowe pola mają domyślne.
+/// TASK-70: a config from before the continuous buffer (only `hotkey_max_recording_secs = 120`, as on
+/// the Deck) loads unchanged — 120 s is now the segment length, and the new fields have defaults.
 #[test]
 fn old_config_keeps_segment_length_and_gets_new_defaults() {
     let dir = tmp("cfgseg");
@@ -139,7 +139,7 @@ fn old_config_keeps_segment_length_and_gets_new_defaults() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Zapisuje config z kluczami i zwraca rdzeń + ścieżkę (do testów przypinania kluczy).
+/// Writes a config with keys and returns the core + path (for tests of key pinning).
 async fn core_with_keys(tag: &str) -> (Core, PathBuf, PathBuf) {
     let dir = tmp(tag);
     let core = Core::new(CorePaths::in_dir(&dir));
@@ -155,8 +155,8 @@ async fn core_with_keys(tag: &str) -> (Core, PathBuf, PathBuf) {
     (core, path, dir)
 }
 
-/// P1 (confused deputy): okno odsyła `"***"` przy zmienionym `llm_endpoint` → odmowa,
-/// klucz nie zostaje przypięty do nowego adresu, plik bez zmian.
+/// P1 (confused deputy): the window sends back `"***"` with a changed `llm_endpoint` → refusal,
+/// the key does not get pinned to the new address, file unchanged.
 #[tokio::test]
 async fn set_config_rejects_masked_llm_key_with_changed_endpoint() {
     let (core, path, dir) = core_with_keys("rebind-llm").await;
@@ -176,7 +176,7 @@ async fn set_config_rejects_masked_llm_key_with_changed_endpoint() {
     let on_disk = Config::load_from(&path).unwrap();
     assert_eq!(on_disk.llm_endpoint, "https://openrouter.ai/api/v1");
     assert_eq!(on_disk.llm_api_key.as_deref(), Some("sk-or-tajny"));
-    // także zmiana samego schematu/portu/ścieżki to zmiana adresu
+    // changing just the scheme/port/path also counts as changing the address
     for u in [
         "http://openrouter.ai/api/v1",
         "https://openrouter.ai:8443/api/v1",
@@ -193,7 +193,7 @@ async fn set_config_rejects_masked_llm_key_with_changed_endpoint() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// P1: to samo dla `speaches_url` ↔ `speaches_api_key`.
+/// P1: the same for `speaches_url` ↔ `speaches_api_key`.
 #[tokio::test]
 async fn set_config_rejects_masked_speaches_key_with_changed_url() {
     let (core, path, dir) = core_with_keys("rebind-sp").await;
@@ -209,8 +209,8 @@ async fn set_config_rejects_masked_speaches_key_with_changed_url() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// P1: zmiana adresu z nowym (jawnym) kluczem = OK; ten sam adres (także z końcowym `/`
-/// albo inną wielkością liter hosta) z `"***"` = klucz zachowany.
+/// P1: changing the address with a new (explicit) key = OK; the same address (also with a trailing `/`
+/// or a different case of the host) with `"***"` = key kept.
 #[tokio::test]
 async fn set_config_endpoint_change_with_new_key_ok_and_same_endpoint_keeps_key() {
     let (core, path, dir) = core_with_keys("rebind-ok").await;
@@ -233,7 +233,7 @@ async fn set_config_endpoint_change_with_new_key_ok_and_same_endpoint_keeps_key(
     assert_eq!(on_disk.llm_api_key.as_deref(), Some("sk-nowy"));
     assert_eq!(on_disk.speaches_api_key.as_deref(), Some("sp-nowy"));
 
-    // zmiana adresu przy usuniętym kluczu (pusty) też OK — nic nie jest przenoszone
+    // changing the address with the key removed (empty) is also OK — nothing is carried over
     let mut c = core.get_config().await.unwrap();
     c.llm_endpoint = "https://inny.example.org/v1".into();
     c.llm_api_key = None;
@@ -245,8 +245,8 @@ async fn set_config_endpoint_change_with_new_key_ok_and_same_endpoint_keeps_key(
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// P1: zapis klucza do `http://`/`ws://` hosta spoza localhost/tailnetu jest blokowany;
-/// tailnet (100.64.0.0/10), loopback i https — dozwolone.
+/// P1: saving a key for an `http://`/`ws://` host outside localhost/the tailnet is blocked;
+/// tailnet (100.64.0.0/10), loopback and https — allowed.
 #[tokio::test]
 async fn set_config_blocks_plaintext_key_to_untrusted_host() {
     let dir = tmp("plain");
@@ -271,7 +271,7 @@ async fn set_config_blocks_plaintext_key_to_untrusted_host() {
     );
     assert!(!core.paths().config.exists());
     for (sp, llm) in [
-        ("http://100.64.0.10:8000", "http://100.100.1.2:11434/v1"),
+        ("http://100.64.0.10:8000", "http://100.64.0.12:11434/v1"),
         ("http://127.0.0.1:8000", "http://localhost:11434/v1"),
         (
             "https://speaches.example.org",
@@ -289,7 +289,7 @@ async fn set_config_blocks_plaintext_key_to_untrusted_host() {
             .await
             .unwrap_or_else(|e| panic!("{sp} {llm}: {e}"));
     }
-    // bez klucza http do dowolnego hosta jest OK (nie ma czego wysłać)
+    // without a key, http to any host is OK (there is nothing to send)
     let no_key = Config {
         llm_endpoint: "http://api.example.org/v1".into(),
         ..Config::default()
@@ -298,7 +298,7 @@ async fn set_config_blocks_plaintext_key_to_untrusted_host() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-// ---------------------------------------------------------------- tryby
+// ---------------------------------------------------------------- modes
 
 fn notes_target() -> SaveTarget {
     SaveTarget {
@@ -333,13 +333,13 @@ async fn modes_crud_default_and_persistence() {
     let core = Core::new(CorePaths::in_dir(&dir));
     let path = core.paths().modes.clone();
 
-    // brak pliku → wbudowany tryb „Wklej” jako domyślny
+    // no file → the built-in "Wklej" ("Paste") mode as default
     let m = core.list_modes().await.unwrap();
     assert_eq!(m.default_mode.as_deref(), Some("wklej"));
     assert_eq!(m.modes, vec![OutputProfile::builtin_paste()]);
     assert!(!path.exists());
 
-    // tryb plikowy bez celu → błąd; po dodaniu celu → OK
+    // a file mode without a target → error; after adding a target → OK
     let e = core.add_mode(note_mode()).await.unwrap_err();
     assert_eq!(fields(e), ["modes[notatka].save_target"]);
     core.add_target(notes_target()).await.unwrap();
@@ -347,13 +347,13 @@ async fn modes_crud_default_and_persistence() {
     assert_eq!(mode_of(&path), 0o600);
     assert_eq!(core.list_targets().await.unwrap(), vec![notes_target()]);
 
-    // duplikat id
+    // duplicate id
     assert_eq!(
         fields(core.add_mode(note_mode()).await.unwrap_err()),
         ["modes[notatka].id"]
     );
 
-    // zmiana, domyślny, persystencja przez TOML
+    // change, default, persistence through TOML
     let mut upd = note_mode();
     upd.name = "Notatka głosowa".into();
     core.update_mode(upd.clone()).await.unwrap();
@@ -368,12 +368,12 @@ async fn modes_crud_default_and_persistence() {
         "{raw}"
     );
 
-    // cel używany przez tryb nie da się usunąć
+    // a target used by a mode cannot be removed
     assert_eq!(
         fields(core.remove_target("notatki").await.unwrap_err()),
         ["targets[notatki]"]
     );
-    // usunięcie domyślnego → domyślnym zostaje pierwszy pozostały
+    // removing the default → the first remaining one becomes the default
     let after = core.remove_mode("notatka").await.unwrap();
     assert_eq!(after.default_mode.as_deref(), Some("wklej"));
     core.remove_target("notatki").await.unwrap();
@@ -385,7 +385,7 @@ async fn modes_crud_default_and_persistence() {
         core.set_default_mode("nie-ma").await,
         Err(CommandError::NotFound(_))
     ));
-    // pusty id → wygenerowany
+    // empty id → generated
     let mut anon = OutputProfile::builtin_paste();
     anon.id = String::new();
     anon.name = "Schowek".into();
@@ -423,7 +423,7 @@ fn modes_validation_rules() {
         name: "U".into(),
         icon: String::new(),
         output: OutputKind::Url,
-        save_target: Some("Zle ID".into()), // istnieje, ale rodzaj command ≠ url
+        save_target: Some("Zle ID".into()), // exists, but its kind is command ≠ url
         enhance: false,
         llm_prompt: None,
         language: None,
@@ -467,13 +467,13 @@ fn save_target_validation() {
     assert!(validate_target(&file("~/Notatki", "{datetime}"), home).is_empty());
     assert!(validate_target(&file("/srv/notatki", "dziennik"), home).is_empty());
     for (dir, tpl) in [
-        ("Notatki", "{date}"),                    // względna
+        ("Notatki", "{date}"),                    // relative
         ("~/../etc", "{date}"),                   // ..
-        ("~/.local/state/diktilo", "{date}"),     // katalog starej usługi Python
-        ("~/.local/state/diktilo/sub", "{date}"), // też
-        ("~/N", "a/b"),                           // ukośnik w nazwie
-        ("~/N", ".ukryty"),                       // ukryty plik
-        ("~/N", "{nieznany}"),                    // nieznany znacznik
+        ("~/.local/state/diktilo", "{date}"),     // directory of the old Python service
+        ("~/.local/state/diktilo/sub", "{date}"), // also
+        ("~/N", "a/b"),                           // slash in the name
+        ("~/N", ".ukryty"),                       // hidden file
+        ("~/N", "{nieznany}"),                    // unknown placeholder
         ("~/N", ""),
     ] {
         assert_eq!(
@@ -482,7 +482,7 @@ fn save_target_validation() {
             "{dir} / {tpl}"
         );
     }
-    // diktilo-gui to inny katalog niż stara usługa
+    // diktilo-gui is a different directory than the old service
     assert!(validate_target(&file("~/.local/state/diktilo-gui/x", "{date}"), home).is_empty());
     let url = |t: &str| SaveTarget {
         id: "u".into(),
@@ -493,7 +493,7 @@ fn save_target_validation() {
     assert!(validate_target(&url("https://example.org/add?q={text}"), home).is_empty());
     assert_eq!(validate_target(&url("javascript:alert(1)"), home).len(), 1);
     assert_eq!(validate_target(&url("file:///etc/passwd"), home).len(), 1);
-    // wykonanie to na razie stub — jawny błąd, nie cicha porażka
+    // execution is a stub for now — an explicit error, not a silent failure
     assert!(matches!(
         deliver_to_target(&url("https://x"), "t"),
         Err(CommandError::Failed(_))
@@ -541,12 +541,12 @@ fn modes_toml_roundtrip_all_kinds() {
     f.modes.push(note_mode());
     let s = f.to_toml().unwrap();
     assert_eq!(ModesFile::from_toml(&s).unwrap(), f, "{s}");
-    // JSON (dla okna) też
+    // JSON (for the window) too
     let j = serde_json::to_string(&f).unwrap();
     assert_eq!(serde_json::from_str::<ModesFile>(&j).unwrap(), f);
 }
 
-// ---------------------------------------------------------------- historia
+// ---------------------------------------------------------------- history
 
 fn rec(raw: &str, fin: &str) -> HistoryRecord {
     HistoryRecord::new(
@@ -577,7 +577,7 @@ fn history_append_list_pagination_and_permissions() {
     assert_eq!(mode_of(path.parent().unwrap()), 0o700);
     assert_eq!(h.count().unwrap(), 5);
 
-    // od najnowszych, paginacja offset/limit
+    // newest first, offset/limit pagination
     let p = h.list(0, 2).unwrap();
     assert_eq!(p.total, 5);
     assert_eq!(
@@ -589,12 +589,12 @@ fn history_append_list_pagination_and_permissions() {
     assert_eq!(p.items[0].id, ids[0]);
     assert!(h.list(10, 10).unwrap().items.is_empty());
 
-    // plik z luźnymi uprawnieniami (np. ręcznie zmieniony) — dopisanie zaostrza
+    // a file with loose permissions (e.g. changed manually) — appending tightens it
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
     h.append(&rec("x", "y")).unwrap();
     assert_eq!(mode_of(&path), 0o600);
 
-    // rekord ma wszystkie pola; uszkodzona linia jest pomijana
+    // the record has all the fields; a corrupted line is skipped
     let first = h.get(&ids[0]).unwrap().unwrap();
     assert_eq!(first.raw_text, "surowy 0");
     assert_eq!(first.duration_secs, 1.5);
@@ -639,9 +639,9 @@ fn history_search_ignores_case_and_polish_diacritics() {
     assert_eq!(texts("zolw"), ["żółw"]);
     assert_eq!(texts("ZAKUPOW"), ["Lista zakupów: chleb"]);
     assert!(texts("nie ma takiego").is_empty());
-    // „zaz” pasuje i do surowego, i do końcowego 1. wpisu — wpis liczony raz
+    // "zaz" matches both the raw and the final 1st entry — the entry is counted once
     assert_eq!(texts("zaz").len(), 1);
-    // puste zapytanie = lista; paginacja wyników wyszukiwania
+    // empty query = list; pagination of search results
     assert_eq!(texts("").len(), 4);
     let p = h.search("a", 1, 1).unwrap();
     assert_eq!(p.items.len(), 1);
@@ -676,14 +676,14 @@ async fn history_delete_rewrites_safely() {
         core.history_delete(&b.id).await,
         Err(CommandError::NotFound(_))
     ));
-    // brak plików tymczasowych po przepisaniu (poza stałym plikiem blokady międzyprocesowej)
+    // no temporary files after the rewrite (apart from the permanent inter-process lock file)
     let mut names: Vec<String> = std::fs::read_dir(&dir)
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
     names.sort();
     assert_eq!(names, ["historia.jsonl", "historia.jsonl.lock"]);
-    // polskie znaki przetrwały przepisanie
+    // Polish characters survived the rewrite
     core.history_delete(&c.id).await.unwrap();
     let raw = std::fs::read_to_string(h.path()).unwrap();
     assert!(raw.contains("pierwszy") && !raw.contains("trzeci"));
@@ -697,7 +697,7 @@ fn history_survives_polish_text_roundtrip() {
     let r = rec("Źdźbło\n„cudzysłów” 😀", "Źdźbło — „cudzysłów” 😀\tkoniec");
     h.append(&r).unwrap();
     assert_eq!(h.get(&r.id).unwrap().unwrap(), r);
-    // jedna linia na wpis mimo \n w tekście
+    // one line per entry despite \n in the text
     assert_eq!(
         std::fs::read_to_string(h.path()).unwrap().lines().count(),
         1
@@ -705,9 +705,9 @@ fn history_survives_polish_text_roundtrip() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// TASK-65.2 AC2: usługa dopisuje (osobna instancja magazynu = osobny „proces”), okno w tym
-/// czasie czyta i usuwa — magazyn zostaje spójny, żaden dopis nie ginie, a czytelnik nigdy
-/// nie widzi uszkodzonej linii ani błędu.
+/// TASK-65.2 AC2: the service appends (a separate store instance = a separate "process"), the window in the meantime
+/// reads and deletes — the store stays consistent, no append is lost, and the reader never
+/// sees a corrupted line or an error.
 #[test]
 fn history_concurrent_service_append_and_window_read_delete() {
     let dir = tmp("hist-conc");
@@ -724,7 +724,7 @@ fn history_concurrent_service_append_and_window_read_delete() {
             HistorySource::Realtime,
         )
     };
-    // wpis, który okno usunie w trakcie dopisywania przez usługę
+    // an entry that the window will delete while the service is appending
     let victim = rec(9_999);
     service.append(&victim).unwrap();
 
@@ -756,7 +756,7 @@ fn history_concurrent_service_append_and_window_read_delete() {
             }
         })
     };
-    // kilka usunięć i dopisów z okna w trakcie
+    // several deletions and appends from the window in the meantime
     assert!(window.delete(&victim.id).unwrap());
     for i in 0..20 {
         let r = rec(1_000 + i);

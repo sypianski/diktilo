@@ -1,12 +1,12 @@
-//! Układ Herdra z VPS: pane z fokusem, jego prostokąt w komórkach i wiersze pola `❯`.
+//! Herdr layout from the VPS: the focused pane, its rectangle in cells and the rows of the `❯` field.
 //!
-//! Herdr działa na VPS (`ssh myvps` w Konsole na Decku), więc układ pobiera jedno zapytanie do
-//! jego powłoki (długo żyjąca sesja, a przy jej awarii jednorazowe `ssh <host> bash -c '…'`):
-//! `herdr pane layout` (bez argumentów: pane z globalnym fokusem, jego prostokąt i obszar) +
-//! widoczne linie tego pane'u z kolorami (`herdr pane read --format ansi`). Odpowiedź to JSON,
-//! linia `---` i tekst z sekwencjami ANSI; z niego wychodzą i wiersze pola (`────`, `❯`), i tekst,
-//! który użytkownik już wpisał (odróżniony od przyciemnionej podpowiedzi). Parsowanie jest czyste
-//! (testy bez sieci).
+//! Herdr runs on the VPS (`ssh ibn` in Konsole on the Deck), so the layout is fetched with a single query to
+//! its shell (a long-lived session, and if it fails a one-off `ssh <host> bash -c '…'`):
+//! `herdr pane layout` (no arguments: the globally focused pane, its rectangle and area) +
+//! the visible lines of that pane with colours (`herdr pane read --format ansi`). The response is JSON,
+//! a `---` line and text with ANSI sequences; from it come both the field rows (`────`, `❯`) and the text
+//! the user has already typed (distinguished from the dimmed hint). Parsing is pure
+//! (tests without a network).
 
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -18,22 +18,22 @@ use serde::Deserialize;
 use super::anchor::CellRect;
 use crate::focus::CommandRunner;
 
-/// Skrypt wykonywany na hoście Herdra (bez apostrofów: w razie spadku całość idzie w
-/// `bash -c '…'`, a login shell na VPS to fish). `herdr pane layout` bez argumentów daje układ
-/// pane'u z globalnym fokusem (to samo co `focused_pane_id` ze snapshotu, sprawdzone), id pane'u
-/// wycinamy z jego JSON-a samym bashem (bez `jq` i bez 30 KB snapshotu: ~40 → ~14 ms na VPS).
-/// Wypisuje JSON układu, linię `---` i widoczny tekst z kolorami.
+/// Script executed on the Herdr host (no apostrophes: on fallback the whole thing goes into
+/// `bash -c '…'`, and the login shell on the VPS is fish). `herdr pane layout` without arguments gives the layout of the
+/// globally focused pane (same as `focused_pane_id` from the snapshot, verified), the pane id
+/// is cut out of its JSON with bash alone (no `jq` and no 30 KB snapshot: ~40 → ~14 ms on the VPS).
+/// Prints the layout JSON, a `---` line and the visible text with colours.
 const REMOTE_SCRIPT: &str = r#"L=$(herdr pane layout) || exit 1; P=${L#*\"focused_pane_id\":\"}; P=${P%%\"*}; printf "%s\n" "$L"; echo ---; herdr pane read "$P" --source visible --format ansi"#;
 
-/// Układ pane'u z fokusem.
+/// Layout of the focused pane.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HerdrLayout {
     pub pane: CellRect,
     pub area: CellRect,
-    /// Pierwszy i ostatni wiersz pola tekstowego w pane'ie (z liniami), od 0.
+    /// First and last row of the text field in the pane (with the lines), from 0.
     pub input: Option<(u32, u32)>,
-    /// Tekst, który użytkownik już wpisał w polu (wiersze bez `❯` i wcięcia, bez podpowiedzi
-    /// Claude Code); puste = pole puste albo nie dało się go bezpiecznie odczytać.
+    /// Text the user has already typed in the field (rows without `❯` and indentation, without the Claude Code
+    /// hint); empty = the field is empty or could not be read safely.
     pub typed: Vec<String>,
 }
 
@@ -61,7 +61,7 @@ struct RawLayout {
     panes: Vec<RawPane>,
 }
 
-/// Odpowiedź `herdr pane layout`: `{"result":{"layout":{…}}}`.
+/// Response of `herdr pane layout`: `{"result":{"layout":{…}}}`.
 #[derive(Deserialize)]
 struct RawEnvelope {
     result: RawEnvelopeResult,
@@ -78,8 +78,8 @@ impl From<RawRect> for CellRect {
     }
 }
 
-/// Pyta Herdra na `host` przez SSH. `None` = brak połączenia, brak Herdra albo nieczytelna
-/// odpowiedź (nakładka wraca wtedy do zwykłej pigułki).
+/// Queries Herdr on `host` over SSH. `None` = no connection, no Herdr, or an unreadable
+/// response (the overlay then falls back to the regular pill).
 pub fn query(runner: &dyn CommandRunner, host: &str) -> Option<HerdrLayout> {
     query_with(runner, host, runtime_dir().as_deref())
 }
@@ -92,10 +92,10 @@ fn host_is_safe(host: &str) -> bool {
     !(host.is_empty() || host.starts_with('-') || host.chars().any(|c| c.is_whitespace() || c.is_control()))
 }
 
-/// Opcje SSH współdzielące jedno połączenie między zapytaniami (`ControlMaster`): bez tego
-/// każde nagranie płaci za nowe połączenie, a pierwsze po przerwie trwa ponad sekundę. Gniazdo
-/// leży w prywatnym katalogu użytkownika (`XDG_RUNTIME_DIR`); bez niego (albo z dziwną ścieżką)
-/// zostaje zwykłe połączenie na zapytanie.
+/// SSH options sharing one connection between queries (`ControlMaster`): without them
+/// every recording pays for a new connection, and the first after a pause takes over a second. The socket
+/// lies in the user's private directory (`XDG_RUNTIME_DIR`); without it (or with a strange path)
+/// a regular connection per query remains.
 fn mux_options(runtime_dir: Option<&str>) -> Vec<String> {
     let ok = |d: &&str| d.starts_with('/') && !d.chars().any(|c| c.is_whitespace() || c.is_control() || c == '%');
     match runtime_dir.filter(ok) {
@@ -127,18 +127,18 @@ fn query_with(runner: &dyn CommandRunner, host: &str, runtime_dir: Option<&str>)
     parse_response(&out)
 }
 
-/// Znacznik końca odpowiedzi w sesji (osobna linia po wyniku skryptu).
+/// Marker of the end of a reply in the session (a separate line after the script result).
 const END: &str = "__DIKTILO_END__";
-/// Ile czekamy na odpowiedź ustabilizowanej sesji.
+/// How long we wait for a reply from a settled session.
 const REPLY: Duration = Duration::from_millis(1500);
-/// Pierwsza odpowiedź nowej sesji: wlicza nawiązanie połączenia i start fisha (~1,3 s).
+/// First reply of a new session: includes establishing the connection and starting fish (~1.3 s).
 const FIRST_REPLY: Duration = Duration::from_secs(3);
 
-/// Długo żyjąca powłoka `bash` na hoście Herdra: każde zapytanie to jedna linia na jej stdin i
-/// odpowiedź do znacznika [`END`]. Start fisha jako login shella (~220 ms: `config.fish` robi
-/// `brew shellenv`, `op whoami`…) i handshake płacimy raz, nie przy każdym nagraniu; samo
-/// zapytanie to wtedy sieć + 15 ms. Sesja, która nie odpowiedziała w czasie albo padła, jest
-/// uznana za zepsutą i porzucana (drop zabija proces) — wołający wraca do zapytania jednorazowego.
+/// A long-lived `bash` shell on the Herdr host: each query is one line on its stdin and the
+/// reply runs up to the [`END`] marker. Starting fish as a login shell (~220 ms: `config.fish` does
+/// `brew shellenv`, `op whoami`…) and the handshake are paid once, not at every recording; the
+/// query itself is then network + 15 ms. A session that did not respond in time or died is
+/// considered broken and dropped (drop kills the process) — the caller falls back to a one-off query.
 pub struct Session {
     child: Child,
     stdin: ChildStdin,
@@ -147,12 +147,12 @@ pub struct Session {
     broken: bool,
 }
 
-/// Miejsce na sesję współdzielone między zapytaniami (nagrania idą z osobnych wątków).
+/// A session slot shared between queries (recordings come from separate threads).
 pub type SessionSlot = Mutex<Option<Session>>;
 
 impl Session {
-    /// Otwiera sesję z hostem (host sprawdzony; polecenie zdalne jest stałe). Połączenie
-    /// nawiązuje się w tle — pierwsze `ask` czeka na nie ([`FIRST_REPLY`]).
+    /// Opens a session with the host (host checked; the remote command is fixed). The connection
+    /// is established in the background — the first `ask` waits for it ([`FIRST_REPLY`]).
     pub fn open(host: &str) -> Option<Session> {
         if !host_is_safe(host) {
             return None;
@@ -161,7 +161,7 @@ impl Session {
         cmd.args([
             "-o", "BatchMode=yes",
             "-o", "ConnectTimeout=2",
-            // zerwane łącze kończy sesję w ~30 s zamiast wisieć do pierwszego zapytania
+            // a broken link ends the session in ~30 s instead of hanging until the first query
             "-o", "ServerAliveInterval=15",
             "-o", "ServerAliveCountMax=2",
             "--", host, "bash --noprofile --norc -s",
@@ -194,14 +194,14 @@ impl Session {
         Some(Session { child, stdin, lines, answered: false, broken: false })
     }
 
-    /// Uruchamia `script` w podpowłoce (jego `exit` nie zabija sesji) i zwraca wszystko, co
-    /// wypisał, do znacznika końca. `None` = brak odpowiedzi w `timeout`, koniec sesji albo błąd
-    /// zapisu; sesja jest wtedy zepsuta.
+    /// Runs `script` in a subshell (its `exit` does not kill the session) and returns everything it
+    /// printed, up to the end marker. `None` = no reply within `timeout`, end of session or a write
+    /// error; the session is then broken.
     fn ask(&mut self, script: &str, timeout: Duration) -> Option<String> {
         if self.broken {
             return None;
         }
-        while self.lines.try_recv().is_ok() {} // resztki, których nikt nie czeka
+        while self.lines.try_recv().is_ok() {} // leftovers nobody is waiting for
         let request = format!("( {script} ); echo; echo {END}\n");
         if self.stdin.write_all(request.as_bytes()).and_then(|()| self.stdin.flush()).is_err() {
             self.broken = true;
@@ -243,9 +243,9 @@ impl Drop for Session {
     }
 }
 
-/// Jedno zapytanie przez sesję z `slot` (w razie potrzeby otwieranej przez `open`). `Err` = sesja
-/// niedostępna albo nie odpowiedziała (wołający spada na zapytanie jednorazowe); `Ok(None)` =
-/// sesja działa, ale to nie Herdr z polem albo odpowiedź nieczytelna.
+/// A single query through the session from `slot` (opened via `open` if needed). `Err` = session
+/// unavailable or did not respond (the caller falls back to a one-off query); `Ok(None)` =
+/// the session works, but this is not Herdr with a field, or the reply is unreadable.
 fn query_session(
     slot: &SessionSlot,
     host: &str,
@@ -273,7 +273,7 @@ fn query_session(
     }
 }
 
-/// Układ Herdra przez długo żyjącą sesję; bez sesji zwykłe jednorazowe [`query`].
+/// Herdr layout through the long-lived session; without a session a regular one-off [`query`].
 pub fn query_fast(runner: &dyn CommandRunner, slot: &SessionSlot, host: &str) -> Option<HerdrLayout> {
     match query_session(slot, host, &Session::open, REMOTE_SCRIPT) {
         Ok(layout) => layout,
@@ -284,19 +284,19 @@ pub fn query_fast(runner: &dyn CommandRunner, slot: &SessionSlot, host: &str) ->
     }
 }
 
-/// Czy w `slot` jest żywa sesja. Po błędzie [`query_fast`] jej nie ma — wołający może wtedy otworzyć
-/// nową w tle ([`warm`]), zamiast płacić za połączenie dopiero przy następnym nagraniu.
+/// Whether `slot` holds a live session. After an [`query_fast`] error there is none — the caller can then open
+/// a new one in the background ([`warm`]) instead of paying for the connection only at the next recording.
 pub fn session_ready(slot: &SessionSlot) -> bool {
     slot.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| !s.broken)
 }
 
-/// Otwiera sesję z góry (przy starcie nakładki), żeby pierwsze nagranie nie płaciło za jej
-/// nawiązanie. `true` = sesja odpowiada.
+/// Opens a session in advance (when the overlay starts), so that the first recording does not pay for establishing
+/// it. `true` = the session responds.
 pub fn warm(slot: &SessionSlot, host: &str) -> bool {
     query_session(slot, host, &Session::open, "true").is_ok()
 }
 
-/// Rozbiera odpowiedź [`REMOTE_SCRIPT`]: JSON układu, `---`, widoczne linie z kolorami.
+/// Takes apart the [`REMOTE_SCRIPT`] reply: layout JSON, `---`, visible lines with colours.
 pub fn parse_response(out: &str) -> Option<HerdrLayout> {
     let (json, ansi) = out.split_once("\n---\n").or_else(|| out.split_once("\n---"))?;
     let RawLayout { area, focused_pane_id, mut panes } = serde_json::from_str::<RawEnvelope>(json.trim()).ok()?.result.layout;
@@ -311,15 +311,15 @@ pub fn parse_response(out: &str) -> Option<HerdrLayout> {
     Some(HerdrLayout { input, typed, area: area.into(), pane })
 }
 
-/// Linia złożona z samych znaków poziomej kreski (obramowanie pola Claude Code).
+/// A line made only of horizontal-rule characters (border of the Claude Code field).
 fn is_rule(line: &str) -> bool {
     let t = line.trim();
     t.chars().count() >= 8 && t.chars().all(|c| c == '─' || c == '━' || c == '—')
 }
 
-/// Wiersze pola `❯`: ostatnia para linii `────` z linią zaczynającą się od `❯`/`>` między
-/// nimi (pod polem jest pasek stanu, więc to nie ostatnia linia pane'u). Zwraca wiersz górnej
-/// i dolnej linii, od 0.
+/// Rows of the `❯` field: the last pair of `────` lines with a line starting with `❯`/`>` between
+/// them (below the field there is a status bar, so it is not the last line of the pane). Returns the row of the upper
+/// and lower line, from 0.
 pub fn find_input_rows(visible: &str) -> Option<(u32, u32)> {
     let lines: Vec<&str> = visible.lines().collect();
     let rules: Vec<usize> = lines.iter().enumerate().filter(|(_, l)| is_rule(l)).map(|(i, _)| i).collect();
@@ -331,11 +331,11 @@ pub fn find_input_rows(visible: &str) -> Option<(u32, u32)> {
     })
 }
 
-/// Tekst wpisany w polu: wiersze między liniami `────` (od `first` do `last`) z wersji ANSI,
-/// bez `❯` i wcięcia (dwie kolumny), bez tekstu przyciemnionego (SGR 2 — tak Claude Code rysuje
-/// podpowiedź w pustym polu) i bez kursora (negatyw spacji na końcu). Gdy wiersze ANSI nie
-/// pokrywają się z układem (linie `────` nie leżą tam, gdzie powinny) — pusty wynik, lepiej nie
-/// pokazać tekstu niż pokazać cudzy.
+/// Text typed in the field: the rows between the `────` lines (from `first` to `last`) from the ANSI version,
+/// without `❯` and indentation (two columns), without dimmed text (SGR 2 — that is how Claude Code draws the
+/// hint in an empty field) and without the cursor (a negative-video space at the end). When the ANSI rows do not
+/// match the layout (the `────` lines are not where they should be) — empty result, better not to
+/// show text than to show someone else's.
 pub fn typed_text(ansi: &str, first: u32, last: u32) -> Vec<String> {
     let lines: Vec<&str> = ansi.lines().collect();
     let (first, last) = (first as usize, last as usize);
@@ -357,8 +357,8 @@ pub fn typed_text(ansi: &str, first: u32, last: u32) -> Vec<String> {
     out
 }
 
-/// Znaki wiersza bez sekwencji ANSI i znaków sterujących. Z `drop_dim` pomija też tekst
-/// przyciemniony, ale nie dwie pierwsze kolumny (znacznik `❯` i wcięcie).
+/// Row characters without ANSI sequences and control characters. With `drop_dim` it also skips dimmed
+/// text, but not the first two columns (the `❯` marker and indentation).
 fn plain(line: &str, drop_dim: bool) -> String {
     let mut out = String::new();
     let (mut dim, mut col) = (false, 0usize);
@@ -390,14 +390,14 @@ fn plain(line: &str, drop_dim: bool) -> String {
     out
 }
 
-/// Zmienia stan „przyciemnione” według parametrów SGR (`ESC [ … m`).
+/// Changes the "dimmed" state according to SGR parameters (`ESC [ … m`).
 fn sgr(params: &str, dim: &mut bool) {
     let mut it = params.split(';');
     while let Some(p) = it.next() {
         match p {
             "" | "0" | "22" => *dim = false,
             "2" => *dim = true,
-            // kolor 256 / truecolor: podparametry nie są kodami atrybutów
+            // 256-colour / truecolor: the sub-parameters are not attribute codes
             "38" | "48" | "58" => match it.next() {
                 Some("5") => {
                     it.next();
@@ -420,7 +420,7 @@ mod tests {
 
     const SESSION: &str = "  - ar5iv 2202.08970\n\n※ recap: coś\n\n──────────────────────────────\n❯ wysłałem podziękowanie\n──────────────────────────────\n  🏠 🦉 │ 18:53\n  -- INSERT -- ⏵⏵ auto mode on";
 
-    /// Odpowiedź `herdr pane layout` dla pane'u 77×34 (jedyny w kafelku).
+    /// Response of `herdr pane layout` for a 77×34 pane (the only one in the tile).
     fn json() -> String {
         json_h(34)
     }
@@ -471,10 +471,10 @@ mod tests {
     fn dim_placeholder_is_not_typed_text() {
         let a = ansi(&["❯\u{a0}\u{1b}[2mTry \"fix lint errors\"\u{1b}[22m"]);
         assert!(typed_text(&a, 1, 3).is_empty());
-        // kolor w środku wpisanego tekstu (np. polecenie /clear) zostaje
+        // a colour inside the typed text (e.g. the /clear command) stays
         let b = ansi(&["❯\u{a0}\u{1b}[38;2;1;2;3m/clear\u{1b}[0m teraz"]);
         assert_eq!(typed_text(&b, 1, 3), ["/clear teraz"]);
-        // `2` w podparametrach koloru to nie atrybut dim
+        // `2` in the colour sub-parameters is not an attribute
         let c = ansi(&["❯\u{a0}\u{1b}[38;5;2mzielony\u{1b}[0m"]);
         assert_eq!(typed_text(&c, 1, 3), ["zielony"]);
     }
@@ -482,7 +482,7 @@ mod tests {
     #[test]
     fn empty_field_and_misaligned_rows_give_no_text() {
         assert!(typed_text(&ansi(&["❯\u{a0}"]), 1, 3).is_empty());
-        // wiersze ANSI przesunięte względem układu (linia `────` nie tam, gdzie trzeba)
+        // ANSI rows shifted relative to the layout (the `────` line not where it should be)
         let a = ansi(&["❯\u{a0}cudzy tekst"]);
         assert!(typed_text(&a, 0, 3).is_empty());
         assert!(typed_text(&a, 1, 9).is_empty());
@@ -495,7 +495,7 @@ mod tests {
         let l = parse_response(&format!("{}\n---\n{}\n", json(), a)).unwrap();
         assert_eq!(l.input, Some((1, 3)), "wiersze pola z tekstu z sekwencjami ANSI");
         assert_eq!(l.typed, ["Ala ma kota"]);
-        // pusty prompt z samym `❯` i NBSP: pole jest, tekstu nie ma
+        // an empty prompt with just `❯` and NBSP: the field is there, there is no text
         let empty = ansi(&["❯\u{a0}"]);
         let l = parse_response(&format!("{}\n---\n{}\n", json(), empty)).unwrap();
         assert_eq!(l.input, Some((1, 3)));
@@ -556,22 +556,22 @@ mod tests {
     #[test]
     fn query_runs_one_ssh_with_a_bash_wrapped_script() {
         let f = Fake(Default::default());
-        assert!(query_with(&f, "myvps", None).is_some());
+        assert!(query_with(&f, "ibn", None).is_some());
         let calls = f.0.borrow();
         assert_eq!(calls.len(), 1);
-        assert!(calls[0].starts_with("ssh -o BatchMode=yes -o ConnectTimeout=2 -- myvps bash -c '"));
+        assert!(calls[0].starts_with("ssh -o BatchMode=yes -o ConnectTimeout=2 -- ibn bash -c '"));
         assert!(!REMOTE_SCRIPT.contains('\''), "apostrof zepsułby bash -c '…' pod fishem");
     }
 
     #[test]
     fn query_shares_one_connection_when_there_is_a_private_runtime_dir() {
         let f = Fake(Default::default());
-        assert!(query_with(&f, "myvps", Some("/run/user/1000")).is_some());
+        assert!(query_with(&f, "ibn", Some("/run/user/1000")).is_some());
         let call = f.0.borrow()[0].clone();
         assert!(call.starts_with("ssh -o BatchMode=yes -o ConnectTimeout=2 -o ControlMaster=auto "));
         assert!(call.contains("-o ControlPath=/run/user/1000/diktilo-herdr-%C "));
         assert!(call.contains("-o ControlPersist=3600"));
-        assert!(call.contains(" -- myvps bash -c '"), "opcje przed `--`, host po nim");
+        assert!(call.contains(" -- ibn bash -c '"), "opcje przed `--`, host po nim");
     }
 
     #[test]
@@ -623,23 +623,23 @@ mod tests {
         };
         let script = format!("echo '{}'; echo ---; echo tekst", json());
         for _ in 0..2 {
-            let l = query_session(&slot, "myvps", &open, &script).unwrap().unwrap();
+            let l = query_session(&slot, "ibn", &open, &script).unwrap().unwrap();
             assert_eq!(l.pane, CellRect { x: 0, y: 0, w: 77, h: 34 });
         }
         assert_eq!(opened.get(), 1, "druga odpowiedź z tej samej sesji");
-        assert_eq!(query_session(&slot, "myvps", &open, "echo nic").unwrap(), None, "to nie Herdr");
+        assert_eq!(query_session(&slot, "ibn", &open, "echo nic").unwrap(), None, "to nie Herdr");
         assert_eq!(opened.get(), 1, "nieczytelna odpowiedź nie psuje sesji");
         assert!(session_ready(&slot));
         *slot.lock().unwrap() = None;
         assert!(!session_ready(&slot), "po zerwaniu nie ma sesji i można otworzyć nową");
-        assert!(query_session(&slot, "myvps", &|_| None, &script).is_err(), "brak sesji → zapytanie jednorazowe");
+        assert!(query_session(&slot, "ibn", &|_| None, &script).is_err(), "brak sesji → zapytanie jednorazowe");
         assert_eq!(query_session(&slot, "-oProxyCommand=x", &open, &script).unwrap(), None);
     }
 
     #[test]
     fn suspicious_hosts_never_reach_ssh() {
         let f = Fake(Default::default());
-        for h in ["", "-oProxyCommand=x", "a b", "myvps\n"] {
+        for h in ["", "-oProxyCommand=x", "a b", "ibn\n"] {
             assert!(query(&f, h).is_none(), "{h:?}");
         }
         assert!(f.0.borrow().is_empty());

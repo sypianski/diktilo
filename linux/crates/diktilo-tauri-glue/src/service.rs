@@ -1,26 +1,26 @@
-//! Okno jako interfejs usługi `diktilo` (TASK-65.1) i stosowanie zmian ustawień w usłudze
+//! The window as an interface to the `diktilo` service (TASK-65.1) and applying settings changes in the service
 //! (TASK-65.4).
 //!
-//! **Tryb tylko-interfejs** (`DIKTILO_INTERFACE_ONLY=1`, [`interface_only_from_env`]): okno nie
-//! startuje demona i nie bierze `daemon.lock` — dyktuje usługa systemd `diktilo.service`
-//! (`diktilo run`). Okno trafia w ten tryb także bez flagi, gdy blokada demona jest zajęta
-//! (desktop z działającym `diktilo run`) — wtedy pokazuje stan tamtego demona zamiast „Gotowy”.
+//! **Interface-only mode** (`DIKTILO_INTERFACE_ONLY=1`, [`interface_only_from_env`]): the window does not
+//! start a daemon and does not take `daemon.lock` — dictation is done by the systemd service `diktilo.service`
+//! (`diktilo run`). The window also ends up in this mode without the flag when the daemon lock is taken
+//! (a desktop with a running `diktilo run`) — it then shows that daemon's state instead of "Gotowy" (Ready).
 //!
-//! * **Stan usługi** ([`ServicePaths::snapshot`]): `daemon.lock` sprawdzany BEZ brania blokady
-//!   ([`probe_lock`]: wpis `FLOCK` w `/proc/locks` po inode pliku, zapasowo pid z pliku żywy
-//!   i nazwany `diktilo*`) + most `stato.json` z `app_bridge_dir` (stan nagrania, podgląd, wynik).
-//!   Odpytywanie co [`POLL`]; [`StatoFollower`] zamienia zmiany `stato.json` w zwykłe `Event`
-//!   rdzenia (`state`/`live_text`/`result`/`error`), a [`ServiceStatus`] idzie zdarzeniem `service`.
-//! * **Uruchom usługę**: [`ServiceManager`] — w powłoce [`SystemdUser`]: D-Bus menedżera systemd
-//!   użytkownika (`org.freedesktop.systemd1.Manager.StartUnit`/`RestartUnit`), nazwa jednostki na
-//!   sztywno ([`SERVICE_UNIT`]), bez powłoki. Z wnętrza distroboksa działa, bo magistrala sesji
-//!   (`/run/user/<uid>/bus`) jest wspólna.
-//! * **Nagrywaj**: polecenia `start wpisz` / `stop` / `cancel` do FIFO `ctl` mostu ([`send_ctl`];
-//!   otwarcie `O_NONBLOCK`, tylko gdy to FIFO — bez czytelnika = `NotRunning`, okno nie wisi).
-//! * **Zmiany ustawień** ([`ApplyMachine`], TASK-65.4): po zapisie configu/trybów okno (tylko
-//!   w trybie wymuszonym flagą — to usługa systemd) restartuje `diktilo.service`, gdy usługa jest
-//!   bezczynna; w trakcie nagrania czeka na jego koniec. Restart odtwarza fidbek, nakładkę i most,
-//!   które `run_daemon` tworzy raz przy starcie.
+//! * **Service state** ([`ServicePaths::snapshot`]): `daemon.lock` is checked WITHOUT taking the lock
+//!   ([`probe_lock`]: a `FLOCK` entry in `/proc/locks` by the file's inode, falling back to a live pid from the file
+//!   named `diktilo*`) + the `stato.json` bridge from `app_bridge_dir` (recording state, preview, result).
+//!   Polled every [`POLL`]; [`StatoFollower`] turns `stato.json` changes into ordinary core `Event`s
+//!   (`state`/`live_text`/`result`/`error`), and a [`ServiceStatus`] goes out as a `service` event.
+//! * **Start the service**: [`ServiceManager`] — in the shell [`SystemdUser`]: the D-Bus of the user's systemd
+//!   manager (`org.freedesktop.systemd1.Manager.StartUnit`/`RestartUnit`), the unit name
+//!   hard-coded ([`SERVICE_UNIT`]), no shell. It works from inside distrobox because the session bus
+//!   (`/run/user/<uid>/bus`) is shared.
+//! * **Record**: commands `start wpisz` / `stop` / `cancel` to the bridge's `ctl` FIFO ([`send_ctl`];
+//!   opened `O_NONBLOCK`, only if it is a FIFO — no reader = `NotRunning`, the window does not hang).
+//! * **Settings changes** ([`ApplyMachine`], TASK-65.4): after the config/modes are saved the window (only
+//!   in the mode forced by the flag — that is the systemd service) restarts `diktilo.service` when the service is
+//!   idle; during a recording it waits for it to end. The restart recreates feedback, the overlay and the bridge,
+//!   which `run_daemon` creates once at startup.
 
 use std::future::Future;
 use std::io::{Read, Write};
@@ -39,29 +39,29 @@ use tokio::time::Instant;
 use crate::events::GuiEvent;
 use crate::GuiCore;
 
-/// Zmienna środowiskowa trybu tylko-interfejs (`1`/`true`/`yes`/`tak`).
+/// Environment variable for interface-only mode (`1`/`true`/`yes`/`tak`).
 pub const INTERFACE_ONLY_ENV: &str = "DIKTILO_INTERFACE_ONLY";
-/// Jedyna jednostka, którą okno uruchamia/restartuje (nigdy nazwa z WebView).
+/// The only unit the window starts/restarts (never a name from the WebView).
 pub const SERVICE_UNIT: &str = "diktilo.service";
-/// Tryb zadania systemd dla `StartUnit`/`RestartUnit`.
+/// systemd job mode for `StartUnit`/`RestartUnit`.
 pub const JOB_MODE: &str = "replace";
 pub const SYSTEMD_DEST: &str = "org.freedesktop.systemd1";
 pub const SYSTEMD_PATH: &str = "/org/freedesktop/systemd1";
 pub const SYSTEMD_IFACE: &str = "org.freedesktop.systemd1.Manager";
-/// Co ile odczytywać stan usługi (≤ 1 s wg TASK-65.1).
+/// How often to read the service state (≤ 1 s per TASK-65.1).
 pub const POLL: Duration = Duration::from_millis(500);
-/// Ile musi minąć od ostatniego zapisu i od wejścia usługi w bezczynność przed restartem
-/// (Ustawienia zapisują pole po polu — jeden restart na serię zmian).
+/// How much time must pass since the last write and since the service became idle before a restart
+/// (Settings saves field by field — one restart per series of changes).
 pub const QUIET: Duration = Duration::from_millis(1_500);
-/// Ile czekać, aż usługa wróci po restarcie.
+/// How long to wait for the service to come back after a restart.
 pub const RESTART_TIMEOUT: Duration = Duration::from_secs(20);
-/// Ile czekać, aż uruchomiona usługa weźmie blokadę.
+/// How long to wait for a started service to take the lock.
 pub const START_TIMEOUT: Duration = Duration::from_secs(15);
-/// Jak długo pokazywać „zastosowano”.
+/// How long to show "zastosowano" (applied).
 pub const APPLIED_HOLD: Duration = Duration::from_secs(8);
 const MAX_STATO_BYTES: u64 = 256 * 1024;
 
-/// Tryb tylko-interfejs z podanego odczytu zmiennych (testowalne bez env).
+/// Interface-only mode from the given variable reader (testable without env).
 pub fn interface_only_from<F: Fn(&str) -> Option<String>>(get: F) -> bool {
     matches!(
         get(INTERFACE_ONLY_ENV)
@@ -71,23 +71,23 @@ pub fn interface_only_from<F: Fn(&str) -> Option<String>>(get: F) -> bool {
     )
 }
 
-/// Tryb tylko-interfejs ze środowiska procesu.
+/// Interface-only mode from the process environment.
 pub fn interface_only_from_env() -> bool {
     interface_only_from(|k| std::env::var(k).ok())
 }
 
 // ---------------------------------------------------------------------------------------------
-// Menedżer usługi (systemd przez D-Bus)
+// Service manager (systemd over D-Bus)
 
 pub type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// Uruchamianie/restart usługi — w powłoce [`SystemdUser`], w testach atrapa.
+/// Starting/restarting the service — in the shell [`SystemdUser`], a mock in tests.
 pub trait ServiceManager: Send + Sync {
     fn start(&self) -> BoxFut<'_, Result<(), String>>;
     fn restart(&self) -> BoxFut<'_, Result<(), String>>;
 }
 
-/// Akcja na jednostce [`SERVICE_UNIT`].
+/// Action on the [`SERVICE_UNIT`] unit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnitAction {
     Start,
@@ -95,7 +95,7 @@ pub enum UnitAction {
 }
 
 impl UnitAction {
-    /// Metoda `org.freedesktop.systemd1.Manager`.
+    /// A method of `org.freedesktop.systemd1.Manager`.
     pub fn method(self) -> &'static str {
         match self {
             Self::Start => "StartUnit",
@@ -103,13 +103,13 @@ impl UnitAction {
         }
     }
 
-    /// Argumenty metody: (jednostka, tryb zadania) — jednostka zawsze [`SERVICE_UNIT`].
+        /// Method arguments: (unit, job mode) — the unit is always [`SERVICE_UNIT`].
     pub fn args(self) -> (&'static str, &'static str) {
         (SERVICE_UNIT, JOB_MODE)
     }
 }
 
-/// Menedżer systemd użytkownika na magistrali sesji.
+/// The user's systemd manager on the session bus.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SystemdUser;
 
@@ -150,9 +150,9 @@ impl ServiceManager for SystemdUser {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Sonda blokady i most
+// Lock probe and the bridge
 
-/// Wynik sprawdzenia `daemon.lock` (bez brania blokady).
+/// Result of checking `daemon.lock` (without taking the lock).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LockProbe {
     Free,
@@ -167,9 +167,9 @@ fn dev_minor(dev: u64) -> u64 {
     (dev & 0xff) | ((dev >> 12) & !0xff)
 }
 
-/// Pid właściciela blokady `flock` na pliku (`dev`, `ino`) wg treści `/proc/locks`
-/// (`1: FLOCK  ADVISORY  WRITE 1234 08:02:131 0 EOF`; czekający `->` pomijani). Urządzenie
-/// może się nie zgadzać (btrfs, kontener) — wtedy wystarczy pid z pliku blokady.
+/// Pid of the owner of the `flock` lock on a file (`dev`, `ino`) per the contents of `/proc/locks`
+/// (`1: FLOCK  ADVISORY  WRITE 1234 08:02:131 0 EOF`; waiting `->` entries are skipped). The device
+/// may not match (btrfs, container) — then the pid from the lock file is enough.
 pub fn flock_holder(text: &str, dev: u64, ino: u64, file_pid: Option<u32>) -> Option<u32> {
     for line in text.lines() {
         if line.contains("->") {
@@ -205,13 +205,13 @@ fn proc_is_diktilo(pid: u32) -> bool {
         .unwrap_or(false)
 }
 
-/// Czy ktoś trzyma `daemon.lock` — bez `flock` (okno nigdy nie bierze blokady usługi).
+/// Whether someone holds `daemon.lock` — without `flock` (the window never takes the service's lock).
 pub fn probe_lock(path: &Path) -> LockProbe {
     let locks = std::fs::read_to_string("/proc/locks").ok();
     probe_lock_with(path, locks.as_deref(), proc_is_diktilo)
 }
 
-/// [`probe_lock`] z jawnym `/proc/locks` i sprawdzeniem procesu (testy).
+/// [`probe_lock`] with an explicit `/proc/locks` and a process check (tests).
 pub fn probe_lock_with(
     path: &Path,
     proc_locks: Option<&str>,
@@ -230,14 +230,14 @@ pub fn probe_lock_with(
             };
         }
     }
-    // zapasowo (np. /proc/locks bez wpisów z innej przestrzeni pid): pid z pliku żyje i to diktilo
+        // fallback (e.g. /proc/locks without entries from another pid namespace): the pid from the file is alive and it is diktilo
     match file_pid {
         Some(p) if p != std::process::id() && alive_diktilo(p) => LockProbe::Held { pid: Some(p) },
         _ => LockProbe::Free,
     }
 }
 
-/// Odczyt `stato.json` mostu (pola jak [`diktilo_core::stato::Stato`]).
+/// Reading the bridge's `stato.json` (fields as in [`diktilo_core::stato::Stato`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct StatoView {
@@ -251,7 +251,7 @@ pub struct StatoView {
 }
 
 impl StatoView {
-    /// Nagrywa albo rozpoznaje — restart przerwałby dyktowanie. Nieznany stan też (ostrożnie).
+        /// Recording or transcribing — a restart would interrupt dictation. An unknown state too (to be safe).
     pub fn busy(&self) -> bool {
         !matches!(self.stan.as_str(), "bezczynny" | "gotowe" | "blad")
     }
@@ -267,7 +267,7 @@ impl StatoView {
     }
 }
 
-/// `stato.json` z katalogu mostu (zwykły plik ≤ 256 KiB; brak/niepoprawny = `None`).
+/// `stato.json` from the bridge directory (a regular file ≤ 256 KiB; missing/invalid = `None`).
 pub fn read_stato(dir: &Path) -> Option<StatoView> {
     let path = dir.join(diktilo_core::stato::STATO_FILE);
     let meta = std::fs::symlink_metadata(&path).ok()?;
@@ -283,19 +283,19 @@ pub fn read_stato(dir: &Path) -> Option<StatoView> {
     serde_json::from_str(&s).ok()
 }
 
-/// Czy `<dir>/ctl` jest kolejką FIFO.
+/// Whether `<dir>/ctl` is a FIFO.
 pub fn ctl_available(dir: &Path) -> bool {
     std::fs::symlink_metadata(dir.join(diktilo_core::stato::CTL_FILE))
         .map(|m| m.file_type().is_fifo())
         .unwrap_or(false)
 }
 
-/// Polecenie do FIFO `ctl` mostu.
+/// A command to the bridge's `ctl` FIFO.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ctl {
-    /// `start wpisz` — tekst trafia do okna z fokusem (desktop).
+        /// `start wpisz` — the text goes to the focused window (desktop).
     Start,
-    /// `start plik` — bez wklejania, wynik tylko w `stato.json`/oknie (Deck: fokus ma samo okno).
+        /// `start plik` — no pasting, the result only in `stato.json`/the window (Deck: the window itself has focus).
     StartFile,
     Stop,
     Cancel,
@@ -312,7 +312,7 @@ impl Ctl {
     }
 }
 
-/// Kto pisze do `ctl`: nazwa programu, tryb (`tikety` albo zwykłe okno) i PID — bez spacji.
+/// Who writes to `ctl`: program name, mode (`tikety` or an ordinary window) and PID — no spaces.
 fn ctl_source() -> String {
     let exe = std::env::current_exe()
         .ok()
@@ -323,8 +323,8 @@ fn ctl_source() -> String {
     format!("z={exe}:{}:{}", if tikety { "tikety" } else { "glowne" }, std::process::id())
 }
 
-/// Wysyła polecenie do `<dir>/ctl`: tylko FIFO, otwarcie nieblokujące (brak czytelnika =
-/// usługa nie słucha → [`CommandError::NotRunning`]).
+/// Sends a command to `<dir>/ctl`: FIFO only, non-blocking open (no reader =
+/// the service is not listening → [`CommandError::NotRunning`]).
 pub fn send_ctl(dir: &Path, cmd: Ctl) -> Result<(), CommandError> {
     let path = dir.join(diktilo_core::stato::CTL_FILE);
     if !ctl_available(dir) {
@@ -338,30 +338,30 @@ pub fn send_ctl(dir: &Path, cmd: Ctl) -> Result<(), CommandError> {
             Some(libc::ENXIO) => CommandError::NotRunning,
             _ => CommandError::Failed(format!("kolejka ctl usługi: {e}")),
         })?;
-    // linia < PIPE_BUF — zapis atomowy; znacznik źródła (`z=…`) trafia do dziennika usługi
-    // (TASK-86: ustalanie, kto zleca nagranie), a parser po stronie usługi ignoruje dalsze słowa
+        // line < PIPE_BUF — the write is atomic; the source tag (`z=…`) goes to the service's journal
+        // (TASK-86: working out who orders a recording), and the parser on the service side ignores further words
     let line = cmd.line().trim_end().to_string() + " " + &ctl_source() + "\n";
     f.write_all(line.as_bytes())
         .map_err(|e| CommandError::Failed(format!("kolejka ctl usługi: {e}")))
 }
 
-/// Gdzie okno szuka usługi.
+/// Where the window looks for the service.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServicePaths {
-    /// `<state_dir>/daemon.lock` usługi.
+        /// The service's `<state_dir>/daemon.lock`.
     pub lock: PathBuf,
-    /// `app_bridge_dir` z configu (most `stato.json` + `ctl`); `None` = most wyłączony.
+        /// `app_bridge_dir` from the config (the `stato.json` + `ctl` bridge); `None` = bridge disabled.
     pub bridge_dir: Option<PathBuf>,
 }
 
-/// Jeden odczyt stanu usługi.
+/// One reading of the service state.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Snapshot {
     pub running: bool,
     pub pid: Option<u32>,
-    /// `stato.json` (tylko gdy usługa działa — po jej końcu plik bywa nieaktualny).
+        /// `stato.json` (only when the service is running — after it ends the file may be stale).
     pub stato: Option<StatoView>,
-    /// FIFO `ctl` istnieje.
+    /// The `ctl` FIFO exists.
     pub control: bool,
 }
 
@@ -387,7 +387,7 @@ impl ServicePaths {
 }
 
 impl Snapshot {
-    /// Usługa działa, most jest i nic nie jest nagrywane ani rozpoznawane.
+        /// The service is running, the bridge exists and nothing is being recorded or transcribed.
     pub fn idle_for_restart(&self) -> bool {
         self.running && self.stato.as_ref().is_some_and(|s| !s.busy())
     }
@@ -406,7 +406,7 @@ impl Snapshot {
     }
 }
 
-/// Co robi usługa (pole `activity` zdarzenia `service`).
+/// What the service is doing (the `activity` field of the `service` event).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Activity {
@@ -419,9 +419,9 @@ pub enum Activity {
 }
 
 // ---------------------------------------------------------------------------------------------
-// stato.json → zdarzenia rdzenia
+// stato.json → core events
 
-/// Zamienia kolejne odczyty `stato.json` na `Event` (dla `events::pump` i ekranów okna).
+/// Turns successive `stato.json` readings into `Event`s (for `events::pump` and window screens).
 #[derive(Debug, Default)]
 pub struct StatoFollower {
     last: Option<(RecordingState, u64)>,
@@ -442,7 +442,7 @@ impl StatoFollower {
         };
         let mut out = Vec::new();
         let Some(last) = self.last else {
-            // pierwszy odczyt: wynik/błąd poprzedniego nagrania to nie nowe zdarzenie
+                        // first reading: the result/error of a previous recording is not a new event
             let st = match state {
                 RecordingState::Done | RecordingState::Error => RecordingState::Idle,
                 s => s,
@@ -504,22 +504,22 @@ impl StatoFollower {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Stosowanie zmian ustawień (TASK-65.4)
+// Applying settings changes (TASK-65.4)
 
-/// Stan zastosowania zmian (pole `apply` zdarzenia `service`).
+/// State of applying changes (the `apply` field of the `service` event).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApplyStatus {
-    /// Brak niezastosowanych zmian.
+    /// No unapplied changes.
     None,
-    /// Zmiana zapisana, restart czeka na bezczynność usługi (koniec nagrania) i ciszę zapisów.
+        /// Change saved, the restart waits for the service to be idle (end of recording) and for writes to go quiet.
     Waiting,
-    /// Restart zlecony, czekamy, aż usługa wróci.
+        /// Restart ordered, waiting for the service to come back.
     Applying,
-    /// Usługa działa z nowymi ustawieniami (albo nie działała — wczyta je przy starcie).
+        /// The service runs with the new settings (or was not running — it will load them at startup).
     Applied,
     Failed,
-    /// Okno nie restartuje tego demona samo (desktop / brak mostu) — trzeba ręcznie.
+        /// The window does not restart this daemon itself (desktop / no bridge) — it has to be done manually.
     Manual,
 }
 
@@ -539,7 +539,7 @@ enum Phase {
     Manual,
 }
 
-/// Czysta maszyna „kiedy restartować usługę po zapisie” (bez okna i bez D-Bus; czas z zewnątrz).
+/// A pure "when to restart the service after a save" machine (no window and no D-Bus; time from outside).
 #[derive(Debug, Clone)]
 pub struct ApplyMachine {
     auto: bool,
@@ -551,15 +551,15 @@ pub struct ApplyMachine {
     message: Option<String>,
 }
 
-/// Decyzja maszyny.
+/// The machine's decision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApplyAction {
-    /// Sprawdź stan jeszcze raz ([`ApplyMachine::confirm`]) i zrestartuj usługę.
+        /// Check the state once more ([`ApplyMachine::confirm`]) and restart the service.
     Restart,
 }
 
 impl ApplyMachine {
-    /// `auto` = okno samo restartuje usługę (tryb wymuszony flagą); `quiet` = [`QUIET`].
+        /// `auto` = the window restarts the service itself (mode forced by the flag); `quiet` = [`QUIET`].
     pub fn new(auto: bool, quiet: Duration) -> Self {
         Self {
             auto,
@@ -572,7 +572,7 @@ impl ApplyMachine {
         }
     }
 
-    /// Zapisano config / tryby.
+    /// Config / modes saved.
     pub fn saved(&mut self, now: Instant) {
         self.last_save = Some(now);
         if !self.auto {
@@ -590,7 +590,7 @@ impl ApplyMachine {
         }
     }
 
-    /// Kolejny odczyt stanu usługi.
+        /// Next reading of the service state.
     pub fn observe(&mut self, now: Instant, snap: &Snapshot) -> Option<ApplyAction> {
         if snap.idle_for_restart() {
             self.idle_since.get_or_insert(now);
@@ -646,8 +646,8 @@ impl ApplyMachine {
         None
     }
 
-    /// Świeży odczyt tuż przed restartem: `true` = restartuj teraz (usługa dalej bezczynna).
-    /// Gdy w międzyczasie zaczęło się nagranie — nie restartuje i czeka dalej.
+        /// A fresh reading right before the restart: `true` = restart now (the service is still idle).
+        /// If a recording started in the meantime — it does not restart and keeps waiting.
     pub fn confirm(&mut self, now: Instant, fresh: &Snapshot) -> bool {
         if self.phase != Phase::Waiting {
             return false;
@@ -664,7 +664,7 @@ impl ApplyMachine {
         true
     }
 
-    /// Restart nie poszedł (błąd D-Bus).
+        /// The restart did not go through (D-Bus error).
     pub fn restart_failed(&mut self, msg: String) {
         self.phase = Phase::Failed;
         self.again = false;
@@ -688,23 +688,23 @@ impl ApplyMachine {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Stan dla okna
+// State for the window
 
-/// Payload zdarzenia `service` i odpowiedź `get_service`.
+/// Payload of the `service` event and the response of `get_service`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ServiceStatus {
-    /// Okno jest interfejsem usługi (bez własnego demona).
+        /// The window is the service's interface (no daemon of its own).
     pub interface: bool,
-    /// Tryb tylko-interfejs włączony flagą (usługa systemd).
+        /// Interface-only mode enabled by the flag (systemd service).
     pub forced: bool,
     pub running: bool,
-    /// Zlecono start, usługa jeszcze nie wzięła blokady.
+        /// Start ordered, the service has not yet taken the lock.
     pub starting: bool,
     pub pid: Option<u32>,
     pub activity: Activity,
-    /// Most `stato.json` włączony w configu.
+        /// The `stato.json` bridge is enabled in the config.
     pub bridge: bool,
-    /// Przyciski nagrywania działają (FIFO `ctl`).
+        /// The recording buttons work (the `ctl` FIFO).
     pub control: bool,
     pub message: Option<String>,
     pub apply: ApplyStatus,
@@ -712,7 +712,7 @@ pub struct ServiceStatus {
 }
 
 impl ServiceStatus {
-    /// Okno z własnym demonem (desktop, jak przed TASK-65.1) — pasek stanu usługi ukryty.
+        /// A window with its own daemon (desktop, as before TASK-65.1) — the service status bar is hidden.
     pub fn own_daemon() -> Self {
         Self {
             interface: false,
@@ -746,8 +746,8 @@ struct LinkState {
     last_sent: Option<ServiceStatus>,
 }
 
-/// Polecenie startu nagrania z okna wg układu: Deck → `start plik` (okno ma fokus, nic się nie
-/// wkleja, wynik widać w oknie), desktop → `start wpisz`.
+/// Command to start a recording from the window per layout: Deck → `start plik` (the window has focus, nothing is
+/// pasted, the result is visible in the window), desktop → `start wpisz`.
 pub fn start_ctl(ui: crate::window::UiMode) -> Ctl {
     match ui {
         crate::window::UiMode::Deck => Ctl::StartFile,
@@ -755,10 +755,10 @@ pub fn start_ctl(ui: crate::window::UiMode) -> Ctl {
     }
 }
 
-/// Połączenie okna z usługą: stan, start, sterowanie nagraniem, stosowanie zmian.
+/// The window's connection to the service: state, start, recording control, applying changes.
 pub struct ServiceLink {
     forced: bool,
-    /// Polecenie przycisku Nagrywaj ([`start_ctl`]).
+    /// The command of the Nagrywaj (Record) button ([`start_ctl`]).
     start_cmd: Ctl,
     paths: ServicePaths,
     manager: Arc<dyn ServiceManager>,
@@ -768,12 +768,12 @@ pub struct ServiceLink {
 }
 
 impl ServiceLink {
-    /// `forced` = tryb tylko-interfejs z flagi (wtedy okno samo restartuje usługę po zapisie).
+        /// `forced` = interface-only mode from the flag (the window then restarts the service itself after a save).
     pub fn new(forced: bool, paths: ServicePaths, manager: Arc<dyn ServiceManager>) -> Self {
         Self::with_timing(forced, paths, manager, POLL, QUIET)
     }
 
-    /// Jak [`Self::new`] z własnymi czasami (testy).
+        /// Like [`Self::new`] with custom times (tests).
     pub fn with_timing(
         forced: bool,
         paths: ServicePaths,
@@ -799,13 +799,13 @@ impl ServiceLink {
         }
     }
 
-    /// Układ okna decyduje o celu nagrania z przycisku ([`start_ctl`]).
+        /// The window layout decides the recording target from the button ([`start_ctl`]).
     pub fn with_ui(mut self, ui: crate::window::UiMode) -> Self {
         self.start_cmd = start_ctl(ui);
         self
     }
 
-    /// Polecenie, które wysyła przycisk Nagrywaj.
+        /// The command sent by the Nagrywaj (Record) button.
     pub fn start_cmd(&self) -> Ctl {
         self.start_cmd
     }
@@ -835,13 +835,13 @@ impl ServiceLink {
         }
     }
 
-    /// Bieżący stan (ostatni odczyt).
+        /// Current state (the last reading).
     pub fn status(&self) -> ServiceStatus {
         let st = self.lock();
         self.compute(&st)
     }
 
-    /// Przycisk „Uruchom usługę”.
+        /// The "Uruchom usługę" (Start the service) button.
     pub async fn start(&self) -> Result<(), CommandError> {
         let res = self.manager.start().await;
         {
@@ -858,7 +858,7 @@ impl ServiceLink {
         res.map_err(CommandError::Failed)
     }
 
-    /// Nagrywaj / Zakończ / Anuluj → FIFO `ctl` mostu.
+        /// Nagrywaj / Zakończ / Anuluj (Record / Finish / Cancel) → the bridge's `ctl` FIFO.
     pub fn control(&self, cmd: Ctl) -> Result<(), CommandError> {
         let dir = self
             .paths
@@ -870,14 +870,14 @@ impl ServiceLink {
         res
     }
 
-    /// Zapisano ustawienia (config, tryby, cele).
+    /// Settings saved (config, modes, targets).
     pub fn config_saved(&self) {
         self.lock().apply.saved(Instant::now());
         self.wake.notify_one();
     }
 
-    /// Jeden krok: odczyt stanu, zdarzenia ze `stato.json`, ewentualny restart. Zwraca zdarzenia
-    /// rdzenia do wstrzyknięcia i nowy stan, jeśli się zmienił.
+        /// One step: read the state, events from `stato.json`, a possible restart. Returns the core events
+        /// to inject and the new state, if it changed.
     pub async fn step(&self, now: Instant) -> (Vec<Event>, Option<ServiceStatus>) {
         let snap = self.paths.snapshot();
         let (events, action) = {
@@ -895,7 +895,7 @@ impl ServiceLink {
             (events, action)
         };
         if action == Some(ApplyAction::Restart) {
-            // wyścig: nagranie mogło ruszyć od poprzedniego odczytu — sprawdź tuż przed restartem
+                        // race: a recording may have started since the previous reading — check right before the restart
             let fresh = self.paths.snapshot();
             let go = self.lock().apply.confirm(now, &fresh);
             if go {
@@ -917,8 +917,8 @@ impl ServiceLink {
     }
 }
 
-/// Pętla stanu usługi do `shutdown`: zdarzenia ze `stato.json` idą kanałem rdzenia (pompa okna
-/// emituje je jak z własnego demona), stan usługi — do `sink` jako `service`.
+/// The service state loop until `shutdown`: events from `stato.json` go through the core channel (the window's pump
+/// emits them as from its own daemon), the service state — to `sink` as `service`.
 pub async fn watch<S, F>(gui: Arc<GuiCore>, link: Arc<ServiceLink>, shutdown: S, mut sink: F)
 where
     S: Future<Output = ()>,
@@ -1012,7 +1012,7 @@ mod tests {
                     2: -> FLOCK  ADVISORY  WRITE 777 08:02:131 0 EOF\n";
         assert_eq!(flock_holder(text, dev, 131, None), Some(1234));
         assert_eq!(flock_holder(text, dev, 132, None), None);
-        // inne urządzenie (btrfs/kontener): wystarczy zgodny pid z pliku blokady
+                // another device (btrfs/container): a matching pid from the lock file is enough
         assert_eq!(flock_holder(text, 0, 131, None), None);
         assert_eq!(flock_holder(text, 0, 131, Some(1234)), Some(1234));
     }
@@ -1020,7 +1020,7 @@ mod tests {
     #[test]
     fn follower_maps_a_dictation_cycle() {
         let mut f = StatoFollower::new();
-        // start okna przy starym wyniku: bez wyniku i bez stanu done
+                // window start with an old result: no result and no done state
         let mut old = stato("gotowe", 3);
         old.tekst = "stare".into();
         assert!(f.observe(&snap(true, Some(1), Some(old))).is_empty());
@@ -1050,7 +1050,7 @@ mod tests {
             }
         );
         assert!(f.observe(&snap(true, Some(1), Some(done))).is_empty());
-        // usługa padła → idle
+                // the service died → idle
         assert_eq!(
             f.observe(&snap(false, None, None)),
             vec![Event::State {
@@ -1080,19 +1080,19 @@ mod tests {
         assert_eq!(m.status(), ApplyStatus::None);
         m.saved(t0);
         assert_eq!(m.status(), ApplyStatus::Waiting);
-        // nagranie trwa: żadnego restartu, ile by nie czekać
+                // recording in progress: no restart, however long we wait
         for s in 0..60 {
             assert_eq!(m.observe(t0 + Duration::from_secs(s), &rec), None);
         }
         assert_eq!(m.status(), ApplyStatus::Waiting);
-        // koniec nagrania: restart dopiero po QUIET bezczynności
+                // end of recording: restart only after QUIET of idleness
         let t1 = t0 + Duration::from_secs(61);
         assert_eq!(m.observe(t1, &idle), None);
         assert_eq!(m.observe(t1 + Duration::from_millis(1_000), &idle), None);
         assert_eq!(m.observe(t1 + Q, &idle), Some(ApplyAction::Restart));
         assert!(m.confirm(t1 + Q, &idle));
         assert_eq!(m.status(), ApplyStatus::Applying);
-        // usługa wraca z nowym pid → zastosowano
+                // the service comes back with a new pid → applied
         let back = snap(true, Some(11), Some(stato("bezczynny", 0)));
         assert_eq!(m.observe(t1 + Q + Duration::from_secs(1), &back), None);
         assert_eq!(m.status(), ApplyStatus::Applied);
@@ -1124,10 +1124,10 @@ mod tests {
         m.observe(t0, &idle);
         m.saved(t0);
         assert_eq!(m.observe(t0 + Q, &idle), Some(ApplyAction::Restart));
-        // świeży odczyt tuż przed restartem: nagranie ruszyło → bez restartu
+                // fresh reading right before the restart: the recording started → no restart
         assert!(!m.confirm(t0 + Q, &rec));
         assert_eq!(m.status(), ApplyStatus::Waiting);
-        // i nie od razu po powrocie do bezczynności
+                // and not right after returning to idleness
         assert_eq!(m.observe(t0 + Q * 2, &idle), None);
         assert_eq!(m.observe(t0 + Q * 3, &idle), Some(ApplyAction::Restart));
     }
@@ -1135,21 +1135,21 @@ mod tests {
     #[test]
     fn apply_edge_cases() {
         let t0 = Instant::now();
-        // usługa nie działa → wczyta przy starcie
+                // the service is not running → it will load at startup
         let mut m = ApplyMachine::new(true, Q);
         m.saved(t0);
         m.observe(t0, &snap(false, None, None));
         assert_eq!(m.status(), ApplyStatus::Applied);
-        // bez mostu nie wiadomo, czy trwa nagranie → ręcznie
+                // without the bridge it is unknown whether a recording is in progress → manual
         let mut m = ApplyMachine::new(true, Q);
         m.saved(t0);
         m.observe(t0, &snap(true, Some(1), None));
         assert_eq!(m.status(), ApplyStatus::Manual);
-        // desktop (cudzy demon) → ręcznie
+                // desktop (someone else's daemon) → manual
         let mut m = ApplyMachine::new(false, Q);
         m.saved(t0);
         assert_eq!(m.status(), ApplyStatus::Manual);
-        // zapis w trakcie restartu → drugi restart; usługa nie wraca → błąd
+                // a save during a restart → a second restart; the service does not come back → error
         let idle = snap(true, Some(10), Some(stato("bezczynny", 1)));
         let mut m = ApplyMachine::new(true, Q);
         m.observe(t0, &idle);
@@ -1161,7 +1161,7 @@ mod tests {
             t0 + Q + Duration::from_millis(100),
             &snap(false, None, None),
         );
-        m.observe(t0 + Q + Duration::from_millis(900), &idle); // ten sam pid, ale był „down”
+        m.observe(t0 + Q + Duration::from_millis(900), &idle); // same pid, but it was "down"
         assert_eq!(m.status(), ApplyStatus::Waiting);
         assert_eq!(m.observe(t0 + Q * 3, &idle), Some(ApplyAction::Restart));
         assert!(m.confirm(t0 + Q * 3, &idle));

@@ -1,19 +1,19 @@
-//! Magazyn historii transkrypcji (TASK-47): JSON Lines w
-//! `~/.local/share/diktilo/historia.jsonl` (katalog `0700`, plik `0600`).
+//! Transcription history store (TASK-47): JSON Lines in
+//! `~/.local/share/diktilo/historia.jsonl` (directory `0700`, file `0600`).
 //!
-//! - dopisanie = `O_APPEND` + jeden `write` całej linii + `fsync` (bez zależności C);
-//! - usunięcie = przepisanie pliku atomowo ([`crate::paths::write_atomic_private`]);
-//!   nieparsowalne linie są pomijane przy odczycie, ale zachowywane przy przepisaniu;
-//! - lista i wyszukiwanie od najnowszych (odwrotna kolejność dopisania), z paginacją;
-//! - wyszukiwanie: podciąg bez rozróżniania wielkości liter i znaków diakrytycznych
-//!   ([`crate::util::fold`]) w tekście surowym i końcowym.
+//! - append = `O_APPEND` + a single `write` of the whole line + `fsync` (no C dependency);
+//! - delete = rewriting the file atomically ([`crate::paths::write_atomic_private`]);
+//!   unparseable lines are skipped on read, but preserved on rewrite;
+//! - listing and search newest first (reverse of append order), with pagination;
+//! - search: a substring ignoring case and diacritics
+//!   ([`crate::util::fold`]) in the raw and final text.
 //!
-//! Zapisy w obrębie procesu są szeregowane mutexem, a między procesami (usługa `diktilo run`
-//! dopisuje, okno czyta i usuwa — TASK-65.2) advisory `flock` na pliku `historia.jsonl.lock`
-//! obok magazynu: dopis i usunięcie wykluczają się, więc usunięcie w oknie nie zgubi wpisu
-//! dopisanego w tej samej chwili przez usługę. Odczyt nie blokuje: dopis (`O_APPEND`, jedna
-//! linia) i atomowa podmiana pliku dają czytelnikowi albo stary, albo nowy stan, a ułamek
-//! linii jest pomijany jak każda uszkodzona.
+//! Writes within a process are serialized by a mutex, and between processes (the `diktilo run` service
+//! appends, the window reads and deletes — TASK-65.2) by an advisory `flock` on the file `historia.jsonl.lock`
+//! next to the store: append and delete exclude each other, so a delete in the window will not lose an entry
+//! appended at the same moment by the service. Reads do not block: an append (`O_APPEND`, a single
+//! line) and an atomic file replacement give the reader either the old or the new state, and a fragment of a
+//! line is skipped like any corrupted one.
 
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -27,17 +27,17 @@ use crate::error::Result;
 use crate::paths;
 use crate::util;
 
-/// Źródło transkrypcji.
+/// Transcription source.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HistorySource {
-    /// Strumień realtime speaches.
+    /// speaches realtime stream.
     Realtime,
-    /// Zapytanie batch `/v1/audio/transcriptions` (fallback).
+    /// Batch request `/v1/audio/transcriptions` (fallback).
     Batch,
-    /// Lokalny model (na przyszłość).
+    /// Local model (for the future).
     Local,
-    /// large-v3 na Macu przez usługę korekto.
+    /// large-v3 on the Mac via the `korekto` service.
     Remote,
 }
 
@@ -52,37 +52,37 @@ impl From<crate::realtime::TranscriptSource> for HistorySource {
     }
 }
 
-/// Jeden wpis historii (jedna linia JSON).
+/// A single history entry (one JSON line).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HistoryRecord {
-    /// Identyfikator w stylu ULID ([`util::new_id`]).
+    /// ULID-style identifier ([`util::new_id`]).
     pub id: String,
-    /// Chwila zapisu, RFC 3339 UTC.
+    /// Time of writing, RFC 3339 UTC.
     pub time: String,
-    /// Transkrypt przed poprawką.
+    /// Transcript before enhancement.
     pub raw_text: String,
-    /// Tekst dostarczony użytkownikowi (po łańcuchu i LLM).
+    /// Text delivered to the user (after the chain and the LLM).
     pub final_text: String,
-    /// Tryb (id profilu wyjścia), jeśli znany.
+    /// Mode (output profile id), if known.
     #[serde(default)]
     pub mode: Option<String>,
-    /// Długość nagrania [s].
+    /// Recording length [s].
     pub duration_secs: f64,
-    /// Język dyktowania (`None` = autodetekcja).
+    /// Dictation language (`None` = autodetect).
     #[serde(default)]
     pub language: Option<String>,
     pub source: HistorySource,
-    /// Wspólny identyfikator odcinków jednej wypowiedzi (TASK-70, ciągły bufor); `None` =
-    /// wypowiedź z jednego odcinka. Pomijany w JSON, gdy pusty (stare wpisy bez zmian).
+    /// Shared identifier of the segments of one utterance (TASK-70, continuous buffer); `None` =
+    /// a single-segment utterance. Omitted from JSON when empty (old entries unchanged).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub utterance: Option<String>,
-    /// Numer odcinka w wypowiedzi (od 1), razem z `utterance`.
+    /// Segment number within the utterance (from 1), together with `utterance`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub part: Option<u32>,
 }
 
 impl HistoryRecord {
-    /// Nowy wpis z bieżącym czasem i świeżym id.
+    /// A new entry with the current time and a fresh id.
     pub fn new(
         raw_text: impl Into<String>,
         final_text: impl Into<String>,
@@ -105,7 +105,7 @@ impl HistoryRecord {
         }
     }
 
-    /// Oznacza wpis jako odcinek `part` wypowiedzi `utterance` (TASK-70 AC1).
+    /// Marks the entry as segment `part` of the utterance `utterance` (TASK-70 AC1).
     pub fn with_utterance(mut self, utterance: impl Into<String>, part: u32) -> Self {
         self.utterance = Some(utterance.into());
         self.part = Some(part);
@@ -113,15 +113,15 @@ impl HistoryRecord {
     }
 }
 
-/// Strona wyników.
+/// Results page.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct HistoryPage {
     pub items: Vec<HistoryRecord>,
-    /// Liczba wszystkich pasujących wpisów (przed paginacją).
+    /// Number of all matching entries (before pagination).
     pub total: usize,
 }
 
-/// Czy plik jest pusty albo jego ostatni bajt to `\n` (odczyt jednego bajtu z końca)?
+/// Whether the file is empty or its last byte is `\n` (reads one byte from the end)?
 fn ends_with_newline_or_empty(f: &std::fs::File) -> std::io::Result<bool> {
     use std::os::unix::fs::FileExt;
     let len = f.metadata()?.len();
@@ -133,7 +133,7 @@ fn ends_with_newline_or_empty(f: &std::fs::File) -> std::io::Result<bool> {
     Ok(b[0] == b'\n')
 }
 
-/// Magazyn historii w jednym pliku JSONL.
+/// History store in a single JSONL file.
 #[derive(Debug)]
 pub struct HistoryStore {
     path: PathBuf,
@@ -148,7 +148,7 @@ impl HistoryStore {
         }
     }
 
-    /// Domyślne położenie ([`paths::history_path`], respektuje `DIKTILO_DATA_DIR`).
+    /// Default location ([`paths::history_path`], respects `DIKTILO_DATA_DIR`).
     pub fn open_default() -> Result<Self> {
         Ok(Self::new(paths::history_path()?))
     }
@@ -161,8 +161,8 @@ impl HistoryStore {
         self.lock.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Blokada międzyprocesowa (patrz nagłówek modułu); zwalniana przy zamknięciu pliku.
-    /// Brak możliwości założenia blokady nie blokuje zapisu — to zabezpieczenie dodatkowe.
+    /// Inter-process lock (see the module header); released when the file is closed.
+    /// Being unable to create the lock does not block writing — it is an additional safeguard.
     fn xlock(&self) -> Option<std::fs::File> {
         use std::os::unix::io::AsRawFd;
         let mut name = self.path.clone().into_os_string();
@@ -174,7 +174,7 @@ impl HistoryStore {
             .mode(0o600)
             .open(PathBuf::from(name))
             .ok()?;
-        // SAFETY: flock na prawidłowym deskryptorze własnego pliku.
+        // SAFETY: flock on a valid descriptor of our own file.
         let rc = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) };
         (rc == 0).then_some(f)
     }
@@ -186,7 +186,7 @@ impl HistoryStore {
             .unwrap_or(Path::new("."))
     }
 
-    /// Dopisuje wpis (linia + `fsync`). Katalog `0700`, plik `0600`.
+    /// Appends an entry (line + `fsync`). Directory `0700`, file `0600`.
     pub fn append(&self, rec: &HistoryRecord) -> Result<()> {
         let mut line = serde_json::to_string(rec)
             .map_err(|e| crate::error::Error::Config(format!("historia: {e}")))?;
@@ -200,12 +200,12 @@ impl HistoryStore {
             .create(true)
             .mode(0o600)
             .open(&self.path)?;
-        // plik mógł istnieć z luźniejszymi uprawnieniami
+        // the file may have existed with looser permissions
         f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        // F3 (TASK-57): przerwany dopis (ENOSPC, awaria) zostawia ułamek linii bez `\n` —
-        // separator przed nowym rekordem, żeby nie przykleił się do uszkodzonej linii
-        // (ta jest pomijana przy odczycie, nowy rekord przeżywa). Jeden `write_all` — przy
-        // `O_APPEND` separator i rekord trafiają razem na koniec pliku.
+        // F3 (TASK-57): an interrupted append (ENOSPC, crash) leaves a line fragment without `\n` —
+        // a separator before the new record, so it does not stick to the corrupted line
+        // (that one is skipped on read, the new record survives). A single `write_all` — with
+        // `O_APPEND` the separator and the record land together at the end of the file.
         if !ends_with_newline_or_empty(&f)? {
             line.insert(0, '\n');
         }
@@ -214,7 +214,7 @@ impl HistoryStore {
         Ok(())
     }
 
-    /// Surowe linie pliku (brak pliku = pusto).
+    /// Raw lines of the file (no file = empty).
     fn read_lines(&self) -> Result<Vec<String>> {
         match std::fs::read_to_string(&self.path) {
             Ok(s) => Ok(s.lines().map(str::to_owned).collect()),
@@ -223,7 +223,7 @@ impl HistoryStore {
         }
     }
 
-    /// Wszystkie poprawne wpisy, od najnowszych.
+    /// All valid entries, newest first.
     fn all_newest_first(&self) -> Result<Vec<HistoryRecord>> {
         let lines = {
             let _g = self.guard();
@@ -251,13 +251,13 @@ impl HistoryStore {
         }
     }
 
-    /// Strona wpisów od najnowszych.
+    /// A page of entries, newest first.
     pub fn list(&self, offset: usize, limit: usize) -> Result<HistoryPage> {
         Ok(Self::page(self.all_newest_first()?, offset, limit))
     }
 
-    /// Wyszukiwanie podciągu (bez wielkości liter i diakrytyków) w tekście surowym i końcowym.
-    /// Puste zapytanie = [`Self::list`].
+    /// Substring search (ignoring case and diacritics) in the raw and final text.
+    /// Empty query = [`Self::list`].
     pub fn search(&self, query: &str, offset: usize, limit: usize) -> Result<HistoryPage> {
         let q = util::fold(query.trim());
         let all = self.all_newest_first()?;
@@ -273,15 +273,15 @@ impl HistoryStore {
         Ok(Self::page(hits, offset, limit))
     }
 
-    /// Wpis o danym id.
+    /// Entry with the given id.
     pub fn get(&self, id: &str) -> Result<Option<HistoryRecord>> {
         Ok(self.all_newest_first()?.into_iter().find(|r| r.id == id))
     }
 
-    /// Usuwa wpis (przepisanie pliku atomowo). `false` = nie było takiego id.
+    /// Deletes an entry (atomic file rewrite). `false` = there was no such id.
     pub fn delete(&self, id: &str) -> Result<bool> {
         let _g = self.guard();
-        // katalog musi istnieć dla pliku blokady; brak katalogu = brak historii = nic do usunięcia
+        // the directory must exist for the lock file; no directory = no history = nothing to delete
         let _x = self.dir().is_dir().then(|| self.xlock()).flatten();
         let lines = self.read_lines()?;
         let before = lines.len();
@@ -306,7 +306,7 @@ impl HistoryStore {
         Ok(true)
     }
 
-    /// Liczba poprawnych wpisów.
+    /// Number of valid entries.
     pub fn count(&self) -> Result<usize> {
         Ok(self.all_newest_first()?.len())
     }

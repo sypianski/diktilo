@@ -1,8 +1,8 @@
-// Jedno źródło prawdy nazw komend okna (TASK-55). Plik bez zależności — same stałe —
-// bo dołącza go też `src-tauri/build.rs` (`include!`) do wygenerowania uprawnień ACL
-// `allow-<komenda>` (tauri_build::AppManifest::commands). Nazwy 1:1 z `ui/js/bridge.js`.
+// Single source of truth for the window command names (TASK-55). A dependency-free file — constants only —
+// because `src-tauri/build.rs` also includes it (`include!`) to generate the ACL permissions
+// `allow-<command>` (tauri_build::AppManifest::commands). Names 1:1 with `ui/js/bridge.js`.
 
-/// Komendy obsługiwane przez dyspozytor ([`crate::GuiCore::dispatch`]).
+/// Commands handled by the dispatcher ([`crate::GuiCore::dispatch`]).
 pub const COMMANDS: &[&str] = &[
     "get_config",
     "set_config",
@@ -23,19 +23,19 @@ pub const COMMANDS: &[&str] = &[
     "stop_recording",
     "cancel_recording",
     "get_state",
-    // TASK-80: motyw okna na Decku idzie za tłem terminala (profil Konsole ustawiany przez sunilo)
+    // TASK-80: the window theme on the Deck follows the terminal background (Konsole profile set by sunilo)
     "terminal_theme",
-    // TASK-65.1: okno jako interfejs usługi diktilo.service
+    // TASK-65.1: window as the interface of the diktilo.service service
     "get_service",
     "start_service",
-    // fidbek z oknem: formularz z polem tekstowym i przełącznikiem zrzutu
+    // feedback with a window: form with a text field and a screenshot toggle
     "fidbek_pending",
     "fidbek_send",
     "fidbek_reply",
     "fidbek_approve",
     "fidbek_dismiss",
     "fidbek_close",
-    // TASK-86: aplikacja Tikety — przegląd i poprawianie tiketów z fidbeku (`diktilo-okno --tikety`)
+    // TASK-86: Tickets app — reviewing and fixing tickets from feedback (`diktilo-okno --tikety`)
     "tikety_lista",
     "tikety_odswiez",
     "tikety_odpowiedz",
@@ -46,4 +46,11 @@ pub const COMMANDS: &[&str] = &[
     "tikety_zrzut",
     "tikety_puls",
     "tikety_wyjdz",
+    // TASK-13: tiketilo window (`diktilo-okno --tiketilo`) — the only command available to the remote page (capability `tiketilo-remote`)
+    "tiketilo_wyjdz",
 ];
+
+/// Commands that may be called EXCLUSIVELY by the remote page of the tiketilo window (capability from `remote.urls`); the local capability
+/// `main` does not grant them, and `bridge.js` does not use them.
+#[allow(dead_code)] // build.rs includes this file and does not use this list
+pub const REMOTE_COMMANDS: &[&str] = &["tiketilo_wyjdz"];

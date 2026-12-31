@@ -1,19 +1,19 @@
-// Slownik i zamiany (TASK-59.9, wybor UX 66.8 "wybor/slownik-linux"): zamiany (replacements), terminy (vocabulary) i slowa wypelniajace (filler_words).
-// Komponent bez wlasnego ekranu: view-modes.js osadza go jako trzecia zakladke Tryby (Deck) / dodatkowa sekcje (desktop), za bramka UI.featureGate.
-// Dane czyta i zapisuje WYLACZNIE przez Bridge.getConfig/setConfig (pola `replacements`, `vocabulary`, `filler_words` z GUI_FIELDS; `vocabulary_file`
-// jest chronione i tu nieruszane). Zapis = od razu przy kazdej zmianie (dodaj / edytuj / usun), patch tylko jednego pola; Bridge.setConfig scala go
-// ze swiezym configiem, wiec pozostale pola i klucze API ("***") zostaja nietkniete. Usluga i tak restartuje sie po zapisie sama (TASK-65.4).
+// Vocabulary and replacements (TASK-59.9, UX choice 66.8 "wybor/slownik-linux"): replacements, terms (vocabulary) and filler words (filler_words).
+// A component without its own screen: view-modes.js embeds it as the third Modes tab (Deck) / an extra section (desktop), behind the UI.featureGate gate.
+// It reads and writes data ONLY via Bridge.getConfig/setConfig (the `replacements`, `vocabulary`, `filler_words` fields from GUI_FIELDS; `vocabulary_file`
+// is protected and not touched here). Saving = immediately on every change (add / edit / delete), a patch of only one field; Bridge.setConfig merges it
+// with a fresh config, so the other fields and API keys ("***") stay untouched. The service restarts itself after saving anyway (TASK-65.4).
 //
-// Uklad: jedna lista "Slowa i zamiany" bez naglowkow sekcji, z odznaka rodzaju. Pierwszy wiersz = pola dodawania (oryginal | zamiennik; pusty
-// zamiennik = termin). Wiersz zamiany "oryginal -> zamiennik" + ✎, wiersz terminu "termin" + ✕; A/klik na wierszu = edycja w miejscu.
-// Pole "Szukaj w slowniku" filtruje bez wzgledu na wielkosc liter i diakrytyki (Validate.fold). Pod lista: "Slowa wypelniajace" (chipy z ✕ + dodawanie).
-// Pasek ostrzezenia tylko wtedy, gdy zaden tryb nie ma wlaczonego LLM (termin pomaga poprawiac pisownie tylko przy LLM).
-// Klawiatura ekranowa (Deck) zaslania dol: gdy pole jest edytowane (.pad-editing), reszta ekranu chowa sie (data-typing), a wiersz pol laduje u gory.
+// Layout: one list "Slowa i zamiany" (Words and replacements) without section headers, with a kind badge. The first row = the add fields (original | replacement; an empty
+// replacement = a term). A replacement row "original -> replacement" + ✎, a term row "term" + ✕; A/click on a row = in-place editing.
+// The "Szukaj w slowniku" (Search the vocabulary) field filters regardless of case and diacritics (Validate.fold). Under the list: "Slowa wypelniajace" (Filler words) (chips with ✕ + adding).
+// The warning bar only when no mode has the LLM enabled (a term helps correct spelling only with an LLM).
+// The on-screen keyboard (Deck) covers the bottom: when a field is being edited (.pad-editing), the rest of the screen hides (data-typing), and the field row lands at the top.
 (function () {
   var h = UI.h, t = I18n.t, F = Forms, V = Validate;
 
-  // o.data   = wspolny obiekt {replacements:[[o,r]], vocabulary:[], filler_words:[], error:null|string} (wlasnosc view-modes; tu aktualizowany po zapisie)
-  // o.hasLlm = () => bool (czy jakikolwiek tryb ma enhance), o.onOpenModes = () => void
+  // o.data   = the shared object {replacements:[[o,r]], vocabulary:[], filler_words:[], error:null|string} (owned by view-modes; updated here after saving)
+  // o.hasLlm = () => bool (whether any mode has enhance), o.onOpenModes = () => void
   function create(o) {
     var data = o.data, root = h('div', { class: 'dict' });
     if (data.error) {
@@ -23,20 +23,20 @@
     var query = '', edit = null;   // edit = { kind: 'repl'|'term', idx, el, focusFirst }
     var chain = Promise.resolve();
 
-    // ---------- zapis ----------
-    // Optymistycznie: lista w `data` od razu, przy odrzuceniu (blad pola z rdzenia / zapis) wraca poprzednia. Zapisy ida po kolei (chain).
+    // ---------- saving ----------
+    // Optimistically: the list in `data` right away, on rejection (a field error from the core / a save) the previous one returns. Saves go in sequence (chain).
     function save(key, next) {
       var prev = data[key], patch = {}; data[key] = next; patch[key] = next;
       var p = chain.then(function () { return Bridge.setConfig(patch); }).then(function (r) { if (!r.ok) data[key] = prev; return r; }, function (e) {
         data[key] = prev; return { ok: false, errors: [], message: String((e && (e.message || e.detail)) || e) };
       });
-      chain = p.then(null, function () { /* wyniki juz obsluzone */ });
+      chain = p.then(null, function () { /* results already handled */ });
       return p;
     }
     function failText(r) { return (r.errors && r.errors[0] && r.errors[0].message) || r.message || t('dict.saveError'); }
     function clone(a) { return a.map(function (x) { return Array.isArray(x) ? [x[0], x[1]] : x; }); }
 
-    // ---------- wiersz dodawania ----------
+    // ---------- add row ----------
     var aOrig = F.input({ label: t('dict.add.orig'), placeholder: t('dict.add.orig.ph'), cls: 'dict-input' });
     var aTo = F.input({ label: t('dict.add.to'), placeholder: t('dict.add.to.ph'), cls: 'dict-input' });
     aOrig.setAttribute('data-zone', 'add'); aTo.setAttribute('data-zone', 'add'); aOrig.id = 'dict-add-orig'; aTo.id = 'dict-add-to';
@@ -64,7 +64,7 @@
       });
     }
 
-    // ---------- lista ----------
+    // ---------- list ----------
     var search = F.input({ label: t('dict.search'), placeholder: t('dict.search'), cls: 'dict-input' });
     search.id = 'dict-search'; search.setAttribute('data-zone', 'search');
     var count = h('span', { class: 'dict-count muted', 'aria-live': 'polite' });
@@ -117,7 +117,7 @@
       if (edit && edit.focusFirst) { edit.focusFirst = false; var i = edit.el.querySelector('input'); if (i) i.focus(); }
     }
 
-    // ---------- edycja w miejscu ----------
+    // ---------- in-place editing ----------
     function startEdit(it) {
       if (edit) cancelEdit(true);
       var inFrom = F.input({ value: it.kind === 'repl' ? it.from : it.term, label: t(it.kind === 'repl' ? 'dict.add.orig' : 'dict.edit.term'), cls: 'dict-input' });
@@ -161,19 +161,19 @@
     }
     function removeItem(it) {
       var name = it.kind === 'repl' ? it.from : it.term, p;
-      edit = null;   // indeksy przesuwaja sie po usunieciu: niezapisana edycja (tego albo innego wiersza) jest porzucana
+      edit = null;   // indexes shift after a deletion: an unsaved edit (of this or another row) is discarded
       if (it.kind === 'repl') p = save('replacements', clone(data.replacements).filter(function (x, i) { return i !== it.idx; }));
       else p = save('vocabulary', data.vocabulary.filter(function (x, i) { return i !== it.idx; }));
       p.then(function (r) {
         if (!r.ok) { UI.toast(failText(r)); return; }
         UI.toast(t('dict.removed', { x: name }));
-        // fokus: wiersz, ktory zajal miejsce usunietego (indeksy w obrebie rodzaju przesunely sie), inaczej pole dodawania
+        // focus: the row that took the deleted one's place (indexes within the kind shifted), otherwise the add field
         renderList(rowId({ kind: it.kind, idx: it.idx }));
         if (!root.contains(document.activeElement) || document.activeElement === document.body) aOrig.focus();
       });
     }
 
-    // ---------- slowa wypelniajace ----------
+    // ---------- filler words ----------
     var fWord = F.input({ label: t('dict.fill.word'), placeholder: t('dict.fill.word.ph'), cls: 'dict-input' });
     fWord.setAttribute('data-zone', 'fill'); fWord.id = 'dict-fill-word';
     var fBtn = UI.button(t('dict.fill.add'), { kind: 'primary', icon: 'plus', id: 'dict-fill-btn', onclick: function () { commitFill(); } });
@@ -206,7 +206,7 @@
       });
     }
 
-    // ---------- skladanie ----------
+    // ---------- assembly ----------
     var warn = null;
     if (o.hasLlm && !o.hasLlm()) {
       warn = h('div', { class: 'card dict-warn', role: 'status' }, UI.icon('warn'), h('p', { text: t('dict.warn') }),
@@ -219,7 +219,7 @@
     root.append(mainSec, fillSec);
     renderList(); renderFill();
 
-    // klawiatura ekranowa zaslania dol okna: gdy pole jest edytowane (.pad-editing ustawia Keyboard/PadNav), pokaz tylko jego strefe, wiersz pol jest wtedy u gory
+    // the on-screen keyboard covers the bottom of the window: when a field is being edited (.pad-editing is set by Keyboard/PadNav), show only its zone, the field row is then at the top
     var mo = new MutationObserver(function () {
       var ed = root.querySelector('.pad-editing'), zone = ed ? ed.getAttribute('data-zone') : null, gate = root.closest('.feature-gate');
       if (zone) root.dataset.typing = zone; else delete root.dataset.typing;

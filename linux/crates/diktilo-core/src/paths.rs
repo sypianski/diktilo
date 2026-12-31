@@ -1,12 +1,12 @@
-//! Katalogi danych i stanu rdzenia + bezpieczny zapis plików prywatnych (TASK-47).
+//! Core data and state directories + safe writing of private files (TASK-47).
 //!
-//! UWAGA (Steam Deck): stara usługa Python używa `~/.local/state/diktilo/` (FIFO `ctl`,
-//! `stato.json`, WAV). Nowy kod NIE zapisuje tam niczego — stan (pliki ratunkowe) idzie do
-//! `~/.local/state/diktilo-gui/`, historia do `~/.local/share/diktilo/`.
+//! NOTE (Steam Deck): the old Python service uses `~/.local/state/diktilo/` (FIFO `ctl`,
+//! `stato.json`, WAV). New code writes NOTHING there — state (rescue files) goes to
+//! `~/.local/state/diktilo-gui/`, history to `~/.local/share/diktilo/`.
 //!
-//! Każdą ścieżkę da się nadpisać zmienną środowiskową (testy nie dotykają `$HOME`):
-//! `DIKTILO_STATE_DIR`, `DIKTILO_DATA_DIR`, `DIKTILO_MODES` (+ `DIKTILO_CONFIG` z `config`);
-//! bez nich obowiązują `XDG_STATE_HOME` / `XDG_DATA_HOME` / `XDG_CONFIG_HOME` (crate `dirs`).
+//! Every path can be overridden by an environment variable (tests do not touch `$HOME`):
+//! `DIKTILO_STATE_DIR`, `DIKTILO_DATA_DIR`, `DIKTILO_MODES` (+ `DIKTILO_CONFIG` from `config`);
+//! without them `XDG_STATE_HOME` / `XDG_DATA_HOME` / `XDG_CONFIG_HOME` apply (the `dirs` crate).
 
 use std::ffi::OsString;
 use std::io::Write;
@@ -15,22 +15,22 @@ use std::path::{Path, PathBuf};
 
 use crate::error::{Error, Result};
 
-/// Nadpisanie katalogu stanu (pliki ratunkowe).
+/// Override of the state directory (rescue files).
 pub const STATE_DIR_ENV: &str = "DIKTILO_STATE_DIR";
-/// Nadpisanie katalogu danych (historia).
+/// Override of the data directory (history).
 pub const DATA_DIR_ENV: &str = "DIKTILO_DATA_DIR";
-/// Nadpisanie pliku trybów.
+/// Override of the modes file.
 pub const MODES_ENV: &str = "DIKTILO_MODES";
-/// Nazwa katalogu stanu — celowo NIE `diktilo` (kolizja ze starą usługą Python na Decku).
+/// Name of the state directory — deliberately NOT `diktilo` (collision with the old Python service on the Deck).
 pub const STATE_DIR_NAME: &str = "diktilo-gui";
-/// Katalog starej usługi Python w `$XDG_STATE_HOME` — zakazany dla nowego kodu.
+/// Directory of the old Python service in `$XDG_STATE_HOME` — forbidden for new code.
 pub const LEGACY_STATE_DIR_NAME: &str = "diktilo";
-/// Plik historii w katalogu danych.
+/// History file in the data directory.
 pub const HISTORY_FILE: &str = "historia.jsonl";
-/// Plik trybów obok `config.toml`.
+/// Modes file next to `config.toml`.
 pub const MODES_FILE: &str = "tryby.toml";
 
-/// Katalog stanu: `$DIKTILO_STATE_DIR` albo `$XDG_STATE_HOME/diktilo-gui`
+/// State directory: `$DIKTILO_STATE_DIR` or `$XDG_STATE_HOME/diktilo-gui`
 /// (`~/.local/state/diktilo-gui`).
 pub fn state_dir() -> Option<PathBuf> {
     state_dir_from(
@@ -39,7 +39,7 @@ pub fn state_dir() -> Option<PathBuf> {
     )
 }
 
-/// Wersja [`state_dir`] z jawnymi wejściami (testowalna bez zmiennych środowiskowych).
+/// A version of [`state_dir`] with explicit inputs (testable without environment variables).
 pub fn state_dir_from(env: Option<OsString>, xdg_state: Option<PathBuf>) -> Option<PathBuf> {
     match env.filter(|v| !v.is_empty()) {
         Some(p) => Some(PathBuf::from(p)),
@@ -47,7 +47,7 @@ pub fn state_dir_from(env: Option<OsString>, xdg_state: Option<PathBuf>) -> Opti
     }
 }
 
-/// Katalog danych: `$DIKTILO_DATA_DIR` albo `$XDG_DATA_HOME/diktilo` (`~/.local/share/diktilo`).
+/// Data directory: `$DIKTILO_DATA_DIR` or `$XDG_DATA_HOME/diktilo` (`~/.local/share/diktilo`).
 pub fn data_dir() -> Option<PathBuf> {
     match std::env::var_os(DATA_DIR_ENV).filter(|v| !v.is_empty()) {
         Some(p) => Some(PathBuf::from(p)),
@@ -55,15 +55,15 @@ pub fn data_dir() -> Option<PathBuf> {
     }
 }
 
-/// Plik historii transkrypcji (`historia.jsonl` w [`data_dir`]).
+/// Transcription history file (`historia.jsonl` in [`data_dir`]).
 pub fn history_path() -> Result<PathBuf> {
     data_dir()
         .map(|d| d.join(HISTORY_FILE))
         .ok_or_else(|| Error::Config("brak katalogu danych".into()))
 }
 
-/// Plik trybów: `$DIKTILO_MODES` albo `tryby.toml` obok pliku configu
-/// (respektuje `DIKTILO_CONFIG`).
+/// Modes file: `$DIKTILO_MODES` or `tryby.toml` next to the config file
+/// (respects `DIKTILO_CONFIG`).
 pub fn modes_path() -> Result<PathBuf> {
     if let Some(p) = std::env::var_os(MODES_ENV).filter(|v| !v.is_empty()) {
         return Ok(PathBuf::from(p));
@@ -75,12 +75,12 @@ pub fn modes_path() -> Result<PathBuf> {
         .unwrap_or_else(|| PathBuf::from(MODES_FILE)))
 }
 
-/// Czy `p` leży w katalogu starej usługi Python (`<home>/.local/state/diktilo`)?
+/// Whether `p` lies in the directory of the old Python service (`<home>/.local/state/diktilo`)?
 pub fn is_in_legacy_state_dir(p: &Path, home: &Path) -> bool {
     p.starts_with(home.join(".local/state").join(LEGACY_STATE_DIR_NAME))
 }
 
-/// Tworzy katalog `0700` (rekurencyjnie) i zaostrza jego uprawnienia, gdy już istniał.
+/// Creates a `0700` directory (recursively) and tightens its permissions if it already existed.
 pub fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
     std::fs::DirBuilder::new()
         .recursive(true)
@@ -89,9 +89,9 @@ pub fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
 }
 
-/// Zapis atomowy pliku prywatnego: plik tymczasowy `0600` w tym samym katalogu → `fsync` →
-/// `rename` → `fsync` katalogu. Brakujący katalog powstaje z `0700` (istniejącego nie
-/// zmienia). Plik docelowy po zapisie ma zawsze `0600`.
+/// Atomic write of a private file: a `0600` temporary file in the same directory → `fsync` →
+/// `rename` → `fsync` of the directory. A missing directory is created with `0700` (an existing one
+/// is not changed). The target file always has `0600` after the write.
 pub fn write_atomic_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
     let dir = path
         .parent()
@@ -159,7 +159,7 @@ mod tests {
             &xdg.join("diktilo/stato.json"),
             Path::new("/home/deck")
         ));
-        // nadpisanie zmienną (pusta = brak nadpisania)
+        // override by variable (empty = no override)
         assert_eq!(
             state_dir_from(Some("/tmp/x".into()), Some(xdg.clone())).unwrap(),
             PathBuf::from("/tmp/x")
@@ -182,7 +182,7 @@ mod tests {
         let mode = |q: &Path| std::fs::metadata(q).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&p), 0o600);
         assert_eq!(mode(&dir.join("sub")), 0o700);
-        // brak śmieci po plikach tymczasowych
+        // no leftovers from temporary files
         assert_eq!(std::fs::read_dir(dir.join("sub")).unwrap().count(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }

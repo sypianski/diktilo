@@ -1,6 +1,6 @@
-// Uprawnienia ACL dla komend okna: `allow-<komenda>` generowane z TEJ SAMEJ listy, której
-// używa dyspozytor (`diktilo-tauri-glue/src/command_names.rs`). Z manifestem aplikacji Tauri
-// sprawdza ACL także dla komend aplikacji — komenda bez wpisu w capabilities/ jest odrzucana.
+// ACL permissions for the window commands: `allow-<command>` generated from the SAME list that
+// the dispatcher uses (`diktilo-tauri-glue/src/command_names.rs`). With an app manifest Tauri
+// checks the ACL for app commands too — a command with no entry in capabilities/ is rejected.
 include!("../crates/diktilo-tauri-glue/src/command_names.rs");
 
 fn main() {

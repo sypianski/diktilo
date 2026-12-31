@@ -1,6 +1,6 @@
-//! TASK-45: testy regresyjne backendu przechwytywania (A1 — surowe PCM z pw-record,
-//! A2 — `stop()` bez zakleszczenia przy niedrenowanym kanale, A7 — stderr drenowany od startu).
-//! Bez mikrofonu: fałszywe narzędzia `sh` i katalogi z atrapami programów (bez zmiany `PATH`).
+//! TASK-45: regression tests of the capture backend (A1 — raw PCM from pw-record,
+//! A2 — `stop()` without deadlock on an undrained channel, A7 — stderr drained from the start).
+//! Without a microphone: fake `sh` tools and directories with program stubs (without changing `PATH`).
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
@@ -17,7 +17,7 @@ fn sh(script: &str) -> CaptureCommand {
     }
 }
 
-/// Katalog z atrapami podanych programów (tylko istnienie pliku ma znaczenie).
+/// A directory with stubs of the given programs (only the existence of the file matters).
 fn fake_bin(tag: &str, tools: &[&str]) -> PathBuf {
     let d = std::env::temp_dir().join(format!("diktilo-areg-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
@@ -30,8 +30,8 @@ fn fake_bin(tag: &str, tools: &[&str]) -> PathBuf {
     d
 }
 
-/// A1: pw-record bez `--raw` pisze na stdout kontener Sun AU (big-endian) — szum zamiast
-/// mowy. `--raw` musi być w argumentach, przed końcowym `-`.
+/// A1: pw-record without `--raw` writes a Sun AU container (big-endian) to stdout — noise instead of
+/// speech. `--raw` must be in the arguments, before the final `-`.
 #[test]
 fn pw_record_args_request_raw_output_before_stdout_dash() {
     let d = fake_bin("pw", &["pw-record", "parec", "arecord"]);
@@ -59,7 +59,7 @@ fn pw_record_args_request_raw_output_before_stdout_dash() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// A1: parec i arecord też muszą jawnie żądać surowego PCM16 LE.
+/// A1: parec and arecord must also explicitly request raw PCM16 LE.
 #[test]
 fn parec_and_arecord_args_request_raw_pcm() {
     let d = fake_bin("pa", &["parec", "arecord"]);
@@ -84,7 +84,7 @@ fn parec_and_arecord_args_request_raw_pcm() {
     std::fs::remove_file(d.join("arecord")).unwrap();
     let err = detect_capture_command_in(None, std::slice::from_ref(&d), None).unwrap_err();
     assert!(err.to_string().contains("pw-record"), "{err}");
-    // nadpisanie (DIKTILO_AUDIO_TOOL) wygrywa z wykrywaniem
+    // the override (DIKTILO_AUDIO_TOOL) wins over detection
     let cmd = detect_capture_command_in(Some("/x/tool".into()), &[], Some("dev")).unwrap();
     assert_eq!(
         (cmd.program, cmd.args),
@@ -93,8 +93,8 @@ fn parec_and_arecord_args_request_raw_pcm() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// `stop()` + drenaż w osobnym wątku z twardym limitem (żeby test PADŁ, a nie zawisł,
-/// gdy `stop()` się zakleszczy). Zwraca wszystkie próbki odebrane po `stop()`.
+/// `stop()` + draining in a separate thread with a hard limit (so that the test FAILS instead of hanging
+/// when `stop()` deadlocks). Returns all samples received after `stop()`.
 fn stop_and_drain(mut rec: Recorder, limit: Duration) -> (usize, Result<(), String>) {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -116,9 +116,9 @@ fn stop_and_drain(mut rec: Recorder, limit: Duration) -> (usize, Result<(), Stri
         .expect("stop()/drenaż zawisł — zakleszczenie wątku czytającego z pełnym kanałem")
 }
 
-/// A2: narzędzie wypluwa dużo danych (≫ dawna pojemność kanału 64 chunków), nikt nie
-/// odbiera przez >300 ms, potem `stop()` — musi wrócić (limit 3 s) i oddać DOKŁADNIE to,
-/// co narzędzie nagrało (2 MB = 1 000 000 próbek).
+/// A2: the tool spits out a lot of data (≫ the former channel capacity of 64 chunks), nobody
+/// receives for >300 ms, then `stop()` — it must return (limit 3 s) and hand back EXACTLY what
+/// the tool recorded (2 MB = 1 000 000 samples).
 #[test]
 fn stop_with_full_undrained_channel_does_not_deadlock_and_keeps_samples() {
     let rec = Recorder::spawn(&sh("head -c 2000000 /dev/zero; exec sleep 30"), 40).unwrap();
@@ -128,13 +128,13 @@ fn stop_with_full_undrained_channel_does_not_deadlock_and_keeps_samples() {
     assert_eq!(n, 1_000_000);
 }
 
-/// A2: `stop()` nie wisi także wtedy, gdy proces potomny narzędzia trzyma stdout
-/// (kill trafia tylko w bezpośrednie dziecko) i nic nie pisze. Pełne chunki odebrane przed
-/// porzuceniem wątku zostają (niepełny ostatni chunk < `chunk_ms` w tym patologicznym
-/// przypadku ginie).
+/// A2: `stop()` does not hang even when the tool's child process holds stdout
+/// (the kill hits only the direct child) and writes nothing. Full chunks received before
+/// the thread is abandoned stay (an incomplete last chunk < `chunk_ms` is lost in this pathological
+/// case).
 #[test]
 fn stop_returns_even_if_grandchild_keeps_stdout_open() {
-    // 960 B = dokładnie jeden chunk 20 ms (480 próbek)
+    // 960 B = exactly one 20 ms chunk (480 samples)
     let rec = Recorder::spawn(&sh("head -c 960 /dev/zero; sleep 30; true"), 20).unwrap();
     std::thread::sleep(Duration::from_millis(200));
     let (n, res) = stop_and_drain(rec, Duration::from_secs(4));
@@ -142,9 +142,9 @@ fn stop_returns_even_if_grandchild_keeps_stdout_open() {
     assert_eq!(n, 480);
 }
 
-/// A7: >200 KiB ostrzeżeń na stderr PRZED danymi — bez drenażu stderr narzędzie staje na
-/// write(2) i nie wysyła PCM. Recorder ma dostać pełne PCM, a błąd narzędzia ma zawierać
-/// ostatnią linię stderr (ogon ograniczony do ~8 KiB).
+/// A7: >200 KiB of warnings on stderr BEFORE the data — without draining stderr the tool blocks on
+/// write(2) and does not send PCM. The recorder must get the full PCM, and the tool error must contain
+/// the last stderr line (tail limited to ~8 KiB).
 #[test]
 fn stderr_flood_does_not_block_capture() {
     let script = "i=0; while [ $i -lt 2200 ]; do \

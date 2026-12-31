@@ -1,28 +1,28 @@
-//! Silnik lokalny: whisper.cpp (`whisper-server`) jako alternatywa dla speaches — TASK-48.
+//! Local engine: whisper.cpp (`whisper-server`) as an alternative to speaches — TASK-48.
 //!
-//! Port klasy `Whisper` z `~/aparati/steamdeck/diktilo-deck/diktilo.py`:
-//! - proces `whisper-server` startuje przy pierwszym nagraniu ([`LocalEngine::ensure_started`]
-//!   wołane już na początku nagrania — model ładuje się, gdy użytkownik mówi);
-//! - gotowość = `GET /health` → 200 (serwer ładuje model PRZED `listen`, więc odpowiedź
-//!   oznacza gotowy model), z limitem `start_timeout`; proces, który padł, daje błąd z ogonem
-//!   jego stderr;
-//! - po `idle` bezczynności (domyślnie 300 s, jak `DIKTILO_SERVER_IDLE`) proces jest
-//!   zabijany — model zajmuje ~1 GB pamięci dzielonej z grami;
-//! - jedno zapytanie naraz (serwer i tak liczy sekwencyjnie);
-//! - **bramka ciszy** ([`is_silent`]): nagrania krótsze niż 0,5 s albo o szczycie poniżej
-//!   `silence_peak` nie trafiają do modelu — Whisper „słyszy” w ciszy zmyślone zdania;
-//! - tekst czyszczony z adnotacji `[MUZYKA]`, `(cisza)` itp. ([`clean_text`]).
+//! A port of the `Whisper` class from `~/aparati/steamdeck/diktilo-deck/diktilo.py`:
+//! - the `whisper-server` process starts at the first recording ([`LocalEngine::ensure_started`]
+//!   called already at the start of recording — the model loads while the user speaks);
+//! - readiness = `GET /health` → 200 (the server loads the model BEFORE `listen`, so the answer
+//!   means a ready model), with the `start_timeout` limit; a process that died gives an error with the tail of
+//!   its stderr;
+//! - after `idle` of inactivity (default 300 s, like `DIKTILO_SERVER_IDLE`) the process is
+//!   killed — the model takes ~1 GB of memory shared with games;
+//! - one request at a time (the server computes sequentially anyway);
+//! - **silence gate** ([`is_silent`]): recordings shorter than 0.5 s or with a peak below
+//!   `silence_peak` do not reach the model — Whisper "hears" made-up sentences in silence;
+//! - text cleaned of annotations such as `[MUZYKA]` ("music"), `(cisza)` ("silence") ([`clean_text`]).
 //!
-//! **Ścieżka HTTP**: `whisper-server` ma opcję `--inference-path` (domyślnie `/inference`);
-//! uruchamiamy go z `--inference-path /v1/audio/transcriptions`. Pola multipart
-//! (`file`, `response_format=json`, `language`) i odpowiedź `{"text": …}` są zgodne
-//! z OpenAI, a dekoder audio (miniaudio) sam resampluje WAV do 16 kHz mono — więc
-//! transkrypcję robi istniejący klient batch [`crate::realtime::transcribe_batch`]
-//! (WAV 24 kHz; pole `model` serwer ignoruje).
+//! **HTTP path**: `whisper-server` has the `--inference-path` option (default `/inference`);
+//! we start it with `--inference-path /v1/audio/transcriptions`. The multipart fields
+//! (`file`, `response_format=json`, `language`) and the `{"text": …}` response are compatible
+//! with OpenAI, and the audio decoder (miniaudio) resamples WAV to 16 kHz mono by itself — so
+//! the transcription is done by the existing batch client [`crate::realtime::transcribe_batch`]
+//! (WAV 24 kHz; the server ignores the `model` field).
 //!
-//! Bezpieczeństwo procesu: argumenty jako lista (nigdy `sh -c`), stdin/stdout → `/dev/null`,
-//! stderr drenowany wątkiem (ostatnie ~8 KiB do komunikatów błędów), `kill` + `wait` przy
-//! wygaszeniu, [`LocalEngine::shutdown`] i `Drop` (brak zombie), serwer tylko na `127.0.0.1`.
+//! Process safety: arguments as a list (never `sh -c`), stdin/stdout → `/dev/null`,
+//! stderr drained by a thread (last ~8 KiB for error messages), `kill` + `wait` on
+//! idle shutdown, [`LocalEngine::shutdown`] and `Drop` (no zombies), server only on `127.0.0.1`.
 
 use std::ffi::OsStr;
 use std::io::Read;
@@ -39,74 +39,75 @@ use tokio::task::JoinHandle;
 use crate::config::Config;
 use crate::enhance::{Clock, SystemClock};
 use crate::error::{Error, Result};
+use crate::lang::tr;
 use crate::model_cache::{self, CacheEnv, Lookup, DEFAULT_SPEC};
 use crate::realtime::{self, RealtimeConfig, SAMPLE_RATE};
 
-/// Silnik transkrypcji (`engine` w configu).
+/// Transcription engine (`engine` in the config).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Engine {
-    /// Serwer speaches (realtime WS + fallback batch) — domyślny.
+    /// speaches server (realtime WS + batch fallback) — the default.
     #[default]
     Speaches,
-    /// Lokalny `whisper-server` (whisper.cpp).
+    /// Local `whisper-server` (whisper.cpp).
     Local,
-    /// Speaches, gdy osiągalny (próba TCP przy każdym nagraniu), a bez niego lokalny
-    /// `whisper-server`. Dla Decka: serwer pod `https://…ts.net/speaches/v1` (port 443),
-    /// poza domem/tailnetem offline.
+    /// speaches when reachable (a TCP attempt at every recording), and without it the local
+    /// `whisper-server`. For the Deck: the server under `https://…ts.net/speaches/v1` (port 443),
+    /// away from home/the tailnet offline.
     Auto,
 }
 
-/// Domyślna ścieżka binarki z Homebrew na Decku.
+/// Default path of the Homebrew binary on the Deck.
 pub const DEFAULT_SERVER_PATH: &str = "/home/linuxbrew/.linuxbrew/bin/whisper-server";
-/// Domyślna wartość `local_model` = STARA ścieżka modelu (ten sam plik, którego używa stara
-/// usługa Python). Od TASK-84 (PC-012) pusta wartość i ta stała oznaczają „model domyślny”:
-/// szukany w cache Hugging Face ([`crate::model_cache::DEFAULT_SPEC`]), a ta ścieżka jest tylko
-/// źródłem jednorazowej migracji. Każda inna wartość to jawny plik użytkownika (bez zmian).
+/// Default value of `local_model` = the OLD model path (the same file used by the old
+/// Python service). Since TASK-84 (PC-012) an empty value and this constant mean "the default model":
+/// looked up in the Hugging Face cache ([`crate::model_cache::DEFAULT_SPEC`]), and this path is only
+/// the source of a one-time migration. Any other value is the user's explicit file (unchanged).
 pub const DEFAULT_MODEL: &str = "~/.local/share/diktilo/ggml-large-v3-turbo-q5_0.bin";
-/// Domyślny port — inny niż `DIKTILO_PORT` starej usługi (8177), żeby obie mogły działać.
+/// Default port — different from `DIKTILO_PORT` of the old service (8177), so both can run.
 pub const DEFAULT_PORT: u16 = 18080;
 pub const DEFAULT_THREADS: u32 = 6;
 pub const DEFAULT_IDLE_SECS: u64 = 300;
-/// Szczyt próbki (skala do 32767), poniżej którego nagranie uznajemy za ciszę.
+/// Sample peak (scale up to 32767) below which we consider a recording to be silence.
 pub const DEFAULT_SILENCE_PEAK: u32 = 600;
-/// Ścieżka zgodna z OpenAI, pod którą wystawiamy inferencję.
+/// OpenAI-compatible path under which we expose inference.
 pub const INFERENCE_PATH: &str = "/v1/audio/transcriptions";
 
-/// Podgląd na żywo: ostatnie tyle sekund (Whisper liczy okna po 30 s).
+/// Live preview: the last this many seconds (Whisper computes 30 s windows).
 pub const PREVIEW_TAIL_SECS: usize = 28;
-/// Podgląd startuje, gdy nagranie ma co najmniej tyle audio.
+/// The preview starts when the recording has at least this much audio.
 pub const PREVIEW_MIN_SAMPLES: usize = SAMPLE_RATE as usize * 3 / 2;
-/// Przerwa między kolejnymi podglądami (jak `time.sleep(0.3)` w diktilo.py).
+/// Pause between consecutive previews (like `time.sleep(0.3)` in diktilo.py).
 pub const PREVIEW_PAUSE: Duration = Duration::from_millis(300);
 
 const STDERR_TAIL: usize = 8 * 1024;
 const HEALTH_POLL: Duration = Duration::from_millis(200);
 const ETXTBSY_RETRIES: u32 = 50;
 
-/// Ustawienia silnika lokalnego.
+/// Local engine settings.
 #[derive(Debug, Clone)]
 pub struct LocalConfig {
-    /// `local_server_path`: pełna ścieżka albo sama nazwa (szukana w `PATH`).
+    /// `local_server_path`: a full path or just a name (looked up in `PATH`).
     pub server_path: String,
-    /// `local_model`: plik `ggml-*.bin` (`~/` rozwijane). Puste albo [`DEFAULT_MODEL`] = model
-    /// domyślny z cache Hugging Face (TASK-84, PC-012).
+    /// `local_model`: a `ggml-*.bin` file (`~/` expanded). Empty or [`DEFAULT_MODEL`] = the default
+    /// model from the Hugging Face cache (TASK-84, PC-012).
     pub model: String,
     pub threads: u32,
     pub port: u16,
-    /// Kod języka; `None`/pusty/`auto` = autodetekcja.
+    /// Language code; `None`/empty/`auto` = autodetection.
     pub language: Option<String>,
-    /// Bezczynność, po której proces jest zabijany.
+    /// Inactivity after which the process is killed.
     pub idle: Duration,
-    /// Limit oczekiwania na gotowość (`/health`) po starcie.
+    /// Timeout for readiness (`/health`) after start.
     pub start_timeout: Duration,
-    /// Limit jednego zapytania transkrypcji.
+    /// Timeout of a single transcription request.
     pub request_timeout: Duration,
-    /// Bramka ciszy; 0 = tylko odrzucanie nagrań < 0,5 s.
+    /// Silence gate; 0 = only reject recordings < 0.5 s.
     pub silence_peak: u32,
-    /// Sprawdzenie przed startem, że port jest wolny (testy z atrapą na porcie: `false`).
+    /// Check before start that the port is free (tests with a stub on the port: `false`).
     pub port_precheck: bool,
-    /// Podgląd na żywo „ostatnie ~28 s co chwilę”.
+    /// Live preview "last ~28 s every moment".
     pub live_preview: bool,
 }
 
@@ -127,9 +128,9 @@ impl LocalConfig {
         }
     }
 
-    /// Język dla `-l` i zapytań: tylko kod ISO z [`crate::modes::valid_language`] (2–3 małe
-    /// litery) — inna wartość z pliku configu (np. `-x`, `pl --foo`) daje autodetekcję, nigdy
-    /// nie trafia do argv `whisper-server` (obrona w głębi; GUI odrzuca ją już przy zapisie).
+    /// Language for `-l` and requests: only an ISO code from [`crate::modes::valid_language`] (2–3 lowercase
+    /// letters) — another value from the config file (e.g. `-x`, `pl --foo`) gives autodetection and never
+    /// reaches the `whisper-server` argv (defence in depth; the GUI rejects it already on save).
     fn language(&self) -> Option<&str> {
         self.language
             .as_deref()
@@ -137,15 +138,15 @@ impl LocalConfig {
             .filter(|l| !l.is_empty() && *l != "auto" && crate::modes::valid_language(Some(l)))
     }
 
-    /// Czy `local_model` wskazuje model domyślny (pusty albo stara domyślna ścieżka), a nie
-    /// jawny plik użytkownika (TASK-84).
+    /// Whether `local_model` points to the default model (empty or the old default path), and not
+    /// an explicit user file (TASK-84).
     pub fn uses_default_model(&self) -> bool {
         let m = self.model.trim();
         m.is_empty() || m == DEFAULT_MODEL
     }
 
-    /// Ścieżka modelu po rozwinięciu `~/` — dla modelu domyślnego to STARA ścieżka
-    /// (źródło migracji); do uruchomienia serwera służy [`Self::resolve_model`].
+    /// Model path after expanding `~/` — for the default model this is the OLD path
+    /// (the migration source); [`Self::resolve_model`] is used to start the server.
     pub fn model_path(&self) -> PathBuf {
         expand_home(if self.model.trim().is_empty() {
             DEFAULT_MODEL
@@ -154,16 +155,16 @@ impl LocalConfig {
         })
     }
 
-    /// Ścieżka modelu do `-m` (TASK-84, PC-012). Kolejność: jawne `local_model` (bez zmian) >
-    /// cache Hugging Face > stara ścieżka z jednorazową migracją do cache
-    /// ([`crate::model_cache::resolve`]). Brak modelu domyślnego = błąd z poleceniem pobrania do
-    /// cache; zła suma = błąd bez kasowania pliku.
+    /// Model path for `-m` (TASK-84, PC-012). Order: explicit `local_model` (unchanged) >
+    /// Hugging Face cache > old path with a one-time migration to the cache
+    /// ([`crate::model_cache::resolve`]). No default model = an error with the download command for the
+    /// cache; a bad checksum = an error without deleting the file.
     pub fn resolve_model(&self, env: &CacheEnv) -> Result<PathBuf> {
         if !self.uses_default_model() {
             return Ok(self.model_path());
         }
-        // stara ścieżka liczona od `env.home` (a nie od globalnego $HOME) — testy ze
-        // wstrzykniętym środowiskiem nie dotykają prawdziwego katalogu domowego
+        // the old path is computed from `env.home` (not from the global $HOME) — tests with an
+        // injected environment do not touch the real home directory
         let legacy = env
             .home
             .as_ref()
@@ -175,15 +176,15 @@ impl LocalConfig {
         }
     }
 
-    /// Bazowy URL serwera.
+    /// Base URL of the server.
     pub fn base_url(&self) -> String {
         format!("http://127.0.0.1:{}", self.port)
     }
 }
 
-/// Komunikat o braku modelu domyślnego (TASK-84, PC-012): polecenia zapisujące do cache HF
-/// z przypiętym commitem. Pierwsze — `hf` (huggingface_hub); drugie — czysty `curl` + symlink
-/// względny, bez zmiennych powłoki (działa i w bash, i w fish na Decku).
+/// Message about a missing default model (TASK-84, PC-012): commands that write to the HF cache
+/// with a pinned commit. The first — `hf` (huggingface_hub); the second — plain `curl` + a relative
+/// symlink, without shell variables (works in both bash and fish on the Deck).
 fn missing_default_model_message(env: &CacheEnv) -> String {
     let spec = &DEFAULT_SPEC;
     let name = spec.file_name();
@@ -197,9 +198,12 @@ fn missing_default_model_message(env: &CacheEnv) -> String {
     let blob = model_cache::blob_path(spec, &cache);
     let snap = model_cache::snapshot_path(spec, &cache);
     let snap_dir = snap.parent().unwrap_or(&repo);
+    if crate::lang::is_english() {
+        return format!("speech model {name} is not downloaded yet — run `diktilo setup` in a terminal");
+    }
     format!(
         "brak modelu whisper.cpp {name} we wspólnym cache Hugging Face ({cache}) — pobierz go \
-         tam z przypiętym commitem: `hf download {repo_id} {name} --revision {commit}` \
+         tam: `diktilo setup`, albo ręcznie z przypiętym commitem: `hf download {repo_id} {name} --revision {commit}` \
          (hf: `pip install -U huggingface_hub`) albo bez hf: \
          `mkdir -p {blobs} {snap_dir} && curl -L -C - -o {blob} {url} && \
          ln -s ../../blobs/{sha} {snap}` \
@@ -230,8 +234,8 @@ fn is_executable(p: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// Znajduje binarkę: skonfigurowana ścieżka (jeśli istnieje) → nazwa z configu w `PATH`
-/// (gdy bez `/`) → `whisper-server` w `PATH`. Brak → błąd z podpowiedzią instalacji.
+/// Finds the binary: the configured path (if it exists) → the config name in `PATH`
+/// (when without `/`) → `whisper-server` in `PATH`. None → an error with an installation hint.
 pub fn resolve_server_path(configured: &str, path_env: Option<&OsStr>) -> Result<PathBuf> {
     let configured = configured.trim();
     let configured = if configured.is_empty() {
@@ -259,14 +263,20 @@ pub fn resolve_server_path(configured: &str, path_env: Option<&OsStr>) -> Result
             }
         }
     }
-    Err(Error::Config(format!(
-        "nie znaleziono whisper-server (local_server_path = {configured:?}, szukano też w PATH). \
-         Zainstaluj whisper.cpp przez Homebrew: `brew install whisper-cpp` \
-         (na Decku binarka trafia do {DEFAULT_SERVER_PATH}) albo ustaw local_server_path"
+    Err(Error::Config(tr(
+        format!(
+            "nie znaleziono whisper-server (local_server_path = {configured:?}, szukano też w PATH). \
+             Zainstaluj whisper.cpp przez Homebrew: `brew install whisper-cpp` \
+             (na Decku binarka trafia do {DEFAULT_SERVER_PATH}) albo ustaw local_server_path"
+        ),
+        format!(
+            "whisper-server not found (local_server_path = {configured:?}, also looked for in PATH). \
+             Reinstall the Diktilo package, or install whisper.cpp yourself and set local_server_path"
+        ),
     )))
 }
 
-/// Argumenty `whisper-server` (lista — nigdy przez powłokę).
+/// Arguments of `whisper-server` (a list — never through a shell).
 pub fn server_args(cfg: &LocalConfig, model: &Path) -> Vec<String> {
     vec![
         "-m".into(),
@@ -285,14 +295,14 @@ pub fn server_args(cfg: &LocalConfig, model: &Path) -> Vec<String> {
     ]
 }
 
-/// Początek nagrania [ms], który NIE liczy się do oceny ciszy i zmyślonych zdań: tam trafia własny
-/// sygnał startowy (głośnik słychać w mikrofonie) i trzask startu narzędzia nagrywającego,
-/// które zawyżają szczyt do pełnej skali i unieważniały obie bramki. Dźwięk i tak idzie do modelu
-/// w całości — to tylko okno oceny (diktilo.py obcinał tu 0,4 s fizycznie, a Rust zachowuje mowę).
+/// The start of the recording [ms] that does NOT count toward judging silence and made-up sentences: it contains our own
+/// start signal (the speaker is audible in the microphone) and the click of the recording tool starting,
+/// which inflate the peak to full scale and used to invalidate both gates. The audio still goes to the model
+/// in full — this is only the evaluation window (diktilo.py cut 0.4 s here physically, while Rust keeps the speech).
 pub const GATE_SKIP_MS: usize = 500;
 
-/// Szczyt |próbki| z pominięciem początku ([`GATE_SKIP_MS`]; dla krótkich nagrań najwyżej
-/// połowy, żeby jakakolwiek mowa wciąż była widoczna).
+/// Sample peak |sample| skipping the beginning ([`GATE_SKIP_MS`]; for short recordings at most
+/// half, so that any speech is still visible).
 pub fn gated_peak(pcm: &[i16], sample_rate: u32) -> u32 {
     let skip = (sample_rate as usize * GATE_SKIP_MS / 1000).min(pcm.len() / 2);
     pcm[skip..]
@@ -302,9 +312,9 @@ pub fn gated_peak(pcm: &[i16], sample_rate: u32) -> u32 {
         .unwrap_or(0)
 }
 
-/// Bramka ciszy (`silent()` z diktilo.py): `true` = nie wysyłać do modelu.
-/// Cisza = mniej niż 0,5 s audio albo szczyt |próbki| (po pominięciu [`GATE_SKIP_MS`]) < `peak`
-/// (`peak = 0` wyłącza próg).
+/// Silence gate (`silent()` from diktilo.py): `true` = do not send to the model.
+/// Silence = less than 0.5 s of audio or a sample peak |sample| (after skipping [`GATE_SKIP_MS`]) < `peak`
+/// (`peak = 0` disables the threshold).
 pub fn is_silent(pcm: &[i16], sample_rate: u32, peak: u32) -> bool {
     if pcm.len() < sample_rate as usize / 2 {
         return true;
@@ -312,10 +322,10 @@ pub fn is_silent(pcm: &[i16], sample_rate: u32, peak: u32) -> bool {
     gated_peak(pcm, sample_rate) < peak
 }
 
-/// Szczyt próbki, poniżej którego znane zmyślone zdanie uznajemy za zmyślone (`HALLUCINATION_PEAK`
-/// w diktilo.py): to samo zdanie wypowiedziane głośno zostaje.
+/// Sample peak below which a known made-up sentence is judged made up (`HALLUCINATION_PEAK`
+/// in diktilo.py): the same sentence spoken loudly stays.
 pub const HALLUCINATION_PEAK: u32 = 3000;
-/// Zdania, które Whisper zmyśla na szumie i ciszy.
+/// Sentences that Whisper makes up on noise and silence.
 const HALLUCINATIONS: &[&str] = &[
     "dziękuję za uwagę",
     "dziękuje za uwagę",
@@ -335,8 +345,8 @@ const HALLUCINATION_PREFIXES: &[&str] = &[
     "tłumaczenie i napisy",
 ];
 
-/// Znane zmyślone zdanie Whispera na cichym nagraniu (`hallucination()` z diktilo.py): tekst
-/// bez interpunkcji i wielkości liter jest na liście, a szczyt nagrania < [`HALLUCINATION_PEAK`].
+/// A known Whisper made-up sentence on a quiet recording (`hallucination()` from diktilo.py): text
+/// without punctuation and letter case is on the list, and the recording peak < [`HALLUCINATION_PEAK`].
 pub fn is_hallucination(text: &str, pcm: &[i16]) -> bool {
     let norm = text
         .to_lowercase()
@@ -351,7 +361,7 @@ pub fn is_hallucination(text: &str, pcm: &[i16]) -> bool {
     known && gated_peak(pcm, SAMPLE_RATE) < HALLUCINATION_PEAK
 }
 
-/// Usuwa adnotacje `[…]` i `(…)` (np. `[MUZYKA]`, `(cisza)`) i normalizuje białe znaki.
+/// Removes `[…]` and `(…)` annotations (e.g. `[MUZYKA]`, `(cisza)`) and normalizes whitespace.
 pub fn clean_text(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
@@ -364,7 +374,7 @@ pub fn clean_text(text: &str) -> String {
                 continue;
             }
         };
-        // jak regex `\[[^\]]*\]`: bez domknięcia znak zostaje
+        // like the regex `\[[^\]]*\]`: without a closing bracket the character stays
         let rest: String = chars.clone().collect();
         match rest.find(close) {
             Some(end) => {
@@ -391,7 +401,7 @@ impl Proc {
         tail_text(&self.stderr)
     }
 
-    /// Po wyjściu procesu: daje wątkowi stderr chwilę (≤ 500 ms) na dobranie potoku do EOF.
+    /// After the process exits: gives the stderr thread a moment (≤ 500 ms) to drain the pipe to EOF.
     fn drain_stderr(&mut self) {
         let Some(h) = self.reader.take() else { return };
         let end = Instant::now() + Duration::from_millis(500);
@@ -414,7 +424,7 @@ fn kill_and_reap(mut p: Proc) {
     if matches!(p.child.try_wait(), Ok(None)) {
         let _ = p.child.kill();
     }
-    let _ = p.child.wait(); // zbiera status — brak zombie
+    let _ = p.child.wait(); // collects the status — no zombie
     tracing::info!(pid, "whisper-server zatrzymany");
 }
 
@@ -423,18 +433,18 @@ struct State {
     last_used: Instant,
 }
 
-/// Zarządca procesu `whisper-server` (współdzielony przez wszystkie nagrania — `Arc`).
+/// Manager of the `whisper-server` process (shared by all recordings — `Arc`).
 pub struct LocalEngine {
     cfg: LocalConfig,
     clock: Arc<dyn Clock>,
     state: Mutex<State>,
-    /// Serwer liczy jedno zapytanie naraz.
+    /// The server computes one request at a time.
     request: tokio::sync::Mutex<()>,
-    /// Zapytania w toku — wygaszanie ich nie przerywa.
+    /// Requests in progress — idle shutdown does not interrupt them.
     busy: AtomicUsize,
     reaper: AtomicBool,
     path_env: Option<std::ffi::OsString>,
-    /// Zmienne środowiska wyznaczające cache Hugging Face (wstrzykiwane w testach, TASK-84).
+    /// Environment variables that determine the Hugging Face cache (injected in tests, TASK-84).
     model_env: CacheEnv,
 }
 
@@ -467,7 +477,7 @@ impl LocalEngine {
         Self::build(cfg, clock, CacheEnv::from_process())
     }
 
-    /// Jak [`Self::new`], ale z jawnym środowiskiem cache Hugging Face (testy, TASK-84).
+    /// Like [`Self::new`], but with an explicit Hugging Face cache environment (tests, TASK-84).
     pub fn with_model_env(cfg: LocalConfig, model_env: CacheEnv) -> Arc<Self> {
         Self::build(cfg, Arc::new(SystemClock), model_env)
     }
@@ -493,7 +503,7 @@ impl LocalEngine {
         &self.cfg
     }
 
-    /// PID działającego procesu (diagnostyka, testy).
+    /// PID of the running process (diagnostics, tests).
     pub fn pid(&self) -> Option<u32> {
         let mut st = self.state.lock().unwrap();
         Self::reap_exited(&mut st);
@@ -504,7 +514,7 @@ impl LocalEngine {
         self.pid().is_some()
     }
 
-    /// Zbiera proces, który zakończył się sam (bez zombie).
+    /// Reaps a process that exited on its own (no zombies).
     fn reap_exited(st: &mut State) -> Option<String> {
         let exited = match st.proc.as_mut().map(|p| p.child.try_wait()) {
             Some(Ok(Some(status))) => Some(status.to_string()),
@@ -522,8 +532,8 @@ impl LocalEngine {
         self.state.lock().unwrap().last_used = self.clock.now();
     }
 
-    /// Uruchamia `whisper-server`, jeśli nie działa (nie czeka na gotowość). Odświeża
-    /// licznik bezczynności. Przy pierwszym wywołaniu w runtime tokio startuje wygaszacz.
+    /// Starts `whisper-server` if it is not running (does not wait for readiness). Refreshes
+    /// the inactivity counter. On the first call inside the tokio runtime it starts the idle-shutdown task.
     pub fn ensure_started(self: &Arc<Self>) -> Result<()> {
         self.start_reaper();
         let mut st = self.state.lock().unwrap();
@@ -535,8 +545,8 @@ impl LocalEngine {
             return Ok(());
         }
         let server = resolve_server_path(&self.cfg.server_path, self.path_env.as_deref())?;
-        // TASK-84 (PC-012): model domyślny z cache HF (z migracją starej ścieżki); jawne
-        // `local_model` bez zmian.
+        // TASK-84 (PC-012): the default model from the HF cache (with migration of the old path); an explicit
+        // `local_model` unchanged.
         let model = self.cfg.resolve_model(&self.model_env)?;
         if !model.is_file() {
             let name = model
@@ -600,8 +610,8 @@ impl LocalEngine {
         Ok(())
     }
 
-    /// Czeka, aż serwer odpowie `200` na `/health` (≤ `start_timeout`). Proces, który
-    /// padł, albo przekroczony limit → błąd (proces zabity).
+    /// Waits until the server answers `200` on `/health` (≤ `start_timeout`). A process that
+    /// died, or an exceeded timeout → an error (the process is killed).
     pub async fn wait_ready(&self) -> Result<()> {
         let url = format!("{}/health", self.cfg.base_url());
         let client = reqwest::Client::builder()
@@ -630,7 +640,7 @@ impl LocalEngine {
             }
             if let Ok(r) = client.get(&url).send().await {
                 if r.status().is_success() {
-                    // port mógł odpowiedzieć, zanim nasz proces padł — sprawdź jeszcze raz
+                    // the port may have answered before our process died — check once more
                     let mut st = self.state.lock().unwrap();
                     if Self::reap_exited(&mut st).is_none() && st.proc.is_some() {
                         return Ok(());
@@ -658,7 +668,7 @@ impl LocalEngine {
         }
     }
 
-    /// Transkrypcja PCM16 mono 24 kHz. Cisza (bramka) → `""` bez kontaktu z modelem.
+    /// Transcription of PCM16 mono 24 kHz. Silence (the gate) → `""` without contacting the model.
     pub async fn transcribe(self: &Arc<Self>, pcm: &[i16]) -> Result<String> {
         if is_silent(pcm, SAMPLE_RATE, self.cfg.silence_peak) {
             tracing::debug!(samples = pcm.len(), "bramka ciszy: nie wysyłam do modelu");
@@ -678,8 +688,8 @@ impl LocalEngine {
             .map_err(|e| Error::Http(format!("whisper-server: {e}")))
     }
 
-    /// Zabija proces, jeśli bezczynny dłużej niż `idle` (i nic nie jest w toku).
-    /// `true` = zatrzymano.
+    /// Kills the process if it has been idle longer than `idle` (and nothing is in progress).
+    /// `true` = stopped.
     pub fn reap_idle(&self) -> bool {
         if self.busy.load(Ordering::SeqCst) > 0 {
             return false;
@@ -696,7 +706,7 @@ impl LocalEngine {
         true
     }
 
-    /// Zatrzymuje proces (zamknięcie demona). Bezpieczne wielokrotnie.
+    /// Stops the process (daemon shutdown). Safe to call repeatedly.
     pub fn shutdown(&self) {
         let p = self.state.lock().unwrap().proc.take();
         if let Some(p) = p {
@@ -744,12 +754,12 @@ fn spawn_retry(cmd: &mut Command) -> std::io::Result<Child> {
 }
 
 // ---------------------------------------------------------------------------
-// Podgląd na żywo: „ostatnie ~28 s co chwilę”
+// Live preview: "last ~28 s every moment"
 // ---------------------------------------------------------------------------
 
-/// Podgląd na żywo dla silnika lokalnego (`_preview` z diktilo.py): co chwilę transkrybuje
-/// końcówkę nagrania (≤ [`PREVIEW_TAIL_SECS`]); jedno zapytanie naraz. Używany przez
-/// `RealtimeSession` w trybie lokalnym — `poll` z `poll_events()`.
+/// Live preview for the local engine (`_preview` from diktilo.py): every moment it transcribes
+/// the tail of the recording (≤ [`PREVIEW_TAIL_SECS`]); one request at a time. Used by
+/// `RealtimeSession` in local mode — `poll` from `poll_events()`.
 pub struct LocalPreview {
     engine: Arc<LocalEngine>,
     task: Option<(JoinHandle<()>, oneshot::Receiver<Result<String>>)>,
@@ -771,12 +781,12 @@ impl LocalPreview {
         &self.engine
     }
 
-    /// Ostatni podgląd (z „… ”, gdy obejmuje tylko końcówkę nagrania).
+    /// Last preview (with "… " when it covers only the tail of the recording).
     pub fn text(&self) -> &str {
         &self.text
     }
 
-    /// Odbiera gotowy wynik i ewentualnie zleca następny podgląd. `true` = tekst się zmienił.
+    /// Receives a ready result and possibly orders the next preview. `true` = the text changed.
     pub fn poll(&mut self, pcm: &[i16]) -> bool {
         let mut changed = false;
         if let Some((_, rx)) = self.task.as_mut() {
@@ -819,7 +829,7 @@ impl LocalPreview {
         changed
     }
 
-    /// Przerywa podgląd w toku (przed transkrypcją końcową).
+    /// Aborts a preview in progress (before the final transcription).
     pub fn abort(&mut self) {
         if let Some((h, _)) = self.task.take() {
             h.abort();
@@ -848,7 +858,7 @@ mod tests {
             "0 = próg wyłączony"
         );
         let mut pcm = vec![0i16; rate as usize];
-        pcm[rate as usize - 1] = i16::MIN; // bez przepełnienia abs
+        pcm[rate as usize - 1] = i16::MIN; // without abs overflow
         assert!(!is_silent(&pcm, rate, 600));
     }
 
@@ -877,7 +887,7 @@ mod tests {
 
     #[test]
     fn language_from_file_is_allowlisted_before_argv() {
-        // audyt A2: `language` z pliku (bez walidacji GUI) nie może wnieść opcji do argv
+        // audit A2: `language` from the file (without GUI validation) must not bring an option into argv
         let mk = |l: &str| {
             let c = Config {
                 language: Some(l.into()),
@@ -912,10 +922,10 @@ mod tests {
 
     #[test]
     fn explicit_model_bypasses_the_cache() {
-        // jawne local_model: ścieżka jak w configu, cache HF w ogóle nieczytany (TASK-84)
+        // explicit local_model: path as in the config, HF cache not read at all (TASK-84)
         let mut cfg = LocalConfig::from_config(&Config::default());
         cfg.model = "/m/ggml-small.bin".into();
-        let env = CacheEnv::default(); // bez $HOME i zmiennych: cache nie istnieje
+        let env = CacheEnv::default(); // without $HOME and variables: the cache does not exist
         assert_eq!(
             cfg.resolve_model(&env).unwrap(),
             PathBuf::from("/m/ggml-small.bin")
@@ -962,14 +972,14 @@ mod tests {
     #[test]
     fn start_click_does_not_defeat_the_gates() {
         let rate = SAMPLE_RATE;
-        // 3 s ciszy z pełnoskalowym trzaskiem 20 ms po 22 ms (jak na początku nagrań z Decka)
+        // 3 s of silence with a full-scale 20 ms click at 22 ms (like at the start of Deck recordings)
         let mut pcm = vec![0i16; rate as usize * 3];
         for s in pcm.iter_mut().skip(528).take(480) {
             *s = i16::MAX;
         }
         assert!(is_silent(&pcm, rate, 600), "trzask na starcie to wciąż cisza");
         assert!(is_hallucination("Dziękuje za oglądanie!", &pcm));
-        // prawdziwa mowa po pierwszych 0,5 s nadal przechodzi
+        // real speech after the first 0.5 s still passes
         for s in pcm.iter_mut().skip(rate as usize).take(2000) {
             *s = 5000;
         }

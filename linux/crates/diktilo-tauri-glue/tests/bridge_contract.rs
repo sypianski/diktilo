@@ -1,16 +1,16 @@
-//! TASK-55: kontrakt z frontendem — czyta `ui/js/*.js` i `src-tauri/` i sprawdza, że:
-//! - każda komenda wołana przez `bridge.js` (`call('…'`) jest w dyspozytorze albo jest
-//!   jawnie nieobsługiwana i ukryta przez `Bridge.caps` w Tauri,
-//! - każda komenda dyspozytora jest używana przez bridge (brak martwych komend),
-//! - nazwy argumentów w `bridge.js` = nazwy pól, które przyjmuje dyspozytor,
-//! - nazwy zdarzeń `Bridge.on('…'` w ekranach = [`EVENT_NAMES`],
-//! - capability okna nadaje dokładnie `allow-<komenda>` dla [`COMMANDS`] i nic szerokiego,
-//! - CSP w `tauri.conf.json` nie jest `null` i ma tylko lokalne źródła.
+//! TASK-55: contract with the frontend — reads `ui/js/*.js` and `src-tauri/` and checks that:
+//! - every command called by `bridge.js` (`call('…'`) is in the dispatcher or is
+//!   explicitly unsupported and hidden by `Bridge.caps` in Tauri,
+//! - every dispatcher command is used by the bridge (no dead commands),
+//! - argument names in `bridge.js` = the field names the dispatcher accepts,
+//! - event names `Bridge.on('…'` in the screens = [`EVENT_NAMES`],
+//! - the window capability grants exactly `allow-<command>` for [`COMMANDS`] and nothing broad,
+//! - the CSP in `tauri.conf.json` is not `null` and has only local sources.
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-use diktilo_tauri_glue::{COMMANDS, EVENT_NAMES, UNSUPPORTED_COMMANDS};
+use diktilo_tauri_glue::{COMMANDS, EVENT_NAMES, REMOTE_COMMANDS, UNSUPPORTED_COMMANDS};
 use serde_json::Value;
 
 fn linux_dir() -> PathBuf {
@@ -21,8 +21,8 @@ fn read(rel: &str) -> String {
     std::fs::read_to_string(linux_dir().join(rel)).unwrap_or_else(|e| panic!("{rel}: {e}"))
 }
 
-/// Wywołania `call('nazwa'[, { klucz: …, … }])` i `file('nazwa', {…})` (komendy zwracające
-/// `ModesFile`) z bridge.js → (nazwa, klucze argumentów).
+/// Calls `call('name'[, { key: …, … }])` and `file('name', {…})` (commands returning
+/// `ModesFile`) from bridge.js → (name, argument keys).
 fn bridge_calls() -> Vec<(String, BTreeSet<String>)> {
     let src = read("ui/js/bridge.js");
     let mut out = Vec::new();
@@ -58,7 +58,7 @@ fn calls_with(src: &str, prefix: &str) -> Vec<(String, BTreeSet<String>)> {
     out
 }
 
-/// Argumenty, które przyjmuje dyspozytor (pola struktur w `commands.rs`).
+/// Arguments the dispatcher accepts (fields of structs in `commands.rs`).
 fn dispatcher_args(cmd: &str) -> &'static [&'static str] {
     match cmd {
         "set_config" => &["config"],
@@ -100,6 +100,11 @@ fn bridge_commands_are_known_and_args_match() {
         assert_eq!(keys, &expected, "argumenty `{name}`");
     }
     for cmd in COMMANDS {
+        if REMOTE_COMMANDS.contains(cmd) {
+                        // only the remote side of the tiketilo window calls them (not `bridge.js`), and the local windows have no permission for them
+            assert!(!used.contains(*cmd), "komenda zdalna `{cmd}` nie może być w bridge.js");
+            continue;
+        }
         assert!(
             used.contains(*cmd),
             "komenda `{cmd}` nieużywana w bridge.js"
@@ -139,8 +144,8 @@ fn ui_event_names_match_glue() {
             seen.insert(rest[..rest.find('\'').unwrap()].to_string());
         }
     }
-    // `nav` (padnav.js `connectCore`, TASK-65.6) to zapowiedziane zdarzenie rdzenia, którego nikt jeszcze nie emituje:
-    // UI już go słucha, glue go nie ma w EVENT_NAMES. Reszta musi się zgadzać dokładnie.
+        // `nav` (padnav.js `connectCore`, TASK-65.6) is an announced core event that nobody emits yet:
+        // the UI already listens to it, the glue does not have it in EVENT_NAMES. The rest must match exactly.
     seen.remove("nav");
     let ours: BTreeSet<String> = EVENT_NAMES.iter().map(|s| s.to_string()).collect();
     assert_eq!(seen, ours);
@@ -150,21 +155,40 @@ fn ui_event_names_match_glue() {
 fn capability_grants_exactly_app_commands_and_event_listen() {
     let dir = linux_dir().join("src-tauri/capabilities");
     let mut perms = BTreeSet::new();
-    let mut files = 0;
+    let (mut local_files, mut remote_files) = (0, 0);
     for entry in std::fs::read_dir(&dir).unwrap() {
         let p = entry.unwrap().path();
         if p.extension().and_then(|e| e.to_str()) != Some("json") {
             continue;
         }
-        files += 1;
         let v: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
-        assert!(v.get("remote").is_none(), "{p:?}: zdalne URL zabronione");
         let windows: BTreeSet<_> = v["windows"]
             .as_array()
             .unwrap()
             .iter()
             .map(|w| w.as_str().unwrap().to_string())
             .collect();
+        if let Some(remote) = v.get("remote") {
+                        // TASK-13: the only remote capability — the tiketilo window, one command, one site (the default tiketilo address)
+            remote_files += 1;
+            assert_eq!(v["identifier"], "tiketilo-remote", "{p:?}");
+            assert_eq!(windows, ["main"].map(String::from).into_iter().collect(), "{p:?}");
+            // the default address exists only in private builds (DIKTILO_DEFAULT_TIKETILO_URL)
+            if let Some(origin) = diktilo_core::tiketilo::origin_of(diktilo_core::tiketilo::DEFAULT_URL) {
+                assert_eq!(remote["urls"], serde_json::json!([format!("{origin}/*")]), "{p:?}: tylko domyślna witryna tiketilo po https");
+            }
+            let granted: BTreeSet<String> = v["permissions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|x| x.as_str().expect("tylko proste identyfikatory").to_string())
+                .collect();
+            let want: BTreeSet<String> =
+                REMOTE_COMMANDS.iter().map(|c| format!("allow-{}", c.replace('_', "-"))).collect();
+            assert_eq!(granted, want, "{p:?}: zdalna strona dostaje wyłącznie REMOTE_COMMANDS");
+            continue;
+        }
+        local_files += 1;
         assert_eq!(
             windows,
             ["main", "recorder"].map(String::from).into_iter().collect()
@@ -177,14 +201,21 @@ fn capability_grants_exactly_app_commands_and_event_listen() {
             );
         }
     }
-    assert_eq!(files, 1);
+    assert_eq!((local_files, remote_files), (1, 1));
     let mut expected: BTreeSet<String> = COMMANDS
         .iter()
+        .filter(|c| !REMOTE_COMMANDS.contains(c))
         .map(|c| format!("allow-{}", c.replace('_', "-")))
         .collect();
     expected.insert("core:event:allow-listen".into());
     expected.insert("core:event:allow-unlisten".into());
-    assert_eq!(perms, expected);
+    assert_eq!(perms, expected, "lokalna capability nie nadaje komend zdalnych");
+}
+
+#[test]
+fn only_the_two_known_capabilities_are_enabled() {
+    let v: Value = serde_json::from_str(&read("src-tauri/tauri.conf.json")).unwrap();
+    assert_eq!(v["app"]["security"]["capabilities"], serde_json::json!(["main", "tiketilo-remote"]));
 }
 
 #[test]
@@ -214,7 +245,7 @@ fn tauri_conf_is_locked_down() {
         .find(|d| d.trim().starts_with("script-src"))
         .unwrap_or("");
     assert!(!script.contains("unsafe-inline"));
-    // okna: main + recorder z parametrami z TASK-52
+        // windows: main + recorder with the parameters from TASK-52
     let wins = v["app"]["windows"].as_array().unwrap();
     let rec = wins.iter().find(|w| w["label"] == "recorder").unwrap();
     assert_eq!(rec["url"], "recorder.html");
@@ -230,7 +261,7 @@ fn tauri_conf_is_locked_down() {
         assert_eq!(rec[k], val, "recorder.{k}");
     }
     assert!(wins.iter().any(|w| w["label"] == "main"));
-    // brak pluginów z szerokimi uprawnieniami w Cargo.toml powłoki
+        // no plugins with broad permissions in the shell's Cargo.toml
     let cargo = read("src-tauri/Cargo.toml");
     for p in [
         "tauri-plugin-fs",

@@ -1,8 +1,8 @@
-//! Dyspozytor komend okna: `dispatch(nazwa, args JSON) -> JSON | CommandError`.
+//! Window command dispatcher: `dispatch(name, JSON args) -> JSON | CommandError`.
 //!
-//! Wszystko idzie przez [`Core`] (walidacja configu, trybów, celów zapisu, reguła klucz↔adres) —
-//! komendy nie przyjmują ścieżek ani poleceń poza tym, co rdzeń sam waliduje. Nazwy komend i
-//! argumentów = `ui/js/bridge.js` (test `bridge_contract.rs`).
+//! Everything goes through [`Core`] (validation of the config, modes, write targets, the key↔address rule) —
+//! commands accept no paths or commands beyond what the core itself validates. Command and
+//! argument names = `ui/js/bridge.js` (test `bridge_contract.rs`).
 
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -18,10 +18,10 @@ use crate::fidbek_window::{self, ApproveArgs, Gate, SendArgs};
 use crate::tikety;
 use crate::service::{Ctl, ServiceLink, ServiceStatus};
 
-/// Komendy z `bridge.js`, których rdzeń nie ma — w Tauri ukryte przez `Bridge.caps`
+/// Commands from `bridge.js` that the core does not have — hidden in Tauri by `Bridge.caps`
 /// (`reorder_modes` → `caps.reorder`, `paste_text` → `caps.paste`, `list_audio_devices`/`mic_test` → `caps.audio`, TASK-66.5,
-/// `copy_to_clipboard` → `caps.clipboard`, TASK-66.6: „Kopiuj tekst” w oknie fidbeku; bez komendy UI używa `navigator.clipboard`).
-/// Dyspozytor ich nie zna.
+/// `copy_to_clipboard` → `caps.clipboard`, TASK-66.6: "Kopiuj tekst" (Copy text) in the feedback window; without the command the UI uses `navigator.clipboard`).
+/// The dispatcher does not know them.
 pub const UNSUPPORTED_COMMANDS: &[&str] = &[
     "reorder_modes",
     "paste_text",
@@ -30,18 +30,18 @@ pub const UNSUPPORTED_COMMANDS: &[&str] = &[
     "copy_to_clipboard",
 ];
 
-/// Klucze dodawane do odpowiedzi `get_config` poza `Config` (UI: wersja w Ustawieniach,
-/// chipy zakończeń w panelu, `hotkey_label`/`hotkey_kind` — podpowiedź skrótu zależna od
-/// backendu, TASK-65.3). `set_config` je usuwa przed odczytem `Config`.
+/// Keys added to the `get_config` response beyond `Config` (UI: the version in Settings,
+/// finish chips in the panel, `hotkey_label`/`hotkey_kind` — the shortcut hint depending on the
+/// backend, TASK-65.3). `set_config` removes them before reading `Config`.
 pub const UI_EXTRA_KEYS: &[&str] = &["version", "finish_chips", "hotkey_label", "hotkey_kind"];
 
-/// Maksymalny rozmiar strony historii w jednej odpowiedzi.
+/// Maximum history page size in one response.
 pub const MAX_PAGE: usize = 1_000;
-/// Domyślny rozmiar strony (jak `bridge.js`).
+/// Default page size (like `bridge.js`).
 pub const DEFAULT_PAGE: usize = 50;
 
-/// Chip zakończenia nagrania w panelu (`finish_chips` w `get_config`).
-/// Rdzeń Linuksa nie ma jeszcze skrótów zakończeń (macOS: „Kopiuj”, „Zapisz”…) — lista pusta.
+/// Recording finish chip in the panel (`finish_chips` in `get_config`).
+/// The Linux core does not have finish shortcuts yet (macOS: "Kopiuj" (Copy), "Zapisz" (Save)…) — the list is empty.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FinishChip {
     pub id: String,
@@ -50,22 +50,22 @@ pub struct FinishChip {
     pub label: String,
 }
 
-/// Rdzeń + stan widziany przez okno.
+/// Core + the state seen by the window.
 pub struct GuiCore {
     core: Arc<Core>,
     state: Mutex<RecordingState>,
     version: String,
     finish_chips: Vec<FinishChip>,
-    /// Id trybu domyślnego (F7, TASK-57): wczytany raz przy starcie i odświeżany po komendach
-    /// zmieniających tryby — pompa zdarzeń nie czyta `tryby.toml` przy każdym `Result`.
+    /// Default mode id (F7, TASK-57): loaded once at startup and refreshed after commands
+    /// that change modes — the event pump does not read `tryby.toml` on every `Result`.
     default_mode: Mutex<Option<String>>,
-    /// Okno jako interfejs usługi (TASK-65.1): ustawiane, gdy okno NIE ma własnego demona
-    /// (flaga tylko-interfejs albo zajęta blokada). Wtedy nagrywanie idzie przez `ctl` mostu,
-    /// a zapis ustawień zgłasza się do [`ServiceLink::config_saved`] (TASK-65.4).
+    /// The window as a service interface (TASK-65.1): set when the window has NO daemon of its own
+    /// (the interface-only flag or a taken lock). Then recording goes through the bridge `ctl`,
+    /// and saving settings is reported to [`ServiceLink::config_saved`] (TASK-65.4).
     service: OnceLock<Arc<ServiceLink>>,
-    /// Prośba formularza fidbeku o zamknięcie (`fidbek_close`); odbiera ją powłoka okna.
+    /// The feedback form's request to close (`fidbek_close`); picked up by the window shell.
     fidbek_gate: Arc<Gate>,
-    /// Aplikacja Tikety (TASK-86): prośba o wyjście i strażnik pulsu UI; powłoka pyta [`tikety::Shell::should_exit`].
+    /// The Tikety app (TASK-86): the exit request and the UI heartbeat guard; the shell asks [`tikety::Shell::should_exit`].
     tikety: Arc<tikety::Shell>,
 }
 
@@ -89,7 +89,7 @@ struct IdArgs {
     id: String,
 }
 
-/// `tikety_puls {input}` — `input` = od poprzedniego pulsu user coś nacisnął.
+/// `tikety_puls {input}` — `input` = the user pressed something since the previous heartbeat.
 #[derive(Deserialize)]
 struct PulseArgs {
     #[serde(default)]
@@ -127,7 +127,7 @@ fn parse<T: DeserializeOwned>(cmd: &str, args: Value) -> Result<T, CommandError>
     })
 }
 
-/// Katalog stanu, w którym demon zostawia oczekujący fidbek (`DIKTILO_STATE_DIR` albo domyślny).
+/// State directory in which the daemon leaves pending feedback (`DIKTILO_STATE_DIR` or the default).
 fn fidbek_state_dir() -> Result<std::path::PathBuf, CommandError> {
     diktilo_core::paths::state_dir()
         .ok_or_else(|| CommandError::Failed("brak katalogu stanu (HOME?)".into()))
@@ -137,8 +137,8 @@ fn to_json<T: Serialize>(v: T) -> Result<Value, CommandError> {
     serde_json::to_value(v).map_err(|e| CommandError::Failed(format!("serializacja: {e}")))
 }
 
-/// `Config` z obiektu wysłanego przez UI (`bridge.js` scala patch z `get_config`, więc
-/// przychodzą też [`UI_EXTRA_KEYS`] — usuwane tutaj).
+/// `Config` from an object sent by the UI (`bridge.js` merges the patch with `get_config`, so
+/// [`UI_EXTRA_KEYS`] arrive too — removed here).
 pub fn config_from_ui(v: Value) -> Result<Config, CommandError> {
     let Value::Object(mut map) = v else {
         return Err(CommandError::Invalid(vec![FieldError::new(
@@ -172,33 +172,33 @@ impl GuiCore {
         }
     }
 
-    /// Stan aplikacji Tikety (TASK-86): wyjście na prośbę UI i strażnik (powłoka sprawdza co [`tikety::GUARD_EVERY`]).
+    /// State of the Tikety app (TASK-86): exit on a UI request and the guard (the shell checks every [`tikety::GUARD_EVERY`]).
     pub fn tikety(&self) -> &Arc<tikety::Shell> {
         &self.tikety
     }
 
-    /// Flaga zamknięcia formularza fidbeku (powłoka sprawdza ją co kilkaset ms).
+    /// Flag for closing the feedback form (the shell checks it every few hundred ms).
     pub fn fidbek_gate(&self) -> &Arc<Gate> {
         &self.fidbek_gate
     }
 
-    /// Przełącza okno w tryb interfejsu usługi (raz; kolejne wywołania ignorowane).
+    /// Switches the window to service-interface mode (once; subsequent calls ignored).
     pub fn set_service_link(&self, link: Arc<ServiceLink>) {
         let _ = self.service.set(link);
     }
 
-    /// Połączenie z usługą, gdy okno jest jej interfejsem.
+    /// Connection to the service when the window is its interface.
     pub fn service_link(&self) -> Option<&Arc<ServiceLink>> {
         self.service.get()
     }
 
-    /// Stan usługi dla okna (`get_service`); z własnym demonem — [`ServiceStatus::own_daemon`].
+    /// Service state for the window (`get_service`); with its own daemon — [`ServiceStatus::own_daemon`].
     pub fn service_status(&self) -> ServiceStatus {
         self.service_link()
             .map_or_else(ServiceStatus::own_daemon, |l| l.status())
     }
 
-    /// Zapis ustawień udany → w trybie interfejsu usługa ma je zastosować (TASK-65.4).
+    /// Saving settings succeeded → in interface mode the service must apply them (TASK-65.4).
     fn saved<T>(&self, r: Result<T, CommandError>) -> Result<T, CommandError> {
         if r.is_ok() {
             if let Some(l) = self.service_link() {
@@ -237,7 +237,7 @@ impl GuiCore {
         &self.version
     }
 
-    /// Ostatni stan nagrywania (ze zdarzeń; [`crate::events::pump`] go aktualizuje).
+    /// Last recording state (from events; [`crate::events::pump`] updates it).
     pub fn state(&self) -> RecordingState {
         *self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -246,7 +246,7 @@ impl GuiCore {
         *self.state.lock().unwrap_or_else(|e| e.into_inner()) = s;
     }
 
-    /// Id trybu domyślnego z pamięci (do `mode` w zdarzeniu `result`).
+    /// Default mode id from memory (for `mode` in the `result` event).
     pub fn default_mode(&self) -> Option<String> {
         self.default_mode
             .lock()
@@ -254,20 +254,20 @@ impl GuiCore {
             .clone()
     }
 
-    /// Zapamiętuje tryb domyślny z wyniku komendy zmieniającej tryby.
+    /// Remembers the default mode from the result of a mode-changing command.
     fn remember_modes(&self, f: &ModesFile) {
         *self.default_mode.lock().unwrap_or_else(|e| e.into_inner()) =
             f.default_profile().map(|p| p.id.clone());
     }
 
-    /// Wynik komendy zmieniającej tryby → odśwież cache trybu domyślnego → JSON.
+    /// Result of a mode-changing command → refresh the default-mode cache → JSON.
     fn modes_changed(&self, r: Result<ModesFile, CommandError>) -> Result<Value, CommandError> {
         let f = r?;
         self.remember_modes(&f);
         to_json(f)
     }
 
-    /// Przycisk Start/Stop (tray): nagrywa → stop, inaczej → start.
+    /// Start/Stop button (tray): recording → stop, otherwise → start.
     pub async fn toggle_recording(&self) -> Result<(), CommandError> {
         if self.state() == RecordingState::Recording {
             self.stop().await
@@ -276,10 +276,10 @@ impl GuiCore {
         }
     }
 
-    /// `get_config` dla UI: `Config` z zamaskowanymi kluczami + `version` + `finish_chips` + `hotkey_label`/`hotkey_kind`.
+    /// `get_config` for the UI: `Config` with masked keys + `version` + `finish_chips` + `hotkey_label`/`hotkey_kind`.
     pub async fn get_config(&self) -> Result<Value, CommandError> {
         let cfg = self.core.get_config().await?;
-        // etykieta skrótu liczona w rdzeniu z rzeczywistego backendu (pad → przyciski pada)
+        // shortcut label computed in the core from the actual backend (pad → gamepad buttons)
         let label = diktilo_core::hotkey::label::hotkey_label(&cfg);
         let mut v = to_json(cfg)?;
         if let Value::Object(m) = &mut v {
@@ -294,7 +294,7 @@ impl GuiCore {
         Ok(v)
     }
 
-    /// Wykonuje komendę `cmd` z argumentami `args` (obiekt JSON z `invoke`; `null` = brak).
+    /// Executes command `cmd` with arguments `args` (a JSON object from `invoke`; `null` = none).
     pub async fn dispatch(&self, cmd: &str, args: Value) -> Result<Value, CommandError> {
         let core = &self.core;
         match cmd {
@@ -364,9 +364,9 @@ impl GuiCore {
                 Ok(Value::Null)
             }
             "get_state" => Ok(json!({ "state": self.state() })),
-            // TASK-80: czy tło terminala (domyślny profil Konsole, który `sunilo` przestawia dniem i nocą)
-            // jest ciemne — okno na Decku idzie za tym w trybie „Auto”, bo pod gamescope
-            // `prefers-color-scheme` zawsze mówi „jasny”. `null` = nie wiadomo (okno zostaje przy systemowym).
+            // TASK-80: whether the terminal background (the default Konsole profile, which `sunilo` switches day and night)
+            // is dark — the window on the Deck follows it in "Auto" mode, because under gamescope
+            // `prefers-color-scheme` always says "light". `null` = unknown (the window stays with the system).
             "terminal_theme" => {
                 let dark = tokio::task::spawn_blocking(diktilo_core::overlay::theme::default_terminal_is_dark)
                     .await
@@ -388,7 +388,7 @@ impl GuiCore {
                 let a: SendArgs = parse(cmd, args)?;
                 let dir = fidbek_state_dir()?;
                 let root = core.get_config().await?.fidbek_root_path();
-                // zapis prośby i kopia zrzutu (~1 MB) poza wątkiem runtime
+                // saving the request and copying the screenshot (~1 MB) off the runtime thread
                 tokio::task::spawn_blocking(move || fidbek_window::send(&dir, &root, &a))
                     .await
                     .map_err(|e| CommandError::Failed(format!("wysyłka fidbeku: {e}")))?
@@ -414,7 +414,7 @@ impl GuiCore {
                 fidbek_window::close(&fidbek_state_dir()?, &self.fidbek_gate);
                 Ok(Value::Null)
             }
-            // TASK-86: aplikacja Tikety (`diktilo-okno --tikety`)
+            // TASK-86: the Tikety app (`diktilo-okno --tikety`)
             "tikety_lista" => {
                 let root = core.get_config().await?.fidbek_root_path();
                 let dir = fidbek_state_dir()?;
@@ -463,7 +463,9 @@ impl GuiCore {
                 self.tikety.pulse(a.input);
                 Ok(Value::Null)
             }
-            "tikety_wyjdz" => {
+            // TASK-13: exit from the tiketilo window; called by the remote page (capability `tiketilo-remote`), the shell additionally checks
+            // that the call came from the address from the config
+            "tikety_wyjdz" | "tiketilo_wyjdz" => {
                 self.tikety.request_exit();
                 Ok(Value::Null)
             }

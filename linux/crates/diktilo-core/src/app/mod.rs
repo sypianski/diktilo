@@ -1,34 +1,34 @@
-//! Demon push-to-talk — spięcie modułów w jeden potok (TASK-43).
+//! Push-to-talk daemon — wiring the modules into a single pipeline (TASK-43).
 //!
-//! Potok jednego nagrania:
-//! `PttAction::Start` → [`Recorder`] + [`RealtimeSession::start`] (łączenie w tle, audio
-//! buforowane do czasu połączenia) + `Enhancer::begin()` (prewarm) → chunki audio →
-//! `send_audio`; co `poll_interval` `poll_events()` i przy zmianie `live_text()` →
-//! `PrewarmSession::update` → `PttAction::Stop(_)` (każdy powód: puszczenie, timeout,
-//! zgubione puszczenie — tak samo) → zatrzymanie nagrywania → `finish()` (z automatycznym
-//! fallbackiem batch) → `PrewarmSession::finish` → [`Paster::paste`] → powiadomienie.
+//! Pipeline of a single recording:
+//! `PttAction::Start` → [`Recorder`] + [`RealtimeSession::start`] (connecting in the background, audio
+//! buffered until connected) + `Enhancer::begin()` (prewarm) → audio chunks →
+//! `send_audio`; every `poll_interval` `poll_events()` and on each `live_text()` change →
+//! `PrewarmSession::update` → `PttAction::Stop(_)` (every reason: release, timeout,
+//! lost release — handled the same) → stop recording → `finish()` (with automatic
+//! batch fallback) → `PrewarmSession::finish` → [`Paster::paste`] → notification.
 //!
-//! **Kolejkowanie** (decyzja): wciśnięcie skrótu w trakcie przetwarzania poprzedniego nagrania
-//! od razu startuje nowe nagrywanie (mowa nie ginie). Transkrypcja i poprawka każdego
-//! nagrania biegną równolegle, ale wklejanie jest ściśle sekwencyjne, w kolejności nagrań
-//! (FIFO) — teksty nie przeplatają się w oknie. Gdy w kolejce czeka już `max_pending`
-//! nagrań, nowe wciśnięcie jest odrzucane z powiadomieniem (nic nie zostało nagrane, więc
-//! nic nie ginie).
+//! **Queueing** (decision): pressing the shortcut while the previous recording is still being processed
+//! immediately starts a new recording (speech is not lost). Transcription and enhancement of each
+//! recording run in parallel, but pasting is strictly sequential, in recording order
+//! (FIFO) — texts do not interleave in the window. When `max_pending` recordings are
+//! already waiting in the queue, a new press is rejected with a notification (nothing was recorded, so
+//! nothing is lost).
 //!
-//! **Odporność**: transkrypt nie ginie — porażka wklejenia zostawia tekst w schowku
-//! (powiadomienie to mówi), porażka i schowka, i wklejenia zapisuje tekst do pliku w
-//! `rescue_dir`; porażka transkrypcji (realtime i batch) zapisuje nagranie WAV. Błąd
-//! narzędzia audio = powiadomienie z podpowiedzią, demon działa dalej. Zamknięcie demona
-//! (SIGTERM) czeka na kolejkę najwyżej `shutdown_grace`; co nie zdążyło, ląduje w
-//! `rescue_dir` (nagranie WAV albo gotowy tekst) — rejestr `Ctx::inflight`.
+//! **Resilience**: the transcript is never lost — a paste failure leaves the text in the clipboard
+//! (the notification says so), a failure of both clipboard and paste saves the text to a file in
+//! `rescue_dir`; a transcription failure (realtime and batch) saves the recording as WAV. An audio
+//! tool error = a notification with a hint, the daemon keeps running. Daemon shutdown
+//! (SIGTERM) waits for the queue for at most `shutdown_grace`; whatever did not finish lands in
+//! `rescue_dir` (a WAV recording or the finished text) — the `Ctx::inflight` registry.
 //!
-//! **Długie wypowiedzi** (TASK-70): skrót steruje maszyną z ciągłym buforem
-//! ([`Segments`]) — co `hotkey_max_recording_secs` `PttAction::Split` tnie nagranie na odcinki
-//! bez luki (narzędzie audio przechodzi do nowego odcinka, stary idzie do rozpoznania
-//! i wklejenia; wpisy historii mają wspólne `utterance`/`part`). Odcinki > 30 s idą do
-//! Whispera kawałkami po ciszy, pętle powtórzeń są usuwane, a audio od początku pętli
-//! rozpoznawane ponownie ([`crate::longform`]). Ostatnie nagrania zostają jako WAV obok
-//! historii ([`RecordingStore`]).
+//! **Long utterances** (TASK-70): the shortcut drives a state machine with a continuous buffer
+//! ([`Segments`]) — every `hotkey_max_recording_secs` `PttAction::Split` cuts the recording into segments
+//! with no gap (the audio tool moves on to a new segment, the old one goes to recognition
+//! and pasting; history entries share `utterance`/`part`). Segments > 30 s go to
+//! Whisper in chunks split at silences, repetition loops are removed, and audio from the start of a loop is
+//! recognized again ([`crate::longform`]). The most recent recordings stay as WAV next to the
+//! history ([`RecordingStore`]).
 
 pub mod beep;
 pub mod notify;
@@ -54,6 +54,7 @@ use crate::hotkey::machine::{self, PttFeedback};
 use crate::hotkey::{
     HotkeyBackend, HotkeySpec, PttAction, PttConfig, PttMachine, Segments, StopReason,
 };
+use crate::lang::tr;
 use crate::paste::{PasteMode, PasteOutcome, Paster};
 use crate::realtime::{self, RealtimeConfig, RealtimeSession, Transcript};
 use crate::recordings::RecordingStore;
@@ -63,30 +64,30 @@ pub use notify::{
     NotifySend, Urgency,
 };
 
-/// Domyślny limit nagrań czekających na wklejenie.
+/// Default limit of recordings waiting to be pasted.
 pub const DEFAULT_MAX_PENDING: usize = 3;
-/// Domyślny okres odpytywania zdarzeń realtime (podgląd → prewarm).
+/// Default polling period for realtime events (preview → prewarm).
 pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(100);
-/// Ile czekamy na dokończenie kolejki przy SIGINT/SIGTERM. 30 s mieści typowy najgorszy
-/// przypadek krótkiego nagrania: łączenie (≤10 s) + `finish_timeout` (10 s) + batch/LLM;
-/// po upływie niedokończone nagrania i tak trafiają do plików ratunkowych. Jednostka
-/// systemd ma `TimeoutStopSec` z zapasem ponad tę wartość (scripts/install-deck.sh).
+/// How long we wait for the queue to finish on SIGINT/SIGTERM. 30 s fits the typical worst
+/// case of a short recording: connecting (≤10 s) + `finish_timeout` (10 s) + batch/LLM;
+/// after it elapses, unfinished recordings end up in rescue files anyway. The systemd
+/// unit has `TimeoutStopSec` with headroom above this value (scripts/install-deck.sh).
 pub const DEFAULT_SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
-/// Długość podglądu tekstu w powiadomieniu (znaki).
+/// Length of the text preview in the notification (characters).
 pub const PREVIEW_CHARS: usize = 80;
-/// Maksymalny pojedynczy `append` przy dosyłaniu audio zbuforowanego w trakcie łączenia.
+/// Maximum single `append` when flushing audio buffered during connecting.
 const FLUSH_SAMPLES: usize = 4_800;
 
-/// Skąd brać audio.
+/// Where to get audio from.
 #[derive(Debug, Clone)]
 pub enum AudioSource {
-    /// Wykrywanie narzędzia (`DIKTILO_AUDIO_TOOL` → pw-record → parec → arecord).
+    /// Tool detection (`DIKTILO_AUDIO_TOOL` → pw-record → parec → arecord).
     Detect {
         device: Option<String>,
-        /// Ile ms początku nagrania odrzucić (trzask startu narzędzia nagrywającego).
+        /// How many ms of the recording start to discard (the recording tool's startup click).
         lead_trim_ms: u32,
     },
-    /// Jawne polecenie (testy: fałszywe narzędzie wypisujące znane PCM).
+    /// Explicit command (tests: a fake tool printing known PCM).
     Command { cmd: CaptureCommand, chunk_ms: u32 },
 }
 
@@ -101,20 +102,20 @@ impl AudioSource {
     }
 }
 
-/// Raport z przetworzenia jednego nagrania (logi/testy).
+/// Report from processing a single recording (logs/tests).
 #[derive(Debug, Clone, Default)]
 pub struct JobReport {
     pub transcript: Option<Transcript>,
     pub enhance: Option<EnhanceOutcome>,
-    /// `Some(Ok)` = coś się udało (schowek i/lub wpisanie), `Some(Err)` = nic.
+    /// `Some(Ok)` = something succeeded (clipboard and/or typing), `Some(Err)` = nothing.
     pub paste: Option<std::result::Result<PasteOutcome, String>>,
-    /// Błąd nagrywania lub transkrypcji.
+    /// Recording or transcription error.
     pub error: Option<String>,
-    /// Plik ratunkowy (WAV albo tekst), jeśli zapisano.
+    /// Rescue file (WAV or text), if saved.
     pub rescued: Option<PathBuf>,
 }
 
-/// Wstrzykiwane zależności demona — produkcyjnie [`AppDeps::from_config`], w testach mocki.
+/// Dependencies injected into the daemon — in production [`AppDeps::from_config`], mocks in tests.
 pub struct AppDeps {
     pub config: Config,
     pub hotkey: Box<dyn HotkeyBackend>,
@@ -126,15 +127,18 @@ pub struct AppDeps {
     pub clock: Arc<dyn Clock>,
     pub poll_interval: Duration,
     pub max_pending: usize,
-    /// Katalog na pliki ratunkowe (`None` = nie zapisuj).
+    /// Directory for rescue files (`None` = do not save).
     pub rescue_dir: Option<PathBuf>,
     pub shutdown_grace: Duration,
-    /// Opcjonalny odbiorca raportów (testy).
+    /// Optional report receiver (tests).
     pub reports: Option<mpsc::UnboundedSender<JobReport>>,
+    /// Wykrywanie pola tekstowego w trybie cienia (TASK-94): tylko log werdyktu przy starcie
+    /// nagrania i przed wklejeniem; `None` = wyłączone (`[pole] tryb = "wylaczone"`, testy).
+    pub pole: Option<Arc<crate::pole::Cien>>,
 }
 
-/// `RealtimeConfig` z configu (URL, model, język); `engine = "local"` dokłada silnik
-/// lokalny (TASK-48 — proces `whisper-server` startuje dopiero przy pierwszym nagraniu).
+/// `RealtimeConfig` from the config (URL, model, language); `engine = "local"` adds the local
+/// engine (TASK-48 — the `whisper-server` process starts only on the first recording).
 pub fn realtime_config(cfg: &Config) -> RealtimeConfig {
     let mut r = RealtimeConfig::new(cfg.speaches_url.clone(), cfg.model.clone());
     r.language = cfg.language.clone();
@@ -152,15 +156,15 @@ pub fn realtime_config(cfg: &Config) -> RealtimeConfig {
     r
 }
 
-/// Domyślny katalog ratunkowy: `$DIKTILO_STATE_DIR` albo `$XDG_STATE_HOME/diktilo-gui`
-/// (`~/.local/state/diktilo-gui`). NIE `~/.local/state/diktilo` — ten katalog należy do
-/// starej usługi Python na Decku (TASK-47, [`crate::paths`]).
+/// Default rescue directory: `$DIKTILO_STATE_DIR` or `$XDG_STATE_HOME/diktilo-gui`
+/// (`~/.local/state/diktilo-gui`). NOT `~/.local/state/diktilo` — that directory belongs to the
+/// old Python service on the Deck (TASK-47, [`crate::paths`]).
 pub fn default_rescue_dir() -> Option<PathBuf> {
     crate::paths::state_dir()
 }
 
 impl AppDeps {
-    /// Zależności produkcyjne: zegar systemowy, `notify-send`, narzędzia z `PATH`.
+    /// Production dependencies: system clock, `notify-send`, tools from `PATH`.
     pub fn from_config(config: Config, hotkey: Box<dyn HotkeyBackend>) -> Result<Self> {
         Ok(Self {
             audio: AudioSource::Detect {
@@ -177,28 +181,29 @@ impl AppDeps {
             rescue_dir: default_rescue_dir(),
             shutdown_grace: DEFAULT_SHUTDOWN_GRACE,
             reports: None,
+            pole: crate::pole::Cien::from_config(&config.pole),
             hotkey,
             config,
         })
     }
 }
 
-/// Demon push-to-talk.
+/// Push-to-talk daemon.
 pub struct App {
     deps: AppDeps,
-    /// Zdarzenia dla GUI (TASK-47); `None` = bez zdarzeń (CLI).
+    /// Events for the GUI (TASK-47); `None` = no events (CLI).
     events: Option<broadcast::Sender<Event>>,
-    /// Komendy z GUI (start/stop/anuluj).
+    /// Commands from the GUI (start/stop/cancel).
     control: Option<mpsc::UnboundedReceiver<ControlCommand>>,
-    /// Magazyn historii + id trybu do wpisów.
+    /// History store + mode id for entries.
     history: Option<(Arc<HistoryStore>, Option<String>)>,
-    /// Blokada procesu demona (F9) trzymana przez cały `run`.
+    /// Daemon process lock (F9) held for the entire `run`.
     daemon_lock: Option<crate::daemon_lock::DaemonLock>,
-    /// Autorytatywny stan nagrywania dla GUI (F4).
+    /// Authoritative recording state for the GUI (F4).
     state: Option<watch::Sender<RecordingState>>,
 }
 
-/// Wspólny stan dla zadań przetwarzania i wklejania.
+/// Shared state for the processing and pasting tasks.
 struct Ctx {
     realtime: RealtimeConfig,
     paster: Paster,
@@ -207,19 +212,21 @@ struct Ctx {
     rescue_dir: Option<PathBuf>,
     reports: Option<mpsc::UnboundedSender<JobReport>>,
     events: Option<broadcast::Sender<Event>>,
-    /// Autorytatywny stan dla GUI (F4): aktualizowany przy każdej emisji `Event::State`.
+    /// Authoritative state for the GUI (F4): updated on every `Event::State` emission.
     state: Option<watch::Sender<RecordingState>>,
     history: Option<(Arc<HistoryStore>, Option<String>)>,
-    /// Ostatnie nagrania jako WAV obok historii (TASK-70 AC5); `None` = bez historii / wyłączone.
+    /// Most recent recordings as WAV next to the history (TASK-70 AC5); `None` = no history / disabled.
     recordings: Option<RecordingStore>,
-    /// Nagrania zatrzymane, a jeszcze niewklejone.
+    /// Text field detector in shadow mode (TASK-94) — log only, blocks nothing.
+    pole: Option<Arc<crate::pole::Cien>>,
+    /// Recordings that were stopped but not yet pasted.
     pending: AtomicUsize,
-    /// Co ocalić, gdyby zamknięcie demona przerwało zadanie (id zadania → stan).
+    /// What to save if daemon shutdown interrupts a task (task id → state).
     inflight: Mutex<BTreeMap<u64, Rescuable>>,
     next_job: AtomicU64,
 }
 
-/// Najcenniejsza dotąd postać wyniku zadania — do zapisu ratunkowego przy zamknięciu.
+/// The most valuable form of a task's result so far — for the rescue save on shutdown.
 enum Rescuable {
     Audio(Vec<i16>),
     Text(String),
@@ -240,7 +247,7 @@ impl Ctx {
             st.send_replace(*state);
         }
         if let Some(tx) = &self.events {
-            let _ = tx.send(e); // brak odbiorców to nie błąd
+            let _ = tx.send(e); // no receivers is not an error
         }
     }
 
@@ -252,7 +259,7 @@ impl Ctx {
         self.inflight.lock().unwrap().remove(&id);
     }
 
-    /// Zapisuje do `rescue_dir` wszystko, czego zadania nie zdążyły dostarczyć.
+    /// Saves to `rescue_dir` everything the tasks did not manage to deliver.
     fn rescue_unfinished(&self) -> Vec<PathBuf> {
         let left = std::mem::take(&mut *self.inflight.lock().unwrap());
         let mut saved = Vec::new();
@@ -289,10 +296,10 @@ impl Ctx {
 }
 
 enum Slot {
-    /// Łączenie z realtime w tle; audio czeka w `Recording::pcm`.
+    /// Connecting to realtime in the background; audio waits in `Recording::pcm`.
     Connecting(JoinHandle<RealtimeSession>),
     Ready(Box<RealtimeSession>),
-    /// Zadanie łączenia padło — przy stopie zwykły batch na `pcm`.
+    /// The connecting task failed — on stop, a plain batch over `pcm`.
     Lost,
 }
 
@@ -300,22 +307,49 @@ struct Recording {
     recorder: Option<Recorder>,
     slot: Slot,
     prewarm: PrewarmSession,
-    /// Całe nagranie (24 kHz mono) — do dosłania po połączeniu i do ratunkowego WAV.
+    /// The whole recording (24 kHz mono) — for flushing after connecting and for the rescue WAV.
     pcm: Vec<i16>,
-    /// Ile próbek z `pcm` wysłano już do sesji realtime.
+    /// How many samples of `pcm` were already sent to the realtime session.
     sent: usize,
     last_live: String,
     audio_error: Option<String>,
     level: LevelMeter,
-    /// Cel „plik” (most dla aplikacji): wynik tylko w zdarzeniu `Result`, bez wklejania.
+    /// "File" target (bridge for the app): the result only in the `Result` event, no pasting.
     file_only: bool,
-    /// Wspólne id odcinków jednej wypowiedzi (TASK-70); `None` = jeszcze nie cięta.
+    /// Shared id of the segments of one utterance (TASK-70); `None` = not split yet.
     utterance: Option<String>,
-    /// Numer odcinka (od 1).
+    /// Segment number (from 1).
     part: u32,
-    /// Odcinek ucięty przez ciągły bufor — nagrywanie trwa dalej, więc wynik bez powiadomień
-    /// o końcu (stan, dźwięk „gotowe”).
+    /// Segment cut off by the continuous buffer — recording continues, so the result carries no notifications
+    /// about the end (state, "ready" sound).
     continues: bool,
+    /// Chunks of a long recording recognized remotely already while speaking.
+    pipe: ChunkPipe,
+    /// Punkt kontroli pola przy starcie (TASK-94, tryb cienia); odcinki ciągłego bufora dzielą
+    /// go z pierwszym odcinkiem.
+    pole: Option<crate::pole::StartPola>,
+}
+
+/// Recognition while speaking (pipelining): once a recording exceeds 30 s, the first full
+/// chunk (cut at silence, [`crate::longform::next_chunk`]) immediately goes to the Mac in the background, then the
+/// following ones. After the button is released only the tail remains, so waiting does not grow with the length of
+/// the dictation. The chunks are the same as in the plan for the whole recording (test `incremental_chunks_equal…`),
+/// so the text comes out the same as without pipelining.
+#[derive(Default)]
+struct ChunkPipe {
+    /// Start of the next chunk (after the overlap), where the tail begins.
+    next_start: usize,
+    /// Chunks already sent: sample range + task with the text.
+    tasks: Vec<(std::ops::Range<usize>, JoinHandle<Result<String>>)>,
+}
+
+impl ChunkPipe {
+    /// Drops in-flight tasks (cancel, silence).
+    fn abort(&mut self) {
+        for (_, h) in self.tasks.drain(..) {
+            h.abort();
+        }
+    }
 }
 
 enum RecEvent {
@@ -324,7 +358,7 @@ enum RecEvent {
     Connected(Option<Box<RealtimeSession>>),
 }
 
-/// Następne zdarzenie trwającego nagrania; bez nagrania — nigdy.
+/// Next event of the ongoing recording; with no recording — never.
 async fn next_rec_event(rec: Option<&mut Recording>) -> RecEvent {
     let Some(Recording { recorder, slot, .. }) = rec else {
         return std::future::pending().await;
@@ -351,7 +385,43 @@ async fn next_rec_event(rec: Option<&mut Recording>) -> RecEvent {
 }
 
 impl Recording {
-    /// Dosyła do sesji realtime audio, którego jeszcze nie wysłano.
+    /// Pipelining: sends to whisper on the Mac every chunk that has just become full.
+    /// With no remote recognition, or in the pause after its error, it does nothing — then the whole thing
+    /// (including the tail from `next_start`) goes the ordinary way after stop.
+    fn pipeline_step(
+        &mut self,
+        remote: Option<&Arc<crate::remote::RemoteTranscriber>>,
+        silence_peak: u32,
+    ) {
+        let Some(r) = remote else { return };
+        let full = crate::longform::CHUNK_MAX.as_secs() as usize * realtime::SAMPLE_RATE as usize;
+        if self.pcm.len() <= self.pipe.next_start + full {
+            return; // still too short for a full chunk (cheap check on every chunk)
+        }
+        if !r.available() {
+            return;
+        }
+        while let Some((range, next)) = crate::longform::next_chunk(
+            &self.pcm,
+            realtime::SAMPLE_RATE,
+            crate::longform::CHUNK_MAX,
+            crate::longform::CHUNK_OVERLAP,
+            self.pipe.next_start,
+        ) {
+            let chunk = self.pcm[range.clone()].to_vec();
+            let r = r.clone();
+            let handle = tokio::spawn(async move { remote_piece(&r, silence_peak, chunk).await });
+            tracing::debug!(
+                from = range.start,
+                to = range.end,
+                "kawałek idzie do rozpoznania w trakcie mówienia"
+            );
+            self.pipe.tasks.push((range, handle));
+            self.pipe.next_start = next;
+        }
+    }
+
+    /// Sends to the realtime session the audio that has not been sent yet.
     async fn flush(&mut self) {
         if let Slot::Ready(s) = &mut self.slot {
             while self.sent < self.pcm.len() {
@@ -362,7 +432,7 @@ impl Recording {
         }
     }
 
-    /// Odbiera zdarzenia realtime; zmiana podglądu → prewarm. `true` = podgląd się zmienił.
+    /// Receives realtime events; preview change → prewarm. `true` = the preview changed.
     fn poll_live(&mut self) -> bool {
         if let Slot::Ready(s) = &mut self.slot {
             let _ = s.poll_events();
@@ -390,40 +460,40 @@ impl App {
         }
     }
 
-    /// Autorytatywny stan nagrywania (F4, TASK-57): ustawiany w tym samym miejscu, w którym
-    /// powstaje `Event::State` (por. [`crate::api::Core::current_state`]).
+    /// Authoritative recording state (F4, TASK-57): set in the same place where
+    /// `Event::State` is produced (cf. [`crate::api::Core::current_state`]).
     pub fn with_state(mut self, tx: watch::Sender<RecordingState>) -> Self {
         self.state = Some(tx);
         self
     }
 
-    /// Blokada procesu demona (F9, [`crate::daemon_lock`]) — trzymana do końca [`App::run`].
-    /// Produkcyjnie (CLI, okno) brana PRZED wyborem backendu skrótu.
+    /// Daemon process lock (F9, [`crate::daemon_lock`]) — held until the end of [`App::run`].
+    /// In production (CLI, window) taken BEFORE choosing the shortcut backend.
     pub fn with_daemon_lock(mut self, lock: crate::daemon_lock::DaemonLock) -> Self {
         self.daemon_lock = Some(lock);
         self
     }
 
-    /// Zdarzenia dla GUI (TASK-47): stan, tekst na żywo, poziom RMS, wynik, błędy.
+    /// Events for the GUI (TASK-47): state, live text, RMS level, result, errors.
     pub fn with_events(mut self, tx: broadcast::Sender<Event>) -> Self {
         self.events = Some(tx);
         self
     }
 
-    /// Komendy z GUI: start/stop/anuluj nagrania (obok skrótu globalnego).
+    /// Commands from the GUI: start/stop/cancel recording (alongside the global shortcut).
     pub fn with_control(mut self, rx: mpsc::UnboundedReceiver<ControlCommand>) -> Self {
         self.control = Some(rx);
         self
     }
 
-    /// Zapis każdego wyniku do historii (z id trybu `mode`).
+    /// Saves every result to history (with the `mode` mode id).
     pub fn with_history(mut self, store: Arc<HistoryStore>, mode: Option<String>) -> Self {
         self.history = Some((store, mode));
         self
     }
 
-    /// Główna pętla. Kończy się `Ok` po `shutdown` (dokończywszy kolejkę, max
-    /// `shutdown_grace`), `Err` gdy skrót nie wystartuje albo jego backend padnie.
+    /// Main loop. Ends with `Ok` after `shutdown` (having finished the queue, at most
+    /// `shutdown_grace`), `Err` when the shortcut fails to start or its backend dies.
     pub async fn run<S: Future<Output = ()>>(self, shutdown: S) -> Result<()> {
         let AppDeps {
             config,
@@ -439,6 +509,7 @@ impl App {
             rescue_dir,
             shutdown_grace,
             reports,
+            pole,
         } = self.deps;
         let gui_events = self.events;
         let mut control = self.control;
@@ -484,12 +555,16 @@ impl App {
             state: gui_state,
             history,
             recordings,
+            pole,
             pending: AtomicUsize::new(0),
             inflight: Mutex::new(BTreeMap::new()),
             next_job: AtomicU64::new(0),
         });
         let (job_tx, job_rx) = mpsc::unbounded_channel::<Job>();
         let worker = tokio::spawn(paste_worker(ctx.clone(), job_rx));
+        if let Some(p) = &ctx.pole {
+            p.uruchom(); // w tle: opcjonalne włączenie AT-SPI + połączenie z magistralą
+        }
 
         let mut recording: Option<Recording> = None;
         let mut tick = tokio::time::interval(poll_interval);
@@ -508,7 +583,7 @@ impl App {
                         if recording.is_none() {
                             recording = start_recording(&ctx, &audio, &enhancer, max_pending, false);
                             if recording.is_none() {
-                                // maszyna musi wiedzieć, że nic nie nagrywa (toggle: A12)
+                                // the machine must know that nothing is recording (toggle: A12)
                                 let _ = feedback_tx.send(PttFeedback::StartRejected);
                             }
                         }
@@ -552,24 +627,25 @@ impl App {
                     Some(ControlCommand::Stop) => {
                         if let Some(rec) = recording.take() {
                             submit(&ctx, &job_tx, rec, StopReason::User);
-                            // maszyna skrótu (toggle) nie może myśleć, że nagrywa
+                            // the shortcut (toggle) machine must not think it is recording
                             let _ = feedback_tx.send(PttFeedback::StartRejected);
                         }
                     }
                     Some(ControlCommand::Cancel) => {
                         if let Some(rec) = recording.take() {
                             cancel(rec);
-                            ctx.emit(Event::State { state: RecordingState::Idle });
+                            ctx.notify(Notification::Cancelled); // → Idle + cancel sound
                             let _ = feedback_tx.send(PttFeedback::StartRejected);
                         }
                     }
-                    None => control = None, // nadawca zniknął — dalej tylko skrót
+                    None => control = None, // the sender is gone — only the shortcut from now on
                 },
                 ev = next_rec_event(recording.as_mut()) => {
                     let Some(rec) = recording.as_mut() else { continue };
                     match ev {
                         RecEvent::Chunk(c) => {
                             rec.pcm.extend_from_slice(&c);
+                            rec.pipeline_step(ctx.realtime.remote.as_ref(), ctx.realtime.silence_peak);
                             if ctx.events.is_some() {
                                 for rms in rec.level.push(&c) {
                                     ctx.emit(Event::Level { rms });
@@ -607,20 +683,20 @@ impl App {
             }
         };
 
-        // Nagranie trwające w chwili zamknięcia też przetwarzamy (nie gubimy mowy).
+        // A recording in progress at shutdown time is processed too (we do not lose speech).
         if let Some(rec) = recording.take() {
             submit(&ctx, &job_tx, rec, StopReason::User);
         }
         drop(job_tx);
         if tokio::time::timeout(shutdown_grace, worker).await.is_err() {
             tracing::warn!("nie zdążono dokończyć kolejki w {shutdown_grace:?}");
-            // runtime zaraz zniknie razem z zadaniami — ocal nagrania/teksty
+            // the runtime is about to disappear along with the tasks — save recordings/texts
             let saved = ctx.rescue_unfinished();
             tracing::warn!(files = saved.len(), "zapisano niedokończone zadania");
         }
         machine_task.abort();
         if let Some(engine) = &ctx.realtime.local {
-            engine.shutdown(); // whisper-server nie przeżywa demona (TASK-48)
+            engine.shutdown(); // whisper-server does not outlive the daemon (TASK-48)
         }
         result
     }
@@ -649,6 +725,12 @@ fn start_recording(
     };
     let handle = tokio::spawn(RealtimeSession::start(ctx.realtime.clone()));
     ctx.notify(Notification::RecordingStarted { queued });
+    // tryb cienia (TASK-94): sonda w tle, start nagrania na nią nie czeka; cel „plik” pomijamy
+    let pole = if file_only {
+        None
+    } else {
+        ctx.pole.as_ref().map(|p| p.przy_starcie())
+    };
     Some(Recording {
         recorder: Some(recorder),
         slot: Slot::Connecting(handle),
@@ -662,12 +744,14 @@ fn start_recording(
         utterance: None,
         part: 1,
         continues: false,
+        pipe: ChunkPipe::default(),
+        pole,
     })
 }
 
-/// Ciągły bufor (TASK-70 AC1): odcinek `rec` idzie do rozpoznania i wklejenia, a nagrywanie
-/// trwa w nowym odcinku z TYM SAMYM narzędziem audio — następne chunki trafiają już do nowego
-/// odcinka, więc nic nie ginie między odcinkami. Narzędzie już padło → zwykły stop z limitu.
+/// Continuous buffer (TASK-70 AC1): segment `rec` goes to recognition and pasting, while recording
+/// continues in a new segment with the SAME audio tool — the next chunks already land in the new
+/// segment, so nothing is lost between segments. The tool already died → an ordinary stop at the limit.
 fn split(
     ctx: &Arc<Ctx>,
     jobs: &mpsc::UnboundedSender<Job>,
@@ -696,6 +780,8 @@ fn split(
         utterance: Some(utterance),
         part,
         continues: false,
+        pipe: ChunkPipe::default(),
+        pole: rec.pole.clone(),
     };
     rec.continues = true;
     tracing::info!(
@@ -708,9 +794,10 @@ fn split(
     Some(next)
 }
 
-/// Anulowanie nagrania z GUI: zatrzymanie narzędzia, porzucenie sesji i prewarmu.
+/// Cancelling a recording from the GUI: stop the tool, drop the session and prewarm.
 fn cancel(mut rec: Recording) {
     tracing::info!(samples = rec.pcm.len(), "nagranie anulowane");
+    rec.pipe.abort();
     if let Some(mut r) = rec.recorder.take() {
         tokio::task::spawn_blocking(move || {
             let _ = r.stop();
@@ -721,7 +808,7 @@ fn cancel(mut rec: Recording) {
     }
 }
 
-/// Zadanie w kolejce wklejania: id (rejestr `Ctx::inflight`) + przetwarzanie.
+/// A task in the paste queue: id (`Ctx::inflight` registry) + processing.
 type Job = (u64, JoinHandle<Processed>);
 
 fn submit(ctx: &Arc<Ctx>, jobs: &mpsc::UnboundedSender<Job>, rec: Recording, reason: StopReason) {
@@ -730,35 +817,37 @@ fn submit(ctx: &Arc<Ctx>, jobs: &mpsc::UnboundedSender<Job>, rec: Recording, rea
     enqueue(ctx, jobs, rec);
 }
 
-/// Nagranie (albo odcinek) do przetworzenia i do kolejki wklejania.
+/// A recording (or segment) to process and put in the paste queue.
 fn enqueue(ctx: &Arc<Ctx>, jobs: &mpsc::UnboundedSender<Job>, rec: Recording) {
     ctx.pending.fetch_add(1, Ordering::SeqCst);
     let id = ctx.next_job.fetch_add(1, Ordering::SeqCst);
     ctx.track(id, Rescuable::Audio(rec.pcm.clone()));
     let handle = tokio::spawn(process(ctx.clone(), id, rec));
     if jobs.send((id, handle)).is_err() {
-        // tylko gdy worker już nie żyje (zamykanie) — nie powinno się zdarzyć
+        // only when the worker is already dead (shutting down) — should not happen
         tracing::error!("kolejka wklejania zamknięta — nagranie porzucone");
     }
 }
 
-/// Wynik przetworzenia nagrania (przed wklejeniem).
+/// Result of processing a recording (before pasting).
 enum Processed {
     Text {
         transcript: Transcript,
         enhanced: EnhanceOutcome,
         audio_error: Option<String>,
-        /// Długość nagrania [s].
+        /// Recording length [s].
         duration_secs: f64,
         job: u64,
-        /// Bez wklejania (cel „plik”).
+        /// No pasting ("file" target).
         file_only: bool,
-        /// Nagranie (do magazynu WAV obok historii, TASK-70 AC5).
+        /// The recording (for the WAV store next to history, TASK-70 AC5).
         pcm: Vec<i16>,
-        /// Wypowiedź z wielu odcinków: (id, numer odcinka).
+        /// Utterance of multiple segments: (id, segment number).
         utterance: Option<(String, u32)>,
-        /// Nagrywanie trwa dalej (odcinek z ciągłego bufora) — bez powiadomień o końcu.
+        /// Recording continues (segment of the continuous buffer) — no end-of-recording notifications.
         continues: bool,
+        /// Punkt kontroli pola ze startu (TASK-94).
+        pole: Option<crate::pole::StartPola>,
     },
     Nothing {
         transcript: Option<Transcript>,
@@ -771,15 +860,15 @@ enum Processed {
     },
 }
 
-/// Zatrzymanie nagrywania + transkrypcja + poprawka (biegnie równolegle z innymi).
+/// Stop recording + transcription + enhancement (runs in parallel with the others).
 async fn process(ctx: Arc<Ctx>, id: u64, mut rec: Recording) -> Processed {
     let file_only = rec.file_only;
     let continues = rec.continues;
     let utterance = rec.utterance.clone().map(|u| (u, rec.part));
     if let Some(mut r) = rec.recorder.take() {
-        // `stop` = kill + (ograniczone, ≤ ~2 s) czekanie na wątek czytający; kanał jest
-        // nieograniczony, więc wątek nie czeka na nas — resztę chunków drenujemy PO stop
-        // aż do `None` (TASK-45/A2: wcześniej pełny kanał zakleszczał stop)
+        // `stop` = kill + (bounded, ≤ ~2 s) wait for the reader thread; the channel is
+        // unbounded, so the thread does not wait for us — we drain the remaining chunks AFTER stop
+        // until `None` (TASK-45/A2: previously a full channel deadlocked stop)
         let (mut r, res) = tokio::task::spawn_blocking(move || {
             let res = r.stop();
             (r, res)
@@ -803,7 +892,7 @@ async fn process(ctx: Arc<Ctx>, id: u64, mut rec: Recording) -> Processed {
         };
     }
 
-    // łączenie wciąż trwa (krótkie nagranie / wolny serwer) — poczekaj (≤ connect_timeout)
+    // connecting is still in progress (short recording / slow server) — wait (≤ connect_timeout)
     rec.slot = match std::mem::replace(&mut rec.slot, Slot::Lost) {
         Slot::Connecting(h) => h
             .await
@@ -812,7 +901,7 @@ async fn process(ctx: Arc<Ctx>, id: u64, mut rec: Recording) -> Processed {
         other => other,
     };
     rec.flush().await;
-    // odcinek z ciągłego bufora: na żywo pokazuje się już następny odcinek, nie ten
+    // segment of the continuous buffer: the live view already shows the next segment, not this one
     if rec.poll_live() && !continues {
         ctx.emit(Event::LiveText {
             text: rec.last_live.clone(),
@@ -821,25 +910,31 @@ async fn process(ctx: Arc<Ctx>, id: u64, mut rec: Recording) -> Processed {
 
     let pcm = std::mem::take(&mut rec.pcm);
     let duration_secs = pcm.len() as f64 / f64::from(crate::audio::TARGET_RATE);
-    // długie odcinki idą do Whispera kawałkami ≤ 30 s cięte po ciszy (TASK-70 AC4)
+    // long segments go to Whisper in chunks ≤ 30 s cut at silences (TASK-70 AC4)
     let long = duration_secs > crate::longform::CHUNK_MAX.as_secs_f64();
     let silent =
         crate::local_engine::is_silent(&pcm, realtime::SAMPLE_RATE, ctx.realtime.silence_peak);
-    // large-v3 na Macu to pierwszy wybór; brak sieci / błąd / pusty tekst → zwykły silnik
+    // large-v3 on the Mac is the first choice; no network / error / empty text → the ordinary engine
+    let mut pipe = std::mem::take(&mut rec.pipe);
     let remote_text = match &ctx.realtime.remote {
         Some(r) if !silent && long => {
-            let silence_peak = ctx.realtime.silence_peak;
-            crate::longform::transcribe_chunked(&pcm, realtime::SAMPLE_RATE, move |c| {
-                remote_piece(r, silence_peak, c)
-            })
-            .await
-            .map_err(|e| tracing::warn!("rozpoznanie zdalne kawałkami nie wyszło: {e}"))
-            .ok()
-            .map(|c| c.text)
-            .filter(|t| !t.trim().is_empty())
+            // chunks recognized while speaking + the tail in waves (the round-trip overhead overlaps,
+            // the server computes one by one); the result is joined in recording order
+            remote_chunked(r, ctx.realtime.silence_peak, &pcm, pipe)
+                .await
+                .map_err(|e| tracing::warn!("rozpoznanie zdalne kawałkami nie wyszło: {e}"))
+                .ok()
+                .map(|c| c.text)
+                .filter(|t| !t.trim().is_empty())
         }
-        Some(r) if !silent => r.transcribe(&pcm).await.filter(|t| !t.is_empty()),
-        _ => None,
+        Some(r) if !silent => {
+            pipe.abort();
+            r.transcribe(&pcm).await.filter(|t| !t.is_empty())
+        }
+        _ => {
+            pipe.abort();
+            None
+        }
     };
     let slot = std::mem::replace(&mut rec.slot, Slot::Lost);
     let transcript = match remote_text {
@@ -853,7 +948,7 @@ async fn process(ctx: Arc<Ctx>, id: u64, mut rec: Recording) -> Processed {
             _ => realtime::transcribe_final(&ctx.realtime, &pcm).await,
         },
     };
-    // pusty wynik realtime przy słyszalnym nagraniu: powtórz batchem (błąd powtórki nie psuje wyniku)
+    // empty realtime result on an audible recording: repeat with batch (a retry error does not spoil the result)
     let transcript = match transcript {
         Ok(t) if realtime::realtime_empty_but_audible(&t, &pcm, ctx.realtime.silence_peak) => {
             tracing::warn!("realtime zwrócił pusty tekst mimo sygnału w nagraniu — batch");
@@ -870,7 +965,7 @@ async fn process(ctx: Arc<Ctx>, id: u64, mut rec: Recording) -> Processed {
     let transcript = match transcript {
         Ok(t) => t,
         Err(e) => {
-            ctx.untrack(id); // ratujemy sami, tu i teraz
+            ctx.untrack(id); // we save it ourselves, here and now
             let saved = rescue(
                 &ctx,
                 "nagranie",
@@ -883,7 +978,7 @@ async fn process(ctx: Arc<Ctx>, id: u64, mut rec: Recording) -> Processed {
             };
         }
     };
-    // znane zmyślone zdanie na cichym nagraniu ("Dziękuję za oglądanie") → traktuj jak pusty wynik
+    // known hallucinated sentence on a silent recording ("Dziękuję za oglądanie", "Thanks for watching") → treat as an empty result
     let transcript = if crate::local_engine::is_hallucination(&transcript.text, &pcm) {
         tracing::warn!(text = %transcript.text, "odrzucono zmyślone zdanie na cichym nagraniu");
         Transcript {
@@ -893,7 +988,7 @@ async fn process(ctx: Arc<Ctx>, id: u64, mut rec: Recording) -> Processed {
     } else {
         transcript
     };
-    // pętla Whispera (TASK-70 AC3) — po każdej ścieżce: zdalnej, realtime, batch, lokalnej
+    // Whisper loop (TASK-70 AC3) — after every path: remote, realtime, batch, local
     let transcript = match crate::longform::collapse_repetitions(&transcript.text) {
         None => transcript,
         Some(fix) => {
@@ -943,11 +1038,64 @@ async fn process(ctx: Arc<Ctx>, id: u64, mut rec: Recording) -> Processed {
         pcm,
         utterance,
         continues,
+        pole: rec.pole.take(),
     }
 }
 
-/// Kawałek długiego nagrania dla large-v3 (korekto): cisza → pusty tekst bez zapytania,
-/// brak odpowiedzi → błąd (wtedy całość idzie zwykłym silnikiem).
+/// How many chunks of a long recording go to whisper on the Mac at once (`korekto` is multithreaded,
+/// whisper-server processes the chunks one by one, so more than a few gains nothing).
+const REMOTE_PARALLEL_CHUNKS: usize = 4;
+
+/// A long recording through whisper on the Mac: chunks already recognized while speaking
+/// ([`ChunkPipe`]) + the tail (the rest from `next_start`, planned like the rest of the recording) in waves of
+/// [`REMOTE_PARALLEL_CHUNKS`]. An error in any chunk = an error of the whole (the caller has a local fallback).
+async fn remote_chunked(
+    r: &crate::remote::RemoteTranscriber,
+    silence_peak: u32,
+    pcm: &[i16],
+    mut pipe: ChunkPipe,
+) -> Result<crate::longform::Chunked> {
+    let rate = realtime::SAMPLE_RATE;
+    let early = pipe.tasks.len();
+    let mut ranges = Vec::new();
+    let mut pieces = Vec::new();
+    for (range, handle) in std::mem::take(&mut pipe.tasks) {
+        let text = handle
+            .await
+            .map_err(|e| Error::Realtime(format!("zadanie kawałka nie dokończyło się: {e}")))??;
+        ranges.push(range);
+        pieces.push(text);
+    }
+    let base = pipe.next_start.min(pcm.len());
+    let tail = crate::longform::plan_chunks(
+        &pcm[base..],
+        rate,
+        crate::longform::CHUNK_MAX,
+        crate::longform::CHUNK_OVERLAP,
+    );
+    for wave in tail.chunks(REMOTE_PARALLEL_CHUNKS) {
+        let futs: Vec<_> = wave
+            .iter()
+            .map(|rg| remote_piece(r, silence_peak, pcm[base + rg.start..base + rg.end].to_vec()))
+            .collect();
+        let got = futures_util::future::try_join_all(futs).await?;
+        for (rg, text) in wave.iter().zip(got) {
+            ranges.push(base + rg.start..base + rg.end);
+            pieces.push(text);
+        }
+    }
+    if early > 0 {
+        tracing::info!(
+            early,
+            tail = ranges.len() - early,
+            "kawałki rozpoznane już w trakcie mówienia — po puszczeniu tylko ogon"
+        );
+    }
+    Ok(crate::longform::assemble_chunks(&ranges, pieces, rate))
+}
+
+/// A chunk of a long recording for large-v3 (`korekto`): silence → empty text without a request,
+/// no response → error (then the whole goes through the ordinary engine).
 async fn remote_piece(
     r: &crate::remote::RemoteTranscriber,
     silence_peak: u32,
@@ -967,9 +1115,9 @@ async fn remote_piece(
     })
 }
 
-/// Rozpoznanie jednego kawałka (ponowne rozpoznanie po pętli, `diktilo retranscribe`):
-/// large-v3 (korekto), gdy jest; bez niego / przy błędzie batch speaches albo silnik lokalny.
-/// Cisza → pusty tekst, znane zmyślone zdanie na cichym kawałku → pusty tekst.
+/// Recognition of a single chunk (re-recognition after a loop, `diktilo retranscribe`):
+/// large-v3 (`korekto`) when available; without it / on error speaches batch or the local engine.
+/// Silence → empty text, a known hallucinated sentence on a silent chunk → empty text.
 pub async fn transcribe_piece(cfg: &RealtimeConfig, pcm: Vec<i16>) -> Result<String> {
     if crate::local_engine::is_silent(&pcm, realtime::SAMPLE_RATE, cfg.silence_peak) {
         return Ok(String::new());
@@ -989,7 +1137,7 @@ pub async fn transcribe_piece(cfg: &RealtimeConfig, pcm: Vec<i16>) -> Result<Str
     })
 }
 
-/// Batch / silnik lokalny kawałkami (długi odcinek bez sesji realtime, TASK-70 AC4).
+/// Batch / local engine in chunks (a long segment without a realtime session, TASK-70 AC4).
 async fn chunked_final(cfg: &RealtimeConfig, pcm: &[i16]) -> Result<Transcript> {
     let source = Mutex::new(None);
     let source_ref = &source;
@@ -1006,8 +1154,8 @@ async fn chunked_final(cfg: &RealtimeConfig, pcm: &[i16]) -> Result<Transcript> 
     })
 }
 
-/// Ponowne rozpoznanie zapisanego nagrania (`diktilo retranscribe <id>`, TASK-70 AC5):
-/// kawałkami ≤ 30 s, z usuwaniem pętli.
+/// Re-recognition of a saved recording (`diktilo retranscribe <id>`, TASK-70 AC5):
+/// in chunks ≤ 30 s, with loop removal.
 pub async fn retranscribe(cfg: &RealtimeConfig, pcm: &[i16]) -> Result<String> {
     let out = crate::longform::transcribe_chunked(pcm, realtime::SAMPLE_RATE, move |c| {
         transcribe_piece(cfg, c)
@@ -1019,7 +1167,7 @@ pub async fn retranscribe(cfg: &RealtimeConfig, pcm: &[i16]) -> Result<String> {
     Ok(out.text)
 }
 
-/// Wkleja wyniki ściśle w kolejności nagrań.
+/// Pastes results strictly in recording order.
 async fn paste_worker(ctx: Arc<Ctx>, mut jobs: mpsc::UnboundedReceiver<Job>) {
     while let Some((id, handle)) = jobs.recv().await {
         let processed = handle.await.unwrap_or_else(|e| Processed::Failed {
@@ -1053,7 +1201,7 @@ async fn deliver(ctx: &Ctx, processed: Processed) -> JobReport {
             audio_error,
             continues,
         } => {
-            // błąd audio był już zgłoszony w chwili awarii; tu tylko wynik
+            // the audio error was already reported at the time of the failure; here only the result
             if continues {
                 tracing::info!("odcinek bez tekstu — nagrywanie trwa dalej");
             } else {
@@ -1075,8 +1223,9 @@ async fn deliver(ctx: &Ctx, processed: Processed) -> JobReport {
             pcm,
             utterance,
             continues,
+            pole,
         } => {
-            // odcinek ucięty w pół zdania (ciągły bufor) nie dostaje kropki — mowa trwa dalej
+            // a segment cut mid-sentence (continuous buffer) gets no period — speech continues
             let text = if continues {
                 enhanced.text.trim_end().to_owned()
             } else {
@@ -1093,8 +1242,8 @@ async fn deliver(ctx: &Ctx, processed: Processed) -> JobReport {
             );
             drop(pcm);
             if file_only {
-                // cel „plik”: tekst odbiera aplikacja ze zdarzenia Result (stato.json), nic nie
-                // trafia do okna z fokusem ani do schowka
+                // "file" target: the app takes the text from the Result event (stato.json), nothing
+                // goes to the focused window or the clipboard
                 if !continues {
                     ctx.emit(Event::State { state: RecordingState::Done });
                 }
@@ -1112,12 +1261,20 @@ async fn deliver(ctx: &Ctx, processed: Processed) -> JobReport {
                 error: audio_error,
                 ..Default::default()
             };
-            match ctx.paster.paste(&for_paste(&text)).await {
+            // tryb cienia (TASK-94): sonda rusza w tle równolegle z wklejaniem, wpis po wyniku
+            let kontrola = ctx.pole.as_ref().map(|p| p.przed_wklejeniem(pole.as_ref()));
+            let wynik = ctx.paster.paste(&for_paste(&text)).await;
+            if let Some(k) = kontrola {
+                let wklejono = matches!(&wynik, Ok(o) if o.pasted_with.is_some());
+                k.zakoncz(wklejono, text.chars().count());
+            }
+            match wynik {
                 Ok(o) => {
                     let n = match o.pasted_with {
                         Some(tool) => Notification::Pasted {
                             preview,
                             tool: tool.into(),
+                            clipboard: o.clipboard,
                             llm_error: match &enhanced.source {
                                 EnhanceSource::Failed(e) => Some(e.clone()),
                                 _ => None,
@@ -1130,7 +1287,7 @@ async fn deliver(ctx: &Ctx, processed: Processed) -> JobReport {
                         },
                     };
                     if continues {
-                        // odcinek z ciągłego bufora: nagrywanie trwa, bez „gotowe”
+                        // segment of the continuous buffer: recording continues, no "ready"
                         tracing::info!("odcinek wklejony — nagrywanie trwa dalej");
                     } else {
                         ctx.notify(n);
@@ -1154,8 +1311,8 @@ async fn deliver(ctx: &Ctx, processed: Processed) -> JobReport {
     }
 }
 
-/// Wynik do GUI ([`Event::Result`]) i do historii — przed wklejeniem, żeby tekst nie
-/// zginął, nawet gdy wklejanie zawiedzie.
+/// Result for the GUI ([`Event::Result`]) and history — before pasting, so the text is not
+/// lost even when pasting fails.
 fn record_result(
     ctx: &Ctx,
     job: u64,
@@ -1189,7 +1346,7 @@ fn record_result(
                     message: format!("nie udało się zapisać historii: {e}"),
                 });
             }
-            // nagranie pod id wpisu — do `diktilo retranscribe <id>` (TASK-70 AC5)
+            // the recording under the entry id — for `diktilo retranscribe <id>` (TASK-70 AC5)
             Ok(()) => {
                 if let Some(r) = &ctx.recordings {
                     if let Err(e) = r.save(&rec.id, pcm, crate::audio::TARGET_RATE) {
@@ -1210,39 +1367,41 @@ fn record_result(
     });
 }
 
-/// Zdarzenia GUI odpowiadające powiadomieniu (jedno miejsce mapowania stanu).
+/// GUI events corresponding to a notification (a single place mapping the state).
 fn events_for(n: &Notification) -> Vec<Event> {
     let state = |state| Event::State { state };
     let error = |message: String| Event::Error { message };
     match n {
         Notification::RecordingStarted { .. } => vec![state(RecordingState::Recording)],
         Notification::Processing { .. } => vec![state(RecordingState::Processing)],
+        Notification::Cancelled => vec![state(RecordingState::Idle)],
         Notification::Pasted { .. }
         | Notification::ClipboardOnly { .. }
         | Notification::NothingRecognized => vec![state(RecordingState::Done)],
-        Notification::Rejected { queued } => vec![error(format!(
-            "nagranie odrzucone — w kolejce czeka już {queued} nagrań"
+        Notification::Rejected { queued } => vec![error(tr(
+            format!("nagranie odrzucone — w kolejce czeka już {queued} nagrań"),
+            format!("recording rejected — {queued} recordings are already waiting"),
         ))],
-        Notification::AudioFailed { error: e } => vec![error(format!("błąd nagrywania: {e}"))],
+        Notification::AudioFailed { error: e } => vec![error(format!("{}: {e}", tr("błąd nagrywania", "recording error")))],
         Notification::TranscriptionFailed { error: e, .. } => vec![
-            error(format!("błąd transkrypcji: {e}")),
+            error(format!("{}: {e}", tr("błąd transkrypcji", "transcription error"))),
             state(RecordingState::Error),
         ],
         Notification::PasteFailed { error: e, .. } => vec![
-            error(format!("nie udało się wkleić: {e}")),
+            error(format!("{}: {e}", tr("nie udało się wkleić", "the text could not be typed"))),
             state(RecordingState::Error),
         ],
         Notification::HotkeyFailed { error: e } => vec![
-            error(format!("skrót nie działa: {e}")),
+            error(format!("{}: {e}", tr("skrót nie działa", "the shortcut does not work"))),
             state(RecordingState::Error),
         ],
-        // nagrywanie trwa — bez zmiany stanu (sygnał tylko dźwiękiem / powiadomieniem)
+        // recording continues — no state change (signalled only by sound / notification)
         Notification::LimitApproaching { .. } | Notification::SegmentSplit { .. } => Vec::new(),
     }
 }
 
-/// Tekst do wklejenia: zawsze kończy się spacją, żeby kolejna dyktowana fraza nie sklejała
-/// się z poprzednią. Pusty tekst zostaje pusty; spacja nie jest dublowana.
+/// Text to paste: always ends with a space, so the next dictated phrase does not stick
+/// to the previous one. Empty text stays empty; the space is not duplicated.
 fn for_paste(text: &str) -> String {
     if text.is_empty() || text.ends_with(' ') {
         text.to_owned()
@@ -1251,7 +1410,7 @@ fn for_paste(text: &str) -> String {
     }
 }
 
-/// Skrócony podgląd tekstu do powiadomienia.
+/// Shortened text preview for the notification.
 pub fn preview(text: &str) -> String {
     let flat: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if flat.chars().count() <= PREVIEW_CHARS {
@@ -1263,7 +1422,7 @@ pub fn preview(text: &str) -> String {
     }
 }
 
-/// Zapisuje plik ratunkowy w `rescue_dir`; błędy tylko w logu.
+/// Saves a rescue file in `rescue_dir`; errors only in the log.
 fn rescue(ctx: &Ctx, stem: &str, ext: &str, data: &[u8]) -> Option<PathBuf> {
     let dir = ctx.rescue_dir.as_deref()?;
     match write_rescue(dir, stem, ext, data) {
@@ -1283,12 +1442,12 @@ fn rescue(ctx: &Ctx, stem: &str, ext: &str, data: &[u8]) -> Option<PathBuf> {
 
 fn write_rescue(dir: &Path, stem: &str, ext: &str, data: &[u8]) -> std::io::Result<PathBuf> {
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
-    // Nagrania i transkrypty to prywatne dane: katalog 0700, pliki 0600 (niezależnie od umask).
+    // Recordings and transcripts are private data: directory 0700, files 0600 (regardless of umask).
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
         .create(dir)?;
-    // Katalog mógł powstać wcześniej z luźnymi uprawnieniami (np. starsza wersja).
+    // The directory may have been created earlier with loose permissions (e.g. an older version).
     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1348,7 +1507,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("diktilo-rescue-perm-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        // Katalog z luźnymi uprawnieniami (jak po starszej wersji) ma zostać zaostrzony.
+        // A directory with loose permissions (as after an older version) is to be tightened.
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
         let p = write_rescue(&dir, "nagranie", "wav", b"RIFF").unwrap();
@@ -1358,8 +1517,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// TASK-47: pliki ratunkowe NIE trafiają do `~/.local/state/diktilo` (stara usługa
-    /// Python na Decku), tylko do `~/.local/state/diktilo-gui`.
+    /// TASK-47: rescue files do NOT go to `~/.local/state/diktilo` (the old Python
+    /// service on the Deck), only to `~/.local/state/diktilo-gui`.
     #[test]
     fn default_rescue_dir_is_not_python_state_dir() {
         let d = default_rescue_dir().expect("katalog stanu");

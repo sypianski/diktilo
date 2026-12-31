@@ -1,15 +1,15 @@
-//! Nagrywanie mikrofonu i resampling do PCM16 mono 24 kHz (TASK-39).
+//! Microphone recording and resampling to PCM16 mono 24 kHz (TASK-39).
 //!
-//! Dwie niezależne części:
-//! * [`Resampler`] — czysty Rust, strumieniowy: dowolna częstotliwość i liczba kanałów
-//!   → 24 kHz mono (`i16`). Plus minimalne helpery WAV ([`wav_bytes`], [`parse_wav`]).
-//! * [`Recorder`] — backend przechwytywania jako **podproces** (`pw-record` → `parec` →
-//!   `arecord`, wykrywany w runtime), czytany ze stdout i dzielony na chunki 20–100 ms.
-//!   Bez linkowania bibliotek systemowych.
+//! Two independent parts:
+//! * [`Resampler`] — pure Rust, streaming: any sample rate and channel count
+//!   → 24 kHz mono (`i16`). Plus minimal WAV helpers ([`wav_bytes`], [`parse_wav`]).
+//! * [`Recorder`] — a capture backend as a **subprocess** (`pw-record` → `parec` →
+//!   `arecord`, detected at runtime), read from stdout and split into 20–100 ms chunks.
+//!   No linking of system libraries.
 //!
-//! Tokio w `Cargo.toml` nie ma feature'u `process`, więc podproces jest obsługiwany przez
-//! `std::process` + wątek czytający, który wysyła chunki nieograniczonym kanałem
-//! `tokio::sync::mpsc` (bez czekania na odbiorcę), oraz wątek drenujący stderr.
+//! Tokio in `Cargo.toml` has no `process` feature, so the subprocess is handled via
+//! `std::process` + a reader thread that sends chunks over an unbounded
+//! `tokio::sync::mpsc` channel (without waiting for the receiver), plus a thread draining stderr.
 
 use std::io::{Read, Write};
 use std::path::PathBuf;
@@ -22,43 +22,43 @@ use tokio::sync::mpsc;
 
 use crate::error::{Error, Result};
 
-/// Docelowa częstotliwość próbkowania (wymaga jej `realtime::send_audio`).
+/// Target sample rate (required by `realtime::send_audio`).
 pub const TARGET_RATE: u32 = 24_000;
 
-/// Fragment PCM 16-bit mono 24 kHz.
+/// A PCM 16-bit mono 24 kHz fragment.
 pub type PcmChunk = Vec<i16>;
 
 // ---------------------------------------------------------------------------
 // Resampler
 // ---------------------------------------------------------------------------
 
-/// Liczba odczepów filtra dolnoprzepustowego (nieparzysta) używanego przy decymacji.
+/// Number of taps of the low-pass filter (odd) used for decimation.
 const FIR_TAPS: usize = 63;
 
-/// Strumieniowy konwerter: `N` kanałów @ `in_rate` → mono @ 24 kHz.
+/// Streaming converter: `N` channels @ `in_rate` → mono @ 24 kHz.
 ///
-/// Etapy: downmix (średnia kanałów) → (tylko gdy `in_rate > 24 kHz`) filtr FIR
-/// dolnoprzepustowy → interpolacja liniowa. Stan (historia filtra, niedokończona ramka,
-/// pozycja ułamkowa) przechodzi między wywołaniami [`Resampler::process`], więc wynik
-/// chunkami jest identyczny z wynikiem „na raz” (brak trzasków na granicach).
+/// Stages: downmix (channel average) → (only when `in_rate > 24 kHz`) a low-pass
+/// FIR filter → linear interpolation. The state (filter history, incomplete frame,
+/// fractional position) carries over between [`Resampler::process`] calls, so the result
+/// in chunks is identical to the result "all at once" (no clicks at the boundaries).
 pub struct Resampler {
     channels: usize,
-    /// Krok w próbkach wejściowych na jedną próbkę wyjściową (`in_rate / 24000`).
+        /// Step in input samples per one output sample (`in_rate / 24000`).
     step: f64,
     taps: Vec<f32>,
-    /// Ostatnie `taps.len() - 1` próbek mono (kontekst filtra).
+        /// The last `taps.len() - 1` mono samples (filter context).
     hist: Vec<f32>,
-    /// Niepełna ramka z końca poprzedniego wywołania.
+        /// An incomplete frame from the end of the previous call.
     pending: Vec<i16>,
-    /// Przefiltrowane próbki mono, jeszcze nie w pełni zużyte przez interpolator.
+        /// Filtered mono samples, not yet fully consumed by the interpolator.
     buf: Vec<f32>,
-    /// Ile próbek odrzuciliśmy z początku `buf` (pozycja bezwzględna = `consumed + indeks`).
+        /// How many samples we have discarded from the start of `buf` (absolute position = `consumed + index`).
     consumed: u64,
     out_count: u64,
 }
 
 impl Resampler {
-    /// `in_rate` w Hz (>0), `channels` ≥ 1.
+    /// `in_rate` in Hz (>0), `channels` ≥ 1.
     pub fn new(in_rate: u32, channels: u16) -> Result<Self> {
         if in_rate == 0 || channels == 0 {
             return Err(Error::Config(format!(
@@ -82,8 +82,8 @@ impl Resampler {
         })
     }
 
-    /// Przetwarza kolejny kawałek **przeplecionych** próbek wejściowych (dowolnej długości;
-    /// niepełna ramka jest zachowana do następnego wywołania).
+        /// Processes the next piece of **interleaved** input samples (any length;
+        /// an incomplete frame is kept for the next call).
     pub fn process(&mut self, input: &[i16]) -> Vec<i16> {
         self.pending.extend_from_slice(input);
         let frames = self.pending.len() / self.channels;
@@ -96,7 +96,7 @@ impl Resampler {
             .collect();
         self.pending.drain(..used);
 
-        // Filtr FIR (identyczność przy jednym odczepie 1.0).
+                // FIR filter (identity with a single tap of 1.0).
         let n = self.taps.len();
         if n == 1 {
             self.buf.extend_from_slice(&mono);
@@ -104,7 +104,7 @@ impl Resampler {
             let mut ext = std::mem::take(&mut self.hist);
             ext.extend_from_slice(&mono);
             for i in 0..mono.len() {
-                // ext[i + n - 1] to bieżąca próbka; splot z symetrycznymi odczepami.
+                                // ext[i + n - 1] is the current sample; convolution with symmetric taps.
                 let acc: f32 = self
                     .taps
                     .iter()
@@ -116,13 +116,13 @@ impl Resampler {
             self.hist = ext.split_off(ext.len() - (n - 1));
         }
 
-        // Interpolacja liniowa.
+        // Linear interpolation.
         let mut out = Vec::with_capacity((mono.len() as f64 / self.step) as usize + 1);
         loop {
             let pos = self.out_count as f64 * self.step - self.consumed as f64;
             let i = pos.floor() as usize;
             let frac = (pos - i as f64) as f32;
-            // Próbka wypada dokładnie na wejściowej (frac == 0) → nie czekamy na następną.
+                        // The sample falls exactly on an input one (frac == 0) → we do not wait for the next.
             if i >= self.buf.len() || (frac > 0.0 && i + 1 >= self.buf.len()) {
                 break;
             }
@@ -139,9 +139,9 @@ impl Resampler {
     }
 }
 
-/// Filtr sinc z oknem Hamminga, odcięcie ≈ 0,9 · (24 kHz / 2), znormalizowany do wzmocnienia 1 w DC.
+/// A sinc filter with a Hamming window, cutoff ≈ 0.9 · (24 kHz / 2), normalised to unity gain at DC.
 fn lowpass_taps(in_rate: u32) -> Vec<f32> {
-    let fc = 0.9 * 0.5 * f64::from(TARGET_RATE) / f64::from(in_rate); // cykle/próbkę
+    let fc = 0.9 * 0.5 * f64::from(TARGET_RATE) / f64::from(in_rate); // cycles/sample
     let m = (FIR_TAPS - 1) as f64 / 2.0;
     let mut t: Vec<f64> = (0..FIR_TAPS)
         .map(|k| {
@@ -161,16 +161,16 @@ fn lowpass_taps(in_rate: u32) -> Vec<f32> {
     t.into_iter().map(|v| v as f32).collect()
 }
 
-/// Wygodny wariant „na raz” (WAV, testy).
+/// A convenient "all at once" variant (WAV, tests).
 pub fn resample_all(input: &[i16], in_rate: u32, channels: u16) -> Result<Vec<i16>> {
     Ok(Resampler::new(in_rate, channels)?.process(input))
 }
 
 // ---------------------------------------------------------------------------
-// WAV (minimalny RIFF PCM16)
+// WAV (minimal RIFF PCM16)
 // ---------------------------------------------------------------------------
 
-/// Buduje plik WAV PCM16 z przeplecionych próbek.
+/// Builds a PCM16 WAV file from interleaved samples.
 pub fn wav_bytes(samples: &[i16], rate: u32, channels: u16) -> Vec<u8> {
     let data_len = (samples.len() * 2) as u32;
     let mut v = Vec::with_capacity(44 + samples.len() * 2);
@@ -190,7 +190,7 @@ pub fn wav_bytes(samples: &[i16], rate: u32, channels: u16) -> Vec<u8> {
     v
 }
 
-/// Parsuje WAV PCM16 → `(rate, channels, próbki)`. Pomija obce chunki (LIST itd.).
+/// Parses a PCM16 WAV → `(rate, channels, samples)`. Skips foreign chunks (LIST etc.).
 pub fn parse_wav(bytes: &[u8]) -> Result<(u32, u16, Vec<i16>)> {
     let bad = |m: &str| Error::Config(format!("WAV: {m}"));
     if bytes.len() < 12 || &bytes[..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
@@ -227,21 +227,21 @@ pub fn parse_wav(bytes: &[u8]) -> Result<(u32, u16, Vec<i16>)> {
 }
 
 // ---------------------------------------------------------------------------
-// Backend przechwytywania (podproces)
+// Capture backend (subprocess)
 // ---------------------------------------------------------------------------
 
-/// Zmienna środowiskowa: ścieżka własnego narzędzia przechwytującego (nadpisuje wykrywanie;
-/// używane przez testy z „fałszywym narzędziem” i do debugowania). Narzędzie ma pisać
-/// PCM16 LE mono 24 kHz na stdout; dostaje urządzenie jako jedyny argument (jeśli ustawione).
+/// Environment variable: the path of a custom capture tool (overrides detection;
+/// used by tests with a "fake tool" and for debugging). The tool is to write
+/// PCM16 LE mono 24 kHz to stdout; it gets the device as its only argument (if set).
 pub const TOOL_ENV: &str = "DIKTILO_AUDIO_TOOL";
 
-/// Polecenie przechwytujące wraz z formatem strumienia, jaki produkuje.
+/// The capture command together with the format of the stream it produces.
 #[derive(Debug, Clone)]
 pub struct CaptureCommand {
     pub program: PathBuf,
     pub args: Vec<String>,
-    /// Format surowego strumienia na stdout (PCM16 LE). Gdy ≠ 24 kHz mono, Recorder
-    /// przepuszcza go przez [`Resampler`].
+        /// Format of the raw stream on stdout (PCM16 LE). When ≠ 24 kHz mono, the Recorder
+        /// passes it through the [`Resampler`].
     pub rate: u32,
     pub channels: u16,
 }
@@ -250,8 +250,8 @@ fn find_in(dirs: &[PathBuf], name: &str) -> Option<PathBuf> {
     dirs.iter().map(|d| d.join(name)).find(|c| c.is_file())
 }
 
-/// Wykrywa dostępne narzędzie: `DIKTILO_AUDIO_TOOL` → `pw-record` → `parec` → `arecord`
-/// (szukane w `PATH`). Brak jakiegokolwiek → czytelny błąd.
+/// Detects an available tool: `DIKTILO_AUDIO_TOOL` → `pw-record` → `parec` → `arecord`
+/// (searched in `PATH`). If there is none → a readable error.
 pub fn detect_capture_command(device: Option<&str>) -> Result<CaptureCommand> {
     let dirs: Vec<PathBuf> = std::env::var_os("PATH")
         .map(|p| std::env::split_paths(&p).collect())
@@ -259,21 +259,21 @@ pub fn detect_capture_command(device: Option<&str>) -> Result<CaptureCommand> {
     detect_capture_command_in(std::env::var_os(TOOL_ENV), &dirs, device)
 }
 
-/// Jak [`detect_capture_command`], ale z jawnym nadpisaniem narzędzia i listą katalogów
-/// (testy — bez dotykania globalnego `PATH` procesu).
+/// Like [`detect_capture_command`], but with an explicit tool override and a list of directories
+/// (tests — without touching the process's global `PATH`).
 ///
-/// Wszystkie trzy narzędzia muszą pisać **surowe** PCM16 LE na stdout:
-/// * `pw-record` (pw-cat) bez `--raw` przy wyjściu `-` zapisuje kontener Sun AU (nagłówek +
-///   próbki big-endian) przez libsndfile — `--raw` jest obowiązkowe, i to przed `-`;
-/// * `parec` (pacat) jest surowy domyślnie, ale `--raw` podajemy jawnie (dowiązanie pod
-///   nazwą `parecord` domyślnie zapisuje plik formatowany);
+/// All three tools must write **raw** PCM16 LE to stdout:
+/// * `pw-record` (pw-cat) without `--raw` with output `-` writes a Sun AU container (header +
+///   big-endian samples) through libsndfile — `--raw` is mandatory, and before `-`;
+/// * `parec` (pacat) is raw by default, but we pass `--raw` explicitly (a symlink under the
+///   name `parecord` writes a formatted file by default);
 /// * `arecord` — `-t raw`.
 ///
-/// Urządzenie (`device`, pusty napis = domyślne) jest sprawdzane PRZED zbudowaniem polecenia
-/// przez [`crate::config::is_safe_audio_device`] — niezależnie od źródła (plik configu, GUI,
-/// env). Ciąg ALSA w rodzaju `tee:null,|polecenie,raw` / `file:/ścieżka` w `arecord -D`
-/// uruchomiłby polecenie albo nadpisał plik, więc niebezpieczne urządzenie → `Error::Config`
-/// i żaden podproces nie startuje.
+/// The device (`device`, empty string = default) is checked BEFORE building the command
+/// by [`crate::config::is_safe_audio_device`] — regardless of source (config file, GUI,
+/// env). An ALSA string like `tee:null,|command,raw` / `file:/path` in `arecord -D`
+/// would run a command or overwrite a file, so an unsafe device → `Error::Config`
+/// and no subprocess starts.
 pub fn detect_capture_command_in(
     tool_override: Option<std::ffi::OsString>,
     dirs: &[PathBuf],
@@ -348,36 +348,36 @@ pub fn detect_capture_command_in(
     )))
 }
 
-/// Maksymalny czas oczekiwania `stop()` na zakończenie wątku czytającego.
+/// Maximum time `stop()` waits for the reader thread to finish.
 const STOP_WAIT: Duration = Duration::from_secs(2);
-/// Po `stop()` wątek dobiera z potoku to, co narzędzie już nagrało (do EOF), ale nie dłużej
-/// niż tyle — na wypadek procesu potomnego, który trzyma stdout otwarte i dalej pisze.
+/// After `stop()` the thread pulls from the pipe whatever the tool has already recorded (up to EOF), but no longer
+/// than this — in case of a child process that keeps stdout open and keeps writing.
 const DRAIN_AFTER_KILL: Duration = Duration::from_millis(500);
-/// Ile ostatnich bajtów stderr narzędzia trzymamy do komunikatu błędu.
+/// How many of the last bytes of the tool's stderr we keep for the error message.
 const STDERR_TAIL: usize = 8 * 1024;
 
-/// Aktywne nagrywanie: chunki PCM16 mono 24 kHz odbierasz przez [`Recorder::recv`].
+/// An active recording: you receive PCM16 mono 24 kHz chunks via [`Recorder::recv`].
 ///
-/// Kanał chunków jest **nieograniczony**: wątek czytający nigdy nie czeka na odbiorcę, więc
-/// `stop()` nie może się zakleszczyć z niedrenowanym kanałem (TASK-45/A2). Pamięć jest
-/// ograniczona tempem narzędzia (24 kHz × 2 B ≈ 48 KB/s) i bezpiecznikiem długości nagrania.
+/// The chunk channel is **unbounded**: the reader thread never waits for the receiver, so
+/// `stop()` cannot deadlock with an undrained channel (TASK-45/A2). Memory is
+/// bounded by the tool's rate (24 kHz × 2 B ≈ 48 KB/s) and by a recording-length safety limit.
 pub struct Recorder {
     rx: mpsc::UnboundedReceiver<PcmChunk>,
     child: Arc<Mutex<Child>>,
-    /// Chwila `stop()`/`drop` (ustawiona = nagrywanie przerwane przez nas).
+    /// The moment of `stop()`/`drop` (set = recording interrupted by us).
     killed: Arc<OnceLock<Instant>>,
     reader: Option<JoinHandle<Option<String>>>,
 }
 
 impl Recorder {
-    /// Wykrywa narzędzie i startuje nagrywanie (`audio_device` z configu), chunki po 40 ms.
+        /// Detects the tool and starts recording (`audio_device` from the config), 40 ms chunks.
     pub fn start(device: Option<&str>) -> Result<Self> {
         Self::start_trimmed(device, 0)
     }
 
-    /// Jak [`Self::start`], ale pierwsze `lead_trim_ms` ms nagrania jest odrzucane: narzędzia
-    /// nagrywające (pw-record na Decku) zaczynają od pełnoskalowego trzasku ~20 ms, który
-    /// zawyża szczyt i zaśmieca początek dla modelu.
+        /// Like [`Self::start`], but the first `lead_trim_ms` ms of the recording are discarded: recording tools
+        /// (pw-record on the Deck) start with a full-scale click of ~20 ms, which
+        /// inflates the peak and pollutes the beginning for the model.
     pub fn start_trimmed(device: Option<&str>, lead_trim_ms: u32) -> Result<Self> {
         Self::spawn_trimmed(
             &detect_capture_command(device)?,
@@ -386,12 +386,12 @@ impl Recorder {
         )
     }
 
-    /// Startuje podane polecenie; `chunk_ms` jest ograniczone do 20–100 ms.
+        /// Starts the given command; `chunk_ms` is clamped to 20–100 ms.
     pub fn spawn(cmd: &CaptureCommand, chunk_ms: u32) -> Result<Self> {
         Self::spawn_trimmed(cmd, chunk_ms, 0)
     }
 
-    /// [`Self::spawn`] z odrzuceniem pierwszych `skip_samples` próbek (po resamplingu, 24 kHz).
+        /// [`Self::spawn`] discarding the first `skip_samples` samples (after resampling, 24 kHz).
     pub fn spawn_trimmed(cmd: &CaptureCommand, chunk_ms: u32, skip_samples: usize) -> Result<Self> {
         let mut child = Command::new(&cmd.program)
             .args(&cmd.args)
@@ -417,8 +417,8 @@ impl Recorder {
         let (tx, rx) = mpsc::unbounded_channel::<PcmChunk>();
         let (child_t, killed_t) = (child.clone(), killed.clone());
 
-        // stderr drenowany od startu (TASK-45/A7): inaczej po ~64 KiB ostrzeżeń narzędzie
-        // blokuje się na write(2) i nagranie „cichnie”. Trzymamy tylko ogon do komunikatu.
+                // stderr is drained from the start (TASK-45/A7): otherwise after ~64 KiB of warnings the tool
+                // blocks on write(2) and the recording "goes quiet". We keep only the tail for the message.
         let err_tail = Arc::new(Mutex::new(Vec::<u8>::new()));
         let err_tail_t = err_tail.clone();
         let err_thread = std::thread::spawn(move || {
@@ -452,7 +452,7 @@ impl Recorder {
                     Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(_) => eof = true,
                 }
-                // Wysyłamy pełne chunki; na EOF także resztę (bez ostatniego pół-próbki).
+                                // We send full chunks; at EOF also the remainder (without the last half-sample).
                 if filled == raw.len() || (eof && filled >= 2) {
                     let even = filled & !1;
                     let pcm: Vec<i16> = raw[..even]
@@ -467,7 +467,7 @@ impl Recorder {
                         skip -= n;
                     }
                     if !out.is_empty() && tx.send(out).is_err() {
-                        // Odbiorca porzucony — kończymy narzędzie.
+                                                // The receiver was dropped — we end the tool.
                         let _ = killed_t.set(Instant::now());
                         let _ = child_t.lock().unwrap().kill();
                         break;
@@ -481,8 +481,8 @@ impl Recorder {
                 }
             }
             drop(tx);
-            // Status wyjścia: błąd tylko gdy narzędzie padło samo (nie z naszego kill).
-            // `try_wait` w pętli — nie trzymamy blokady `child` (potrzebnej `stop()` do kill).
+                        // Exit status: an error only when the tool died on its own (not from our kill).
+                        // `try_wait` in a loop — we do not hold the `child` lock (needed by `stop()` for kill).
             let status = loop {
                 match child_t.lock().unwrap().try_wait() {
                     Ok(Some(s)) => break Some(s),
@@ -491,7 +491,7 @@ impl Recorder {
                 }
                 std::thread::sleep(Duration::from_millis(10));
             };
-            // Ogon stderr: po wyjściu narzędzia EOF przychodzi od razu; dajemy chwilę.
+                        // stderr tail: after the tool exits EOF comes right away; we give it a moment.
             let until = Instant::now() + Duration::from_millis(200);
             while !err_thread.is_finished() && Instant::now() < until {
                 std::thread::sleep(Duration::from_millis(5));
@@ -514,15 +514,15 @@ impl Recorder {
         })
     }
 
-    /// Następny chunk; `None` po zakończeniu strumienia (stop lub koniec narzędzia).
+        /// Next chunk; `None` after the stream ends (stop or the tool ending).
     pub async fn recv(&mut self) -> Option<PcmChunk> {
         self.rx.recv().await
     }
 
-    /// Zatrzymuje nagrywanie (kill narzędzia) i zwraca błąd, jeśli narzędzie padło samo.
-    /// Nigdy nie wisi dłużej niż ~2 s, niezależnie od tego, czy ktoś odbiera chunki.
-    /// Wszystko, co narzędzie zdążyło nagrać, można **po** `stop()` odebrać przez `recv`
-    /// (aż do `None`).
+        /// Stops the recording (kills the tool) and returns an error if the tool died on its own.
+        /// Never hangs longer than ~2 s, regardless of whether anyone is receiving chunks.
+        /// Everything the tool managed to record can be received **after** `stop()` via `recv`
+        /// (until `None`).
     pub fn stop(&mut self) -> Result<()> {
         let _ = self.killed.set(Instant::now());
         let _ = self.child.lock().unwrap().kill();
@@ -536,15 +536,15 @@ impl Recorder {
         if handle.is_finished() {
             return Self::reader_result(handle);
         }
-        // Np. proces potomny narzędzia trzyma stdout bez danych — nie czekamy dłużej;
-        // `recv` odda to, co już w kanale, i zwróci `None`.
+                // E.g. the tool's child process holds stdout with no data — we do not wait longer;
+                // `recv` returns what is already in the channel and returns `None`.
         tracing::warn!("wątek nagrywania nie zakończył się w {STOP_WAIT:?} — porzucam go");
         self.rx.close();
         Ok(())
     }
 
-    /// Czeka na naturalny koniec strumienia (np. narzędzie z limitem czasu / test) i zwraca
-    /// ewentualny błąd narzędzia.
+        /// Waits for the natural end of the stream (e.g. a tool with a time limit / a test) and returns
+        /// the tool's error, if any.
     pub fn join(&mut self) -> Result<()> {
         match self.reader.take() {
             Some(h) => Self::reader_result(h),
@@ -567,7 +567,7 @@ impl Drop for Recorder {
     }
 }
 
-/// Nagrywa `secs` sekund do pliku WAV 24 kHz mono (ręczny test na Decku).
+/// Records `secs` seconds to a 24 kHz mono WAV file (a manual test on the Deck).
 pub async fn record_to_wav(
     device: Option<&str>,
     secs: u32,

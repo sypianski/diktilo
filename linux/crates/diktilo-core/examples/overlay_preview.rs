@@ -1,5 +1,5 @@
-//! Renderuje przykładowe klatki nakładki do plików `<katalog>/<nazwa>.bgra` (BGRA, premultiplikowane)
-//! i wypisuje `nazwa szerokość wysokość` — do podglądu bez Decka (patrz `docs`/CLAUDE.md).
+//! Renders sample overlay frames to files `<directory>/<name>.bgra` (BGRA, premultiplied)
+//! and prints `name width height` — for previewing without the Deck (see `docs`/CLAUDE.md).
 //!
 //! `cargo run -p diktilo-core --example overlay_preview -- /tmp/podglad`
 
@@ -61,7 +61,7 @@ fn main() {
     }, t0);
     save("6-blad", &e, Duration::from_millis(2000));
 
-    // pole tekstowe Claude Code w Herdrze (zmierzone na Decku: Konsole 114×35, komórka 11×22 px)
+    // Claude Code text field in Herdr (measured on the Deck: Konsole 114×35, cell 11×22 px)
     let (cw, ch) = (11.0, 22.0);
     let field = Field { x: 13.0 + 37.0 * cw, y: 15.0 + 31.0 * ch, w: 77.0 * cw, h: 3.0 * ch, cell_w: cw, cell_h: ch, grow_rows: 30 };
     let mut r2 = Renderer::new().expect("czcionka");
@@ -78,7 +78,7 @@ fn main() {
     save_field("7-pole-nagrywanie", &f, Duration::from_millis(7400));
     f.apply(&Event::LiveText { text: "Herdr, KOReader i KOPad działają na Steam Decku".into() }, t0);
     save_field("8-pole-tekst", &f, Duration::from_millis(9100));
-    // pole z tekstem, który użytkownik już miał: wpisany barwą terminala, dyktowany po spacji
+    // text field with text the user already had: typed in the terminal colour, dictated text after a space
     f.typed = vec!["Sprawdź jeszcze, czy usługa działa po restarcie,".into()];
     f.apply(&Event::LiveText { text: "a potem wdróż nową wersję na Decka".into() }, t0);
     save_field("9-pole-z-tekstem", &f, Duration::from_millis(9400));

@@ -1,4 +1,4 @@
-//! TASK-55: pojedyncza instancja okna — blokada + gniazdo „show”.
+//! TASK-55: single window instance — lock + "show" socket.
 
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
@@ -58,11 +58,11 @@ fn garbage_on_socket_does_not_trigger_show() {
 fn stale_socket_after_crash_is_replaced() {
     let dir = tmp("stale");
     std::fs::create_dir_all(&dir).unwrap();
-    // pozostałość po awarii: gniazdo-plik bez nasłuchu i niezablokowany plik blokady
+    // leftover after a crash: a socket file with no listener and an unlocked lock file
     std::fs::write(dir.join(SOCKET_FILE), b"").unwrap();
     std::fs::write(dir.join(LOCK_FILE), b"").unwrap();
     let first = acquire(&dir).unwrap();
     assert!(matches!(first, Instance::Primary(_)));
-    drop(first); // zwolnienie blokady = koniec procesu głównego
+    drop(first); // lock released = main process ended
     assert!(matches!(acquire(&dir).unwrap(), Instance::Primary(_)));
 }

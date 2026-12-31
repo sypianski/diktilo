@@ -1,22 +1,22 @@
-//! Klient realtime speaches (OpenAI Realtime API przez WebSocket) z automatycznym
-//! fallbackiem batch — TASK-38. Port `OpenAICompatibleStreamingProvider.swift`.
+//! speaches realtime client (OpenAI Realtime API over WebSocket) with an automatic
+//! batch fallback — TASK-38. A port of `OpenAICompatibleStreamingProvider.swift`.
 //!
-//! Protokół (zweryfikowany na macOS przeciw speaches, patrz `../macos/CLAUDE.md` §1):
+//! Protocol (verified on macOS against speaches, see `../macos/CLAUDE.md` §1):
 //! - URL: `http(s)://host:port` → `ws(s)://host:port/v1/realtime?model=<model>`;
-//!   parametr `model` jest obowiązkowy — bez niego handshake kończy się 403.
-//! - Serwer wita `session.created`; klient odpowiada `session.update` z KOMPLETNYM
-//!   obiektem `turn_detection` i `create_response: false` (inaczej speaches odpala
-//!   turę LLM po każdym commicie i zabija sesję).
-//! - Audio: PCM16 LE mono **24 kHz**, base64 w `input_audio_buffer.append`.
-//!   Ten moduł NIE resampluje — wywołujący podaje już 24 kHz (resampling: TASK-39).
-//! - Brak partiali słownych: serwerowy VAD commituje per wypowiedź i wysyła
-//!   `conversation.item.input_audio_transcription.completed`. Puste transkrypty są
-//!   przekazywane jako `Committed("")` — potwierdzają końcowy jawny commit.
+//!   the `model` parameter is mandatory — without it the handshake ends with 403.
+//! - The server greets with `session.created`; the client answers `session.update` with a COMPLETE
+//!   `turn_detection` object and `create_response: false` (otherwise speaches fires
+//!   an LLM turn after every commit and kills the session).
+//! - Audio: PCM16 LE mono **24 kHz**, base64 in `input_audio_buffer.append`.
+//!   This module does NOT resample — the caller already supplies 24 kHz (resampling: TASK-39).
+//! - No word-level partials: the server VAD commits per utterance and sends
+//!   `conversation.item.input_audio_transcription.completed`. Empty transcripts are
+//!   passed on as `Committed("")` — they confirm the final explicit commit.
 //!
-//! Fallback: [`RealtimeSession`] buforuje całe PCM nagrania. Jeśli streaming zawiedzie
-//! na dowolnym etapie (połączenie, błąd serwera, zerwanie, timeout końcowego commitu),
-//! [`RealtimeSession::finish`] automatycznie wysyła zebrane audio jako WAV do
-//! `/v1/audio/transcriptions` i zwraca tekst z batcha.
+//! Fallback: [`RealtimeSession`] buffers the whole recording's PCM. If streaming fails
+//! at any stage (connection, server error, drop, final-commit timeout),
+//! [`RealtimeSession::finish`] automatically sends the collected audio as WAV to
+//! `/v1/audio/transcriptions` and returns the batch text.
 
 use std::collections::HashSet;
 use std::time::Duration;
@@ -35,42 +35,42 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use crate::error::{Error, Result};
 
-/// Częstotliwość próbkowania wymagana przez API realtime (i używana w WAV fallbacku).
+/// Sampling rate required by the realtime API (and used in the fallback WAV).
 pub const SAMPLE_RATE: u32 = 24_000;
 
-/// Konfiguracja klienta realtime + fallbacku batch.
+/// Configuration of the realtime client + the batch fallback.
 #[derive(Clone)]
 pub struct RealtimeConfig {
-    /// Bazowy URL speaches, np. `http://100.64.0.10:8000` (akceptuje też `ws(s)://`
-    /// oraz pełne ścieżki `/v1`, `/v1/audio/transcriptions`, `/v1/realtime`).
+    /// Base URL of speaches, e.g. `http://100.64.0.10:8000` (also accepts `ws(s)://`
+    /// and full paths `/v1`, `/v1/audio/transcriptions`, `/v1/realtime`).
     pub speaches_url: String,
-    /// Nazwa modelu Whisper, np. `Systran/faster-whisper-small`.
+    /// Whisper model name, e.g. `Systran/faster-whisper-small`.
     pub model: String,
-    /// Kod języka; `None`, pusty albo `"auto"` = autodetekcja.
+    /// Language code; `None`, empty or `"auto"` = autodetection.
     pub language: Option<String>,
-    /// Prompt Whispera (`initial_prompt`) z początku słownika (TASK-59.9.1) — tylko batch:
-    /// realtime speaches pola `prompt` nie przyjmuje. `None`/pusty = bez pola.
+    /// Whisper prompt (`initial_prompt`) from the start of the vocabulary (TASK-59.9.1) — batch only:
+    /// speaches realtime does not accept a `prompt` field. `None`/empty = no field.
     pub prompt: Option<String>,
-    /// Opcjonalny klucz (`speaches_api_key` z configu) — wysyłany jako
-    /// `Authorization: Bearer …` w handshake'u WS i w zapytaniu batch; pusty = brak nagłówka.
-    /// Maskowany w `Debug`.
+    /// Optional key (`speaches_api_key` from the config) — sent as
+    /// `Authorization: Bearer …` in the WS handshake and in the batch request; empty = no header.
+    /// Masked in `Debug`.
     pub api_key: Option<String>,
-    /// Limit na handshake WS + `session.created`.
+    /// Timeout for the WS handshake + `session.created`.
     pub connect_timeout: Duration,
-    /// Limit oczekiwania na potwierdzenie końcowego commitu w `finish()`;
-    /// po przekroczeniu — fallback batch.
+    /// Timeout for waiting for the final commit confirmation in `finish()`;
+    /// after it is exceeded — batch fallback.
     pub finish_timeout: Duration,
-    /// Limit całego zapytania batch.
+    /// Timeout of the whole batch request.
     pub batch_timeout: Duration,
-    /// Silnik lokalny (TASK-48, `engine = "local"`): gdy ustawiony, sesja nie łączy się ze
-    /// speaches — podgląd i transkrypcja końcowa idą przez `whisper-server`.
+    /// Local engine (TASK-48, `engine = "local"`): when set, the session does not connect to
+    /// speaches — the preview and final transcription go through `whisper-server`.
     pub local: Option<std::sync::Arc<crate::local_engine::LocalEngine>>,
-    /// `engine = "auto"`: najpierw speaches (gdy osiągalny w [`REACH_TIMEOUT`]), dopiero bez
-    /// niego silnik `local`. Przy `false` i ustawionym `local` silnik lokalny jest jedynym.
+    /// `engine = "auto"`: speaches first (when reachable within [`REACH_TIMEOUT`]), only without
+    /// it the `local` engine. With `false` and `local` set, the local engine is the only one.
     pub prefer_remote: bool,
-    /// Szczyt próbki, poniżej którego nagranie uznajemy za ciszę (jak `silence_peak` w configu).
+    /// Sample peak below which the recording is considered silence (like `silence_peak` in the config).
     pub silence_peak: u32,
-    /// Rozpoznawanie zdalne (large-v3 na Macu): pierwszy wybór, gdy dostępne; błąd = zwykły silnik.
+    /// Remote recognition (large-v3 on the Mac): first choice when available; an error = the regular engine.
     pub remote: Option<std::sync::Arc<crate::remote::RemoteTranscriber>>,
 }
 
@@ -118,28 +118,28 @@ impl std::fmt::Debug for RealtimeConfig {
     }
 }
 
-/// Ile wiadomości (≈ 40–200 ms audio każda) może czekać na wysłanie przez WS. Przepełnienie
-/// = sieć nie nadąża / zwis → sesja przechodzi na batch (audio i tak jest w buforze).
+/// How many messages (≈ 40–200 ms of audio each) may wait to be sent over WS. Overflow
+/// = the network cannot keep up / hang → the session switches to batch (the audio is in the buffer anyway).
 pub const SEND_QUEUE_MESSAGES: usize = 128;
 
-/// Zdarzenia dla UI (podgląd na żywo), odpowiednik `StreamingTranscriptionEvent`.
+/// Events for the UI (live preview), the counterpart of `StreamingTranscriptionEvent`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TranscriptionEvent {
     SessionStarted,
-    /// Zatwierdzona wypowiedź (może być pusta).
+    /// A committed utterance (may be empty).
     Committed(String),
-    /// Streaming zawiódł — `finish()` przejdzie na batch.
+    /// Streaming failed — `finish()` will switch to batch.
     Error(String),
 }
 
-/// Skąd pochodzi końcowy tekst.
+/// Where the final text comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TranscriptSource {
     Realtime,
     Batch,
-    /// Lokalny `whisper-server` (TASK-48).
+    /// Local `whisper-server` (TASK-48).
     Local,
-    /// large-v3 na Macu przez usługę korekto (`remote.rs`).
+    /// large-v3 on the Mac through the korekto service (`remote.rs`).
     Remote,
 }
 
@@ -150,10 +150,10 @@ pub struct Transcript {
 }
 
 // ---------------------------------------------------------------------------
-// Czyste funkcje protokołu (testowane jednostkowo)
+// Pure protocol functions (unit-tested)
 // ---------------------------------------------------------------------------
 
-/// Rozbija URL na (schemat, authority, ścieżka) — bez zależności od crate `url`.
+/// Splits a URL into (scheme, authority, path) — without depending on the `url` crate.
 fn split_url(endpoint: &str) -> Result<(&str, &str, &str)> {
     let (scheme, rest) = endpoint
         .split_once("://")
@@ -169,12 +169,12 @@ fn split_url(endpoint: &str) -> Result<(&str, &str, &str)> {
     Ok((scheme, authority, path))
 }
 
-/// Ile czekamy na połączenie TCP z serwerem, zanim uznamy go za nieosiągalny (`engine = "auto"`).
-/// Krótko: pakiety zrzucane przez regułę sieci nie dają odmowy, tylko ciszę, a pełny timeout
-/// uścisku dłoni (10 s) zjadłby całe nagranie.
+/// How long we wait for the TCP connection to the server before declaring it unreachable (`engine = "auto"`).
+/// Short: packets dropped by a network rule give no refusal, just silence, and the full handshake
+/// timeout (10 s) would eat the whole recording.
 pub const REACH_TIMEOUT: Duration = Duration::from_millis(1500);
 
-/// Czy serwer z `speaches_url` odpowiada na TCP (host:port z adresu; domyślnie 443/80).
+/// Whether the server from `speaches_url` answers on TCP (host:port from the address; default 443/80).
 pub async fn remote_reachable(config: &RealtimeConfig) -> bool {
     let Ok((scheme, authority, _)) = split_url(&config.speaches_url) else {
         return false;
@@ -191,7 +191,7 @@ pub async fn remote_reachable(config: &RealtimeConfig) -> bool {
     )
 }
 
-/// Ścieżka bazowa API (`…/v1`) wyprowadzona z dowolnego wariantu endpointu.
+/// API base path (`…/v1`) derived from any variant of the endpoint.
 fn api_base_path(path: &str) -> String {
     let mut p = path.trim_end_matches('/').to_string();
     for suffix in ["/audio/transcriptions", "/realtime"] {
@@ -207,7 +207,7 @@ fn api_base_path(path: &str) -> String {
 }
 
 /// `http(s)://host:port[/v1[/audio/transcriptions]]` → `ws(s)://host:port/v1/realtime?model=<model>`.
-/// Parametr `model` jest zawsze dodawany (bez niego speaches odrzuca handshake 403).
+/// The `model` parameter is always added (without it speaches rejects the handshake with 403).
 pub fn realtime_url(endpoint: &str, model: &str) -> Result<String> {
     let (scheme, authority, path) = split_url(endpoint.trim())?;
     let ws_scheme = match scheme {
@@ -226,7 +226,7 @@ pub fn realtime_url(endpoint: &str, model: &str) -> Result<String> {
     ))
 }
 
-/// URL fallbacku batch: `http(s)://host:port/v1/audio/transcriptions`.
+/// Batch fallback URL: `http(s)://host:port/v1/audio/transcriptions`.
 pub fn batch_url(endpoint: &str) -> Result<String> {
     let (scheme, authority, path) = split_url(endpoint.trim())?;
     let http_scheme = match scheme {
@@ -244,7 +244,7 @@ pub fn batch_url(endpoint: &str) -> Result<String> {
     ))
 }
 
-/// Minimalne percent-encoding wartości query (nazwy modeli mają `/`, `.`, `-`).
+/// Minimal percent-encoding of a query value (model names contain `/`, `.`, `-`).
 fn encode_query(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for b in value.bytes() {
@@ -258,9 +258,9 @@ fn encode_query(value: &str) -> String {
     out
 }
 
-/// Wiadomość `session.update` — pola `turn_detection` 1:1 ze Swifta. Obiekt musi być
-/// kompletny (schemat serwera wymaga wszystkich pól); `prefix_padding_ms` daje na
-/// speaches niegroźne ostrzeżenie „not supported”, ale jest potrzebne do walidacji.
+/// The `session.update` message — `turn_detection` fields 1:1 from Swift. The object must be
+/// complete (the server schema requires all fields); `prefix_padding_ms` gives a harmless
+/// "not supported" warning on speaches, but is needed for validation.
 pub fn session_update(model: &str, language: Option<&str>) -> Value {
     let mut transcription = json!({ "model": model });
     if let Some(lang) = language.filter(|l| !l.is_empty() && *l != "auto") {
@@ -281,7 +281,7 @@ pub fn session_update(model: &str, language: Option<&str>) -> Value {
     })
 }
 
-/// `input_audio_buffer.append` z PCM16 LE (24 kHz mono) zakodowanym w base64.
+/// `input_audio_buffer.append` with PCM16 LE (24 kHz mono) encoded in base64.
 pub fn append_message(pcm: &[i16]) -> Value {
     let bytes: Vec<u8> = pcm.iter().flat_map(|s| s.to_le_bytes()).collect();
     json!({
@@ -290,11 +290,11 @@ pub fn append_message(pcm: &[i16]) -> Value {
     })
 }
 
-/// Zdarzenie serwera istotne dla klienta (reszta jest ignorowana).
+/// A server event relevant to the client (the rest is ignored).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ServerEvent {
     SessionCreated,
-    /// `input_audio_buffer.committed` — serwer zatwierdził bufor (VAD lub jawny commit).
+    /// `input_audio_buffer.committed` — the server committed the buffer (VAD or explicit commit).
     BufferCommitted {
         item_id: Option<String>,
     },
@@ -303,15 +303,15 @@ pub enum ServerEvent {
         item_id: Option<String>,
         transcript: String,
     },
-    /// Błąd „buffer too small/empty”: jawny commit ścigał się z auto-commitem VAD,
-    /// wszystko już przepisane — traktujemy jak potwierdzenie z pustym tekstem.
+    /// A "buffer too small/empty" error: the explicit commit raced with the VAD auto-commit,
+    /// everything is already transcribed — we treat it as a confirmation with empty text.
     BufferEmpty,
     Error(String),
 }
 
-/// Parsuje wiadomość tekstową serwera. `None` = zdarzenie bez znaczenia
+/// Parses a server text message. `None` = an event of no significance
 /// (`session.updated`, `speech_started/stopped`, `conversation.item.created`,
-/// ostrzeżenia „is not supported”).
+/// "is not supported" warnings).
 pub fn parse_server_message(text: &str) -> Option<ServerEvent> {
     let v: Value = serde_json::from_str(text).ok()?;
     let item_id = || v.get("item_id").and_then(Value::as_str).map(str::to_owned);
@@ -344,20 +344,20 @@ pub fn parse_server_message(text: &str) -> Option<ServerEvent> {
     }
 }
 
-/// WAV (RIFF, PCM16 LE, mono) z próbek — do fallbacku batch.
+/// WAV (RIFF, PCM16 LE, mono) from samples — for the batch fallback.
 pub fn encode_wav(pcm: &[i16], sample_rate: u32) -> Vec<u8> {
     let data_len = (pcm.len() * 2) as u32;
     let mut out = Vec::with_capacity(44 + data_len as usize);
     out.extend_from_slice(b"RIFF");
     out.extend_from_slice(&(36 + data_len).to_le_bytes());
     out.extend_from_slice(b"WAVEfmt ");
-    out.extend_from_slice(&16u32.to_le_bytes()); // rozmiar chunku fmt
+    out.extend_from_slice(&16u32.to_le_bytes()); // size of the fmt chunk
     out.extend_from_slice(&1u16.to_le_bytes()); // PCM
     out.extend_from_slice(&1u16.to_le_bytes()); // mono
     out.extend_from_slice(&sample_rate.to_le_bytes());
     out.extend_from_slice(&(sample_rate * 2).to_le_bytes()); // byte rate
     out.extend_from_slice(&2u16.to_le_bytes()); // block align
-    out.extend_from_slice(&16u16.to_le_bytes()); // bity na próbkę
+    out.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
     out.extend_from_slice(b"data");
     out.extend_from_slice(&data_len.to_le_bytes());
     for s in pcm {
@@ -370,9 +370,9 @@ pub fn encode_wav(pcm: &[i16], sample_rate: u32) -> Vec<u8> {
 // Batch
 // ---------------------------------------------------------------------------
 
-/// Błąd odpowiedzi HTTP innej niż 2xx. Przekierowanie (3xx) ma osobny komunikat: klienci API
-/// (speaches, LLM, lokalny serwer) nie podążają za przekierowaniami, żeby klucz API nie
-/// trafił pod inny adres (F2, TASK-57).
+/// Error for an HTTP response other than 2xx. A redirect (3xx) has its own message: API clients
+/// (speaches, LLM, local server) do not follow redirects, so that the API key does not
+/// end up at another address (F2, TASK-57).
 pub(crate) fn http_status_error(url: &str, status: reqwest::StatusCode, body: &str) -> Error {
     if status.is_redirection() {
         return Error::Http(format!(
@@ -383,8 +383,8 @@ pub(crate) fn http_status_error(url: &str, status: reqwest::StatusCode, body: &s
     Error::Http(format!("{url}: HTTP {status}: {body}"))
 }
 
-/// Transkrypcja batch: POST multipart (WAV 24 kHz mono + `model` [+ `language`])
-/// do `/v1/audio/transcriptions`; zwraca pole `text` odpowiedzi JSON.
+/// Batch transcription: POST multipart (WAV 24 kHz mono + `model` [+ `language`])
+/// to `/v1/audio/transcriptions`; returns the `text` field of the JSON response.
 pub async fn transcribe_batch(config: &RealtimeConfig, pcm: &[i16]) -> Result<String> {
     let url = batch_url(&config.speaches_url)?;
     let file = reqwest::multipart::Part::bytes(encode_wav(pcm, SAMPLE_RATE))
@@ -403,7 +403,7 @@ pub async fn transcribe_batch(config: &RealtimeConfig, pcm: &[i16]) -> Result<St
     }
     let client = reqwest::Client::builder()
         .timeout(config.batch_timeout)
-        // F2 (TASK-57): pojedynczy endpoint z kluczem API — bez podążania za przekierowaniami
+        // F2 (TASK-57): a single endpoint with an API key — without following redirects
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|e| Error::Http(e.to_string()))?;
@@ -424,23 +424,30 @@ pub async fn transcribe_batch(config: &RealtimeConfig, pcm: &[i16]) -> Result<St
         .ok_or_else(|| Error::Http(format!("brak pola `text` w odpowiedzi: {v}")))
 }
 
-/// Czy pusty wynik realtime trzeba powtórzyć batchem: speaches potrafi zwrócić pusty tekst
-/// (jego VAD sam komituje wypowiedzi w trakcie, a końcowy commit trafia w pusty bufor), choć
-/// nagranie zawiera mowę. Prawdziwa cisza (poniżej `silence_peak`) zostaje pusta.
+/// Whether an empty realtime result must be repeated with batch: speaches may return empty text
+/// (its VAD commits utterances on its own along the way, and the final commit hits an empty buffer), even though
+/// the recording contains speech. True silence (below `silence_peak`) stays empty.
 pub fn realtime_empty_but_audible(t: &Transcript, pcm: &[i16], silence_peak: u32) -> bool {
     t.source == TranscriptSource::Realtime
         && t.text.trim().is_empty()
         && !crate::local_engine::is_silent(pcm, SAMPLE_RATE, silence_peak)
 }
 
-/// Ponowna transkrypcja całego nagrania po pustym wyniku realtime: batch speaches, a przy
-/// `engine = "auto"` także silnik lokalny.
+/// Re-transcription of the whole recording after an empty realtime result: speaches batch, and with
+/// `engine = "auto"` also the local engine.
 pub async fn transcribe_fallback(config: &RealtimeConfig, pcm: &[i16]) -> Result<Transcript> {
     batch_or_local(config, pcm).await
 }
 
-/// Batch na speaches; gdy zawiedzie, a jest silnik lokalny (`engine = "auto"`) — lokalnie.
+/// Batch on speaches; when it fails and there is a local engine (`engine = "auto"`) — locally.
 async fn batch_or_local(config: &RealtimeConfig, pcm: &[i16]) -> Result<Transcript> {
+    // `engine = "local"`: there is no server to try, and none may receive the recording
+    if let Some(engine) = config.local.as_ref().filter(|_| !config.prefer_remote) {
+        return Ok(Transcript {
+            text: engine.transcribe(pcm).await?,
+            source: TranscriptSource::Local,
+        });
+    }
     match transcribe_batch(config, pcm).await {
         Ok(text) => Ok(Transcript {
             text,
@@ -459,8 +466,8 @@ async fn batch_or_local(config: &RealtimeConfig, pcm: &[i16]) -> Result<Transcri
     }
 }
 
-/// Transkrypcja całego nagrania bez streamingu: silnik lokalny (gdy `config.local`)
-/// albo batch speaches. Używane, gdy sesja nie powstała (np. padło zadanie łączenia).
+/// Transcription of the whole recording without streaming: the local engine (when `config.local`)
+/// or speaches batch. Used when the session was not created (e.g. the connect task failed).
 pub async fn transcribe_final(config: &RealtimeConfig, pcm: &[i16]) -> Result<Transcript> {
     if let Some(engine) = &config.local {
         if !(config.prefer_remote && remote_reachable(config).await) {
@@ -474,20 +481,20 @@ pub async fn transcribe_final(config: &RealtimeConfig, pcm: &[i16]) -> Result<Tr
 }
 
 // ---------------------------------------------------------------------------
-// Sesja realtime
+// Realtime session
 // ---------------------------------------------------------------------------
 
 type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
-/// Wewnętrzne zdarzenie z wątku czytającego.
+/// Internal event from the reader thread.
 enum Incoming {
     Event(ServerEvent),
     Closed(String),
 }
 
-/// Połączenie WS. Wysyłką zajmuje się osobny task (`writer`) z ograniczoną kolejką `out`,
-/// więc `send_audio` nigdy nie czeka na sieć (TASK-45/A3): zwis Tailscale/Wi-Fi nie może
-/// zamrozić pętli demona. Błąd wysyłki writer zgłasza jako `Incoming::Closed`.
+/// WS connection. Sending is handled by a separate task (`writer`) with a bounded queue `out`,
+/// so `send_audio` never waits for the network (TASK-45/A3): a Tailscale/Wi-Fi hang must not
+/// freeze the daemon loop. The writer reports a send error as `Incoming::Closed`.
 struct Stream {
     out: mpsc::Sender<Message>,
     rx: mpsc::UnboundedReceiver<Incoming>,
@@ -502,8 +509,8 @@ impl Stream {
     }
 }
 
-/// Task wysyłający: kolejka → `sink.send`. Kończy się po wysłaniu `Close`, zamknięciu
-/// kolejki albo błędzie (zgłoszonym przez `events`).
+/// Sending task: queue → `sink.send`. Ends after sending `Close`, closing the
+/// queue or an error (reported through `events`).
 async fn write_loop(
     mut sink: SplitSink<WsStream, Message>,
     mut out: mpsc::Receiver<Message>,
@@ -521,17 +528,17 @@ async fn write_loop(
     }
 }
 
-/// Jedno nagranie: streaming do speaches + bufor PCM na fallback batch.
+/// One recording: streaming to speaches + a PCM buffer for the batch fallback.
 ///
-/// Typowe użycie:
+/// Typical usage:
 /// ```no_run
 /// # async fn demo() -> diktilo_core::error::Result<()> {
 /// use diktilo_core::realtime::{RealtimeConfig, RealtimeSession};
 /// let cfg = RealtimeConfig::new("http://100.64.0.10:8000", "Systran/faster-whisper-small");
-/// let mut s = RealtimeSession::start(cfg).await; // nie zawodzi — w razie błędu tryb batch
+/// let mut s = RealtimeSession::start(cfg).await; // does not fail — on error batch mode
 /// s.send_audio(&[0i16; 2400]).await;            // PCM16 mono 24 kHz
-/// let _live = s.poll_events();                  // podgląd na żywo (opcjonalnie)
-/// let t = s.finish().await?;                     // realtime albo automatyczny batch
+/// let _live = s.poll_events();                  // live preview (optional)
+/// let t = s.finish().await?;                     // realtime or automatic batch
 /// println!("{} ({:?})", t.text, t.source);
 /// # Ok(()) }
 /// ```
@@ -539,23 +546,23 @@ pub struct RealtimeSession {
     config: RealtimeConfig,
     pcm: Vec<i16>,
     stream: Option<Stream>,
-    /// Powód porzucenia streamingu (wtedy `finish()` robi batch).
+    /// Reason streaming was abandoned (then `finish()` does a batch).
     failure: Option<String>,
     texts: Vec<String>,
-    /// Zatwierdzone przez serwer, a jeszcze nieprzepisane item_id.
+    /// item_ids committed by the server but not yet transcribed.
     pending_items: HashSet<String>,
-    /// Czy serwer w ogóle wysyła `input_audio_buffer.committed`.
+    /// Whether the server sends `input_audio_buffer.committed` at all.
     saw_buffer_committed: bool,
     events: Vec<TranscriptionEvent>,
-    /// Tryb lokalny (TASK-48): podgląd „ostatnie ~28 s co chwilę” + `whisper-server`.
+    /// Local mode (TASK-48): preview "last ~28 s every moment" + `whisper-server`.
     local: Option<crate::local_engine::LocalPreview>,
 }
 
 impl RealtimeSession {
-    /// Łączy się ze speaches; przy błędzie zwraca sesję w trybie batch-only
-    /// (audio i tak jest buforowane, `finish()` użyje fallbacku).
-    /// Z `config.local` — sesja lokalna: bez połączenia, start `whisper-server` w tle
-    /// (model ładuje się, gdy użytkownik mówi).
+    /// Connects to speaches; on error returns a batch-only session
+    /// (the audio is buffered anyway, `finish()` will use the fallback).
+    /// With `config.local` — a local session: no connection, `whisper-server` starts in the background
+    /// (the model loads while the user speaks).
     pub async fn start(config: RealtimeConfig) -> Self {
         let use_local = match &config.local {
             Some(_) if config.prefer_remote => !remote_reachable(&config).await,
@@ -567,7 +574,7 @@ impl RealtimeSession {
                 tracing::warn!("speaches nieosiągalny — silnik lokalny");
             }
             if let Err(e) = engine.ensure_started() {
-                // `finish()` spróbuje ponownie i zwróci błąd z podpowiedzią
+                // `finish()` will try again and return an error with a hint
                 tracing::warn!("silnik lokalny: {e}");
             }
             let mut s = Self::offline(config);
@@ -585,7 +592,7 @@ impl RealtimeSession {
         }
     }
 
-    /// Ścisłe połączenie: błąd handshake'u/`session.created` zwracany jako `Err`.
+    /// Strict connection: a handshake/`session.created` error returned as `Err`.
     pub async fn connect(config: RealtimeConfig) -> Result<Self> {
         if config.model.trim().is_empty() {
             return Err(Error::Config(
@@ -596,8 +603,8 @@ impl RealtimeSession {
         Self::connect_url(&url, config).await
     }
 
-    /// Łączy z podanym gotowym URL WebSocket (bez dopisywania `?model=`).
-    /// Głównie do testów i diagnostyki; normalnie używaj [`Self::connect`].
+    /// Connects to the given ready WebSocket URL (without appending `?model=`).
+    /// Mainly for tests and diagnostics; normally use [`Self::connect`].
     pub async fn connect_url(ws_url: &str, config: RealtimeConfig) -> Result<Self> {
         let mut request = ws_url
             .into_client_request()
@@ -613,7 +620,7 @@ impl RealtimeSession {
                 .await
                 .map_err(|e| Error::Realtime(describe_ws_error(e)))?;
             let (mut sink, mut source) = ws.split();
-            // Handshake protokołu: serwer wita `session.created`.
+            // Protocol handshake: the server greets with `session.created`.
             loop {
                 match source.next().await {
                     Some(Ok(Message::Text(t))) => match parse_server_message(&t) {
@@ -705,20 +712,20 @@ impl RealtimeSession {
         }
     }
 
-    /// Czy streaming jest nadal aktywny (fałsz = `finish()` zrobi batch).
+    /// Whether streaming is still active (false = `finish()` will do a batch).
     pub fn is_streaming(&self) -> bool {
         self.stream.is_some()
     }
 
-    /// Powód przejścia w tryb batch, jeśli nastąpiło.
+    /// Reason for switching to batch mode, if it happened.
     pub fn failure(&self) -> Option<&str> {
         self.failure.as_deref()
     }
 
-    /// Wysyła fragment audio. **Wymaga PCM16 mono 24 kHz** (resampling to TASK-39).
-    /// Nigdy nie zawodzi i **nigdy nie czeka na sieć**: wiadomość trafia do ograniczonej
-    /// kolejki taska wysyłającego; pełna kolejka (sieć nie nadąża / zwis) albo zamknięty
-    /// writer przełącza sesję w tryb batch. Próbki zawsze trafiają do bufora fallbacku.
+    /// Sends an audio fragment. **Requires PCM16 mono 24 kHz** (resampling is TASK-39).
+    /// Never fails and **never waits for the network**: the message goes to the bounded
+    /// queue of the sending task; a full queue (network cannot keep up / hang) or a closed
+    /// writer switches the session to batch mode. Samples always go to the fallback buffer.
     pub async fn send_audio(&mut self, pcm: &[i16]) {
         self.pcm.extend_from_slice(pcm);
         if pcm.is_empty() {
@@ -738,7 +745,7 @@ impl RealtimeSession {
         }
     }
 
-    /// Nieblokująco odbiera zdarzenia serwera i zwraca nowe zdarzenia dla UI.
+    /// Non-blockingly receives server events and returns new events for the UI.
     pub fn poll_events(&mut self) -> Vec<TranscriptionEvent> {
         if let Some(preview) = self.local.as_mut() {
             preview.poll(&self.pcm);
@@ -751,7 +758,7 @@ impl RealtimeSession {
         std::mem::take(&mut self.events)
     }
 
-    /// Tekst zatwierdzonych dotąd wypowiedzi (podgląd na żywo).
+    /// Text of the utterances committed so far (live preview).
     pub fn live_text(&self) -> String {
         if let Some(preview) = &self.local {
             return preview.text().to_owned();
@@ -759,12 +766,12 @@ impl RealtimeSession {
         join_texts(&self.texts)
     }
 
-    /// Kończy nagranie: jawny commit, czekanie na ostatnie transkrypty i zwrot tekstu.
-    /// Przy dowolnym błędzie streamingu (wcześniej lub teraz) albo przekroczeniu
-    /// `finish_timeout` — automatyczny fallback batch na zbuforowanym audio.
+    /// Finishes the recording: explicit commit, waiting for the last transcripts and returning the text.
+    /// On any streaming error (earlier or now) or exceeding
+    /// `finish_timeout` — an automatic batch fallback on the buffered audio.
     pub async fn finish(mut self) -> Result<Transcript> {
         if let Some(mut preview) = self.local.take() {
-            preview.abort(); // serwer liczy jedno zapytanie naraz — finał ma pierwszeństwo
+            preview.abort(); // the server computes one request at a time — the final has priority
             return Ok(Transcript {
                 text: preview.engine().transcribe(&self.pcm).await?,
                 source: TranscriptSource::Local,
@@ -799,7 +806,7 @@ impl RealtimeSession {
     }
 
     async fn finish_realtime(&mut self) -> Result<String> {
-        // Zdarzenia sprzed commitu (np. wypowiedzi z VAD) — rozlicz najpierw.
+        // Events from before the commit (e.g. VAD utterances) — settle them first.
         while let Some(incoming) = self.stream.as_mut().and_then(|s| s.rx.try_recv().ok()) {
             self.handle(incoming)?;
         }
@@ -808,17 +815,17 @@ impl RealtimeSession {
             .as_mut()
             .ok_or_else(|| Error::Realtime("brak połączenia".into()))?;
         let commit = json!({ "type": "input_audio_buffer.commit" }).to_string();
-        // przez kolejkę writera (kolejność po audio); czekanie ograniczone `finish_timeout`
+        // through the writer queue (order after the audio); waiting limited by `finish_timeout`
         stream
             .out
             .send(Message::Text(commit))
             .await
             .map_err(|_| Error::Realtime("commit: połączenie zamknięte".into()))?;
 
-        // Koniec, gdy nasz commit jest potwierdzony (`input_audio_buffer.committed`
-        // albo „buffer empty”) i wszystkie zatwierdzone elementy mają transkrypt.
-        // Jeśli serwer nie wysyła `input_audio_buffer.committed`, potwierdzeniem jest
-        // pierwszy `completed` po commicie.
+        // End when our commit is confirmed (`input_audio_buffer.committed`
+        // or "buffer empty") and all committed items have a transcript.
+        // If the server does not send `input_audio_buffer.committed`, the confirmation is the
+        // first `completed` after the commit.
         let mut commit_acked = false;
         let mut completed_after_commit = false;
         loop {
@@ -883,7 +890,7 @@ impl RealtimeSession {
         }
     }
 
-    /// Porzuca streaming (od teraz tylko batch).
+    /// Abandons streaming (batch only from now on).
     fn fail(&mut self, reason: String) {
         tracing::warn!("streaming porzucony: {reason}");
         if let Some(s) = self.stream.take() {
@@ -895,7 +902,7 @@ impl RealtimeSession {
 
     async fn close(&mut self) {
         if let Some(s) = self.stream.take() {
-            // writer wyśle `Close` po reszcie kolejki i sam się zakończy
+            // the writer will send `Close` after the rest of the queue and finish by itself
             let _ = s.out.try_send(Message::Close(None));
             s.reader.abort();
         }
@@ -1036,15 +1043,15 @@ mod tests {
 
     #[test]
     fn realtime_url_keeps_path_prefix_of_a_proxied_server() {
-        // speaches za `tailscale serve` pod /speaches (port 443): prefiks musi przetrwać
-        let base = "https://vps.example.ts.net/speaches/v1";
+        // speaches behind `tailscale serve` under /speaches (port 443): the prefix must survive
+        let base = "https://deck-host.example.ts.net/speaches/v1";
         assert_eq!(
             realtime_url(base, "m").unwrap(),
-            "wss://vps.example.ts.net/speaches/v1/realtime?model=m"
+            "wss://deck-host.example.ts.net/speaches/v1/realtime?model=m"
         );
         assert_eq!(
             batch_url(base).unwrap(),
-            "https://vps.example.ts.net/speaches/v1/audio/transcriptions"
+            "https://deck-host.example.ts.net/speaches/v1/audio/transcriptions"
         );
     }
 
@@ -1070,13 +1077,13 @@ mod tests {
             c.prefer_remote = true;
             c
         };
-        // speaches nieosiągalny → sesja lokalna (podgląd lokalny), bez czekania na uścisk dłoni
+        // speaches unreachable → local session (local preview), without waiting for the handshake
         let t = std::time::Instant::now();
         let s = RealtimeSession::start(down()).await;
         assert!(s.local.is_some() && s.stream.is_none());
         assert!(t.elapsed() < Duration::from_secs(5));
 
-        // speaches osiągalny → zwykła ścieżka (nie lokalna), nawet gdy silnik lokalny jest
+        // speaches reachable → the normal path (not local), even when the local engine is
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut up = down();
         up.speaches_url = format!("http://{}", listener.local_addr().unwrap());
@@ -1094,12 +1101,12 @@ mod tests {
         let silence = vec![0i16; SAMPLE_RATE as usize * 2];
         let short = vec![5000i16; 100];
         let peak = crate::local_engine::DEFAULT_SILENCE_PEAK;
-        // pusty realtime + sygnał → batch
+        // empty realtime + signal → batch
         assert!(realtime_empty_but_audible(&t("  ", TranscriptSource::Realtime), &speech, peak));
-        // cisza i zbyt krótkie nagranie → zostaje puste
+        // silence and a too-short recording → stays empty
         assert!(!realtime_empty_but_audible(&t("", TranscriptSource::Realtime), &silence, peak));
         assert!(!realtime_empty_but_audible(&t("", TranscriptSource::Realtime), &short, peak));
-        // niepusty tekst albo inne źródło → bez powtórki
+        // non-empty text or another source → no repeat
         assert!(!realtime_empty_but_audible(&t("ala", TranscriptSource::Realtime), &speech, peak));
         assert!(!realtime_empty_but_audible(&t("", TranscriptSource::Batch), &speech, peak));
         assert!(!realtime_empty_but_audible(&t("", TranscriptSource::Local), &speech, peak));

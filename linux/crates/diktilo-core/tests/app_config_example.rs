@@ -1,4 +1,4 @@
-//! TASK-43: `docs/config.example.toml` musi się parsować i nie może zawierać kluczy API.
+//! TASK-43: `docs/config.example.toml` must parse and must not contain API keys.
 
 use diktilo_core::config::Config;
 use diktilo_core::hotkey::{BackendPreference, HotkeyMode};
@@ -19,7 +19,7 @@ fn example_config_parses() {
     assert_eq!(c.paste_mode, PasteMode::Type);
     assert!(c.llm_api_key.is_none(), "przykład nie może zawierać klucza");
     assert_eq!(c.replacements.len(), 2);
-    // każde nieskomentowane pole istnieje w Config (serde ignoruje nieznane klucze)
+    // every uncommented field exists in Config (serde ignores unknown keys)
     let known = toml::Value::try_from(Config::default()).unwrap();
     let known = known.as_table().unwrap();
     for key in toml::from_str::<toml::Table>(&raw).unwrap().keys() {
@@ -32,9 +32,9 @@ fn example_config_parses() {
     }
 }
 
-/// P4: przykład wymienia WSZYSTKIE pola `Config` — jako aktywne (`pole = …`) albo
-/// zakomentowane (`# pole = …`), żeby dokumentacja nie rozjeżdżała się z kodem.
-/// Nazwy pól z serde_json (obejmuje też pola `Option` = `None`, które TOML pomija).
+/// P4: the example lists ALL `Config` fields — either active (`field = …`) or
+/// commented out (`# field = …`), so the documentation does not drift from the code.
+/// Field names from serde_json (also covers `Option` fields = `None`, which TOML skips).
 #[test]
 fn example_config_lists_every_field() {
     let path = concat!(
@@ -46,6 +46,10 @@ fn example_config_lists_every_field() {
         .lines()
         .filter_map(|l| {
             let l = l.trim_start().trim_start_matches('#').trim_start();
+            // pole-tabela (`[pole]`, też zakomentowane) liczy się jak `pole = …`
+            if let Some(t) = l.strip_prefix('[').and_then(|r| r.trim_end().strip_suffix(']')) {
+                return Some(t.trim().to_owned());
+            }
             let (k, _) = l.split_once('=')?;
             let k = k.trim();
             (!k.is_empty()

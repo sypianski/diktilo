@@ -1,4 +1,4 @@
-// Ekran Tryby (TASK-53): profile wyjscia (OutputProfile) i cele zapisu (SaveTarget) wg modes.rs. CRUD, tryb domyslny, kolejnosc (gdy backend ma).
+// Modes screen (TASK-53): output profiles (OutputProfile) and save targets (SaveTarget) per modes.rs. CRUD, default mode, ordering (when the backend supports it).
 (function () {
   var h = UI.h, t = I18n.t, F = Forms;
   var OUTPUTS = ['paste', 'clipboard', 'file', 'command', 'url'];
@@ -11,10 +11,10 @@
   function Modes() {
     var root = h('section', { class: 'screen', 'aria-labelledby': 'modes-h' });
     var file = { default_mode: null, modes: [], targets: [] };
-    var deck = !!(window.Deck && Deck.on);   // Deck (TASK-66.4): kafle + zakladki na liscie, dwie kolumny w edytorze; desktop bez zmian
+    var deck = !!(window.Deck && Deck.on);   // Deck (TASK-66.4): tiles + tabs on the list, two columns in the editor; desktop unchanged
 
     function show(node, focusEl) {
-      if (window.Deck && Deck.on) {   // Deck (TASK-65.5): naglowek i akcje stale, reszta na stronach
+      if (window.Deck && Deck.on) {   // Deck (TASK-65.5): header and actions fixed, the rest on pages
         var pin = function (sel) { var x = node.querySelector(':scope > ' + sel); if (x) x.remove(); return x; };
         var top = pin('.screen-header'), bottom = pin('.form-actions');
         if (bottom) bottom.addEventListener('keydown', function (e) { if (e.key === 'Escape' && !e.defaultPrevented) { e.preventDefault(); var b = top && top.querySelector('.btn-ghost'); if (b) b.click(); } });
@@ -24,9 +24,9 @@
       var f = focusEl || node.querySelector('[data-autofocus]'); if (f) f.focus();
     }
     function targetName(id) { var x = file.targets.filter(function (z) { return z.id === id; })[0]; return x ? x.name : id; }
-    // migracja flag (Features) po pierwszym pobraniu pliku trybow, przed renderem listy
-    // Slownik (TASK-59.9): zamiany, terminy i wypelniacze z configu (Bridge.getConfig). Wspolny, zmienny obiekt - js/dict.js aktualizuje go po zapisie.
-    // Gdy config sie nie wczytal, `error` blokuje edycje (zapis z pustej listy skasowalby zapisane dane).
+    // migration of flags (Features) after the first fetch of the modes file, before rendering the list
+    // Vocabulary (TASK-59.9): replacements, terms and filler words from the config (Bridge.getConfig). A shared, mutable object - js/dict.js updates it after saving.
+    // When the config failed to load, `error` blocks editing (saving from an empty list would wipe the saved data).
     var dictData = { replacements: [], vocabulary: [], filler_words: [], error: null };
     var tabsRef = null;
     function loadDict(c) {
@@ -42,8 +42,8 @@
       });
     }
 
-    // ---------- lista ----------
-    // cele zapisu: lista + bramka (wylacznik saveTargets); wspolne dla desktopu (pod kartami) i zakladki Deck
+    // ---------- list ----------
+    // save targets: list + gate (the saveTargets switch); shared by desktop (under the cards) and the Deck tab
     function targetsGateEl() {
       var tlist = h('ul', { class: 'list', 'aria-label': t('modes.targets.title') });
       if (!file.targets.length) tlist.appendChild(h('li', {}, h('p', { class: 'muted empty', text: t('modes.targets.empty') })));
@@ -61,7 +61,7 @@
             h('div', { class: 'section-head' }, UI.button(t('modes.targets.new'), { small: true, icon: 'plus', onclick: function () { editTarget(null, showList); } })), tlist);
         } });
     }
-    // Slownik i zamiany: bramka (wylacznik dictionary) + komponent Dict; wspolne dla desktopu (pod celami zapisu) i zakladki Deck
+    // Vocabulary and replacements: gate (the dictionary switch) + the Dict component; shared by desktop (under the save targets) and the Deck tab
     function openModesFromDict() {
       if (deck && tabsRef) { tabsRef.select(0); tabsRef.tabs[0].focus(); return; }
       var f = root.querySelector('.modes-grid button') || root.querySelector('#gate-modes'); if (f) { f.scrollIntoView({ block: 'center' }); f.focus(); }
@@ -78,7 +78,7 @@
       if (deck) return showListDeck(focusId, noFocus);
       var modesOn = Features.isEnabled('modes');
       var heading = h('h1', { class: 'screen-title', id: 'modes-h', tabindex: '-1', text: t('modes.title') });
-      // tresc listy trybow budowana leniwie przez UI.featureGate (gdy Tryby wylaczone, nic nie jest budowane; dane w pliku nietkniete - PC-005)
+      // the modes list content is built lazily by UI.featureGate (when Modes are disabled, nothing is built; data in the file untouched - PC-005)
       function modesContent() {
         var grid = h('div', { class: 'modes-grid' });
         file.modes.forEach(function (m, i) {
@@ -117,10 +117,10 @@
       if (focusId && !noFocus) { var f = wrap.querySelector('#' + CSS.escape(focusId)); if (f) f.focus(); }
     }
 
-    // ---------- lista na Decku (TASK-66.4) ----------
-    // Naglowek (jeden wiersz = pierwszy wiersz fokusu): zakladki Tryby | Cele zapisu | Slownik (TASK-59.9, js/dict.js), przelacznik "Wlasne tryby", "Nowy tryb".
-    // Kafel = sama informacja (ikona, nazwa, wyjscie, LLM, jezyk, znacznik domyslnego); A na kaflu otwiera edytor.
-    // Przelacznik LLM, "Ustaw jako domyslny" i kolejnosc sa tylko w edytorze trybu. Opisu funkcji na tym ekranie nie ma (zostaje w i18n feat.modes.*).
+    // ---------- list on the Deck (TASK-66.4) ----------
+    // Header (one row = the first focus row): tabs Modes | Save targets | Vocabulary (TASK-59.9, js/dict.js), the "Wlasne tryby" ("Own modes") switch, "Nowy tryb" ("New mode").
+    // A tile = information only (icon, name, output, LLM, language, default marker); A on a tile opens the editor.
+    // The LLM switch, "Set as default" and ordering are only in the mode editor. There is no feature description on this screen (it stays in i18n feat.modes.*).
     function modeTile(m) {
       var isDef = file.default_mode === m.id;
       var out = t('modes.output.' + m.output) + (m.save_target ? ' → ' + targetName(m.save_target) : '');
@@ -133,7 +133,7 @@
     }
     function showListDeck(focusId, noFocus) {
       var modesOn = Features.isEnabled('modes');
-      var heading = h('h1', { class: 'screen-title' + (modesOn ? ' visually-hidden' : ''), id: 'modes-h', tabindex: '-1', text: t('modes.title') });   // przy wlaczonych trybach tytulem sa zakladki
+      var heading = h('h1', { class: 'screen-title' + (modesOn ? ' visually-hidden' : ''), id: 'modes-h', tabindex: '-1', text: t('modes.title') });   // with modes enabled the tabs serve as the title
       var sum = h('p', { class: 'visually-hidden', id: 'gate-modes-d', text: t('feat.modes.summary') });
       var sw = UI.switchEl(modesOn, t('modes.toggle'), function (v) { Features.setEnabled('modes', v); showList('gate-modes'); });
       sw.id = 'gate-modes'; sw.setAttribute('aria-describedby', 'gate-modes-d');
@@ -154,7 +154,7 @@
       f.focus();
     }
 
-    // ---------- wspolna powloka edytora ----------
+    // ---------- shared editor shell ----------
     function shell(title, rows, actions, back, cls) {
       var formErr = h('p', { class: 'form-error', role: 'alert', hidden: true });
       var node = h('div', { class: 'screen-body' + (cls ? ' ' + cls : '') },
@@ -163,7 +163,7 @@
       node.addEventListener('keydown', function (e) { if (e.key === 'Escape' && !e.defaultPrevented && e.target.tagName !== 'SELECT') { e.preventDefault(); back(); } });
       return { node: node, formError: function (m) { formErr.hidden = !m; formErr.textContent = m || ''; } };
     }
-    // przypisuje bledy (lokalne albo z backendu) do wierszy po nazwie pola; reszta -> komunikat nad formularzem
+    // assigns errors (local or from the backend) to rows by field name; the rest -> a message above the form
     function applyErrors(rows, errs, sh) {
       Object.keys(rows).forEach(function (k) { rows[k].setError(null); });
       var rest = [];
@@ -181,9 +181,9 @@
       return btn;
     }
 
-    // ---------- edytor trybu ----------
-    // Deck (TASK-66.4): dwie kolumny bez przewijania. Lewa: nazwa, wyjscie, cel zapisu, jezyk. Prawa: ikona (tylko 10 gotowych), przelacznik LLM,
-    // prompt, "Ustaw jako domyslny" i kolejnosc (te dwie akcje dzialaja od razu, nie czekaja na Zapisz); identyfikator drobnym drukiem.
+    // ---------- mode editor ----------
+    // Deck (TASK-66.4): two columns without scrolling. Left: name, output, save target, language. Right: icon (only 10 ready-made ones), LLM switch,
+    // prompt, "Set as default" and ordering (these two actions work immediately, they do not wait for Save); the identifier in small print.
     function editMode(orig, back, draftIn) {
       var isNew = !orig, d = draftIn || (orig ? clone(orig) : { id: '', name: '', icon: '🎙️', output: 'paste', enhance: true });
       var rows = {}, idTouched = !isNew || !!d.id;
@@ -254,14 +254,14 @@
           file = r.file; UI.toast(t('modes.saved')); back('edit-' + p.id);
         });
       }
-      var backTo = deck && !isNew ? 'edit-' + orig.id : undefined;   // Deck: powrot z fokusem na kaflu tego trybu
+      var backTo = deck && !isNew ? 'edit-' + orig.id : undefined;   // Deck: return with focus on this mode's tile
       var actions = [UI.button(t('modes.save'), { kind: 'primary', icon: 'check', onclick: save }), UI.button(t('modes.cancel'), { onclick: function () { back(backTo); } })];
       if (!isNew) actions.push(confirmDelete(t('modes.delete'), function () {
         Bridge.removeMode(orig.id).then(function (r) { if (!r.ok) return applyErrors(rows, r.errors.length ? r.errors : [{ field: '', message: r.message }], sh); file = r.file; UI.toast(t('modes.deleted')); back(); });
       }));
       var list = [rows.name, rows.id, rows.icon, rows.output, rows.save_target, rows.enhance, rows.llm_prompt, rows.language];
       if (deck) {
-        // akcje na zywo (tylko istniejacy tryb): domyslny i kolejnosc
+        // live actions (existing mode only): default and ordering
         var extra = null;
         if (!isNew) {
           var defSlot = h('div', { class: 'def-slot' });
@@ -299,7 +299,7 @@
       root.appendChild(F.languageList());
     }
 
-    // ---------- edytor celu zapisu ----------
+    // ---------- save target editor ----------
     function editTarget(orig, back, forceType, onSaved) {
       var isNew = !orig, d = orig ? clone(orig) : { id: '', name: '', icon: '📄', type: forceType || 'file', directory: '~/', filename_template: '{date}-{slug}', format: 'markdown', append: false, command: '', template: 'https://' };
       var rows = {}, idTouched = !isNew;
@@ -362,7 +362,7 @@
           file = r.file; UI.toast(t('modes.targets.saved')); if (onSaved) onSaved(p.id); back('edit-t-' + p.id);
         });
       }
-      var backTo = deck && !isNew ? 'edit-t-' + orig.id : undefined;   // Deck: powrot z fokusem na wierszu tego celu
+      var backTo = deck && !isNew ? 'edit-t-' + orig.id : undefined;   // Deck: return with focus on this target's row
       var actions = [UI.button(t('modes.save'), { kind: 'primary', icon: 'check', onclick: save }), UI.button(t('modes.cancel'), { onclick: function () { back(backTo); } })];
       if (!isNew) actions.push(confirmDelete(t('modes.targets.delete'), function () {
         Bridge.removeTarget(orig.id).then(function (r) { if (!r.ok) return sh.formError(r.message); file = r.file; UI.toast(t('modes.targets.deleted')); back(); });
@@ -371,7 +371,7 @@
       show(sh.node, name);
     }
 
-    // Ostrzezenie: back() wolane bez argumentu przez edytory ma dzialac jak powrot do listy
+    // Warning: back() called without an argument by the editors must behave like returning to the list
     root.append(h('p', { class: 'muted empty', role: 'status', text: t('modes.loading') }));
     reload().then(function () { showList(undefined, true); });
     root.editMode = editMode;

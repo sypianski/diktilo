@@ -1,13 +1,13 @@
-//! Sonda pada (TASK-49): wypisuje wykryte pady (DualSense evdev, kontroler Decka hidraw),
-//! zestawy przycisków z `przyciski.json`, a potem każde wciśnięcie: nazwę przycisku,
-//! wszystkie trzymane przyciski, klasę okna z fokusem i czy kombinacja się domknęła
-//! (START/STOP przy przytrzymaniu, PRZEŁĄCZ dla kombinacji w trybie przełącznika — jak w demonie).
+//! Gamepad probe (TASK-49): prints the detected pads (DualSense evdev, the Deck's hidraw controller),
+//! the button sets from `przyciski.json`, and then every press: the button name,
+//! all held buttons, the class of the focused window and whether the combo closed
+//! (START/STOP on hold, PRZEŁĄCZ (toggle) for a combo in toggle mode — as in the daemon).
 //!
 //! ```bash
 //! cargo run -p diktilo-core --example pad_probe                    # ~/.config/diktilo/przyciski.json
 //! cargo run -p diktilo-core --example pad_probe -- --buttons /tmp/p.json
 //! ```
-//! Ctrl+C kończy. Niczego nie blokuje (bez EVIOCGRAB) — może działać obok starej usługi.
+//! Ctrl+C quits. It blocks nothing (no EVIOCGRAB) — it can run alongside the old service.
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -94,7 +94,7 @@ fn main() -> anyhow::Result<()> {
     drop(tx);
     println!("wciskaj przyciski (Ctrl+C kończy)…");
 
-    // jak w demonie: przytrzymanie dla trybu „trzymaj”, przełącznik (TASK-88) dla trybu „przelacznik”
+        // as in the daemon: hold for the "trzymaj" (hold) mode, toggle (TASK-88) for the "przelacznik" (toggle) mode
     let mut matcher = PadMatcher::new(map, HotkeyMode::PushToTalk).with_hold(true);
     for p in rx {
         let mut class = None;
@@ -105,7 +105,7 @@ fn main() -> anyhow::Result<()> {
             } else if events.contains(&HotkeyEvent::Tap) {
                 println!("{}: {} puszczone → STUKNIĘCIE, PRZEŁĄCZ (start/stop)", p.device.display(), btn_name(p.code).unwrap_or("?"));
             }
-            continue; // poza tym sonda pokazuje tylko wciśnięcia i stuknięcia
+            continue; // otherwise the probe shows only presses and taps
         }
         let events = matcher.on_press_from(p.kind, p.code, &p.down, p.at, || {
             class = focus::focused_class(focus::focused_display().as_deref());

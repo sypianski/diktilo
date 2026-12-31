@@ -1,5 +1,5 @@
-//! TASK-55: komendy okna bez okna — dyspozytor `GuiCore::dispatch` na prawdziwym `Core`
-//! w katalogu tymczasowym. Kształty odpowiedzi = to, co czyta `ui/js/bridge.js` i ekrany.
+//! TASK-55: window commands without a window — the dispatcher `GuiCore::dispatch` on a real `Core`
+//! in a temporary directory. Response shapes = what `ui/js/bridge.js` and the screens read.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -41,7 +41,7 @@ fn invalid_fields(e: CommandError) -> Vec<String> {
     }
 }
 
-/// Symulacja `Bridge.setConfig(patch)`: get_config → scalenie → set_config {config}.
+/// Simulates `Bridge.setConfig(patch)`: get_config → merge → set_config {config}.
 async fn bridge_set_config(g: &GuiCore, patch: Value) -> Result<Value, CommandError> {
     let mut cfg = g.dispatch("get_config", Value::Null).await?;
     for (k, v) in patch.as_object().unwrap() {
@@ -64,9 +64,9 @@ async fn get_config_masks_keys_and_adds_ui_extras() {
     assert!(!text.contains("sk-or-tajny") && !text.contains("sp-tajny"));
 }
 
-/// TASK-65.2 AC3 (strona okna): wpis dopisany do magazynu przez INNY proces (usługa
-/// `diktilo run`, osobna instancja `HistoryStore`) jest widoczny w `history_list` /
-/// `history_count` okna od razu, bez restartu `GuiCore`.
+/// TASK-65.2 AC3 (the window side): an entry appended to the store by ANOTHER process (the
+/// `diktilo run` service, a separate `HistoryStore` instance) is visible in the window's `history_list` /
+/// `history_count` right away, without restarting `GuiCore`.
 #[tokio::test]
 async fn window_sees_history_appended_by_the_service_without_restart() {
     use diktilo_core::history::HistoryStore;
@@ -99,7 +99,7 @@ async fn window_sees_history_appended_by_the_service_without_restart() {
     assert_eq!(page["items"][0]["final_text"], "wynik z usługi 2");
 }
 
-/// TASK-65.3 AC1/AC2: `hotkey_label` + `hotkey_kind` w `get_config` wynikają z backendu.
+/// TASK-65.3 AC1/AC2: `hotkey_label` + `hotkey_kind` in `get_config` result from the backend.
 #[tokio::test]
 async fn get_config_hotkey_label_follows_backend() {
     use diktilo_core::hotkey::BackendPreference;
@@ -120,12 +120,12 @@ async fn get_config_hotkey_label_follows_backend() {
 
     let v = g.dispatch("get_config", json!({})).await.unwrap();
     assert_eq!(v["hotkey_kind"], "pad");
-    // herdr-app: od 0.2.48 bez wbudowanego L2, więc w etykiecie tylko wpis z pliku (Konsole)
+        // herdr-app: since 0.2.48 without a built-in L2, so the label has only the entry from the file (Konsole)
     assert_eq!(v["hotkey_label"], "View + Menu na padzie, w Konsole: L2");
-    // z pliku przycisków wychodzi tylko wyliczona etykieta, nie jego treść
+        // only the computed label comes out of the buttons file, not its contents
     let text = v.to_string();
     assert!(!text.contains("luajit") && !text.contains("BTN_"), "{text}");
-    // pola dodatkowe nie psują zapisu ustawień
+        // extra fields do not spoil saving the settings
     assert_eq!(
         bridge_set_config(&g, json!({ "language": "eo" }))
             .await
@@ -179,10 +179,10 @@ async fn set_config_rejects_masked_key_moved_to_new_endpoint() {
     .await
     .unwrap_err();
     assert!(invalid_fields(e).contains(&"llm_api_key".to_string()));
-    // nic nie zapisano
+    // nothing was saved
     let disk = Config::load_from(&dir.join("config.toml")).unwrap();
     assert_eq!(disk.llm_endpoint, "https://openrouter.ai/api/v1");
-    // nowy adres z NOWYM kluczem — OK
+    // a new address with a NEW key — OK
     bridge_set_config(
         &g,
         json!({ "llm_endpoint": "https://inny.example/v1", "llm_api_key": "sk-nowy" }),
@@ -200,12 +200,12 @@ async fn set_config_validation_errors_are_field_errors() {
         .await
         .unwrap_err();
     assert!(invalid_fields(e).contains(&"llm_endpoint".to_string()));
-    // zły typ pola → Invalid na `config`, nie panika
+        // wrong field type → Invalid on `config`, not a panic
     let e = bridge_set_config(&g, json!({ "hotkey_debounce_ms": "dużo" }))
         .await
         .unwrap_err();
     assert_eq!(invalid_fields(e), vec!["config".to_string()]);
-    // brak argumentu `config`
+    // missing argument `config`
     let e = g.dispatch("set_config", json!({})).await.unwrap_err();
     assert_eq!(invalid_fields(e), vec!["args".to_string()]);
 }
@@ -257,7 +257,7 @@ async fn modes_crud_returns_modes_file() {
         .unwrap();
     assert_eq!(f["default_mode"], "notatka");
 
-    // cel używany przez tryb — błąd pola, nie usunięcie
+        // a target used by a mode — a field error, not removal
     let e = g
         .dispatch("remove_target", json!({ "id": "notatki-cel" }))
         .await
@@ -289,7 +289,7 @@ async fn modes_crud_returns_modes_file() {
 #[tokio::test]
 async fn targets_are_validated_by_core() {
     let (g, _dir) = gui("tgtinv");
-    // katalog z `..` i w katalogu starej usługi — odrzucone przez walidację rdzenia
+        // a directory with `..` and in the old service's directory — rejected by the core's validation
     for dir in ["~/../etc", "~/.local/state/diktilo/x", "wzgledny"] {
         let t = json!({ "id": "zly", "name": "Zły", "icon": "", "type": "file",
             "directory": dir, "filename_template": "{date}", "format": "markdown", "append": false });
@@ -304,7 +304,7 @@ async fn targets_are_validated_by_core() {
         g.dispatch("add_target", json!({ "target": t })).await,
         Err(CommandError::Invalid(_))
     ));
-    // nieznany rodzaj celu — błąd argumentów
+        // unknown target kind — an argument error
     let t = json!({ "id": "x", "name": "X", "icon": "", "type": "shell", "command": "rm -rf ~" });
     assert!(matches!(
         g.dispatch("add_target", json!({ "target": t })).await,
@@ -351,10 +351,10 @@ async fn history_commands_page_search_count_delete() {
     ] {
         assert!(items[0].get(k).is_some(), "brak pola {k}");
     }
-    // bez argumentów: domyślna strona
+        // no arguments: the default page
     let p = g.dispatch("history_list", Value::Null).await.unwrap();
     assert_eq!(p["items"].as_array().unwrap().len(), 5);
-    // szukanie bez diakrytyków
+        // search without diacritics
     let p = g
         .dispatch(
             "history_search",
@@ -382,7 +382,7 @@ async fn history_commands_page_search_count_delete() {
         serde_json::to_value(&e).unwrap()["kind"],
         json!("not_found")
     );
-    // ogromny limit jest przycinany
+    // a huge limit gets clamped
     let p = g
         .dispatch(
             "history_list",
@@ -398,7 +398,7 @@ async fn recording_commands_without_daemon_are_not_running() {
     let (g, _dir) = gui("rec");
     for cmd in ["start_recording", "stop_recording", "cancel_recording"] {
         let e = g.dispatch(cmd, Value::Null).await.unwrap_err();
-        // kształt, który mapuje bridge.js (toResult): {kind:'not_running'}
+                // the shape that bridge.js maps (toResult): {kind:'not_running'}
         assert_eq!(
             serde_json::to_value(&e).unwrap(),
             json!({ "kind": "not_running" })
@@ -443,7 +443,7 @@ async fn command_error_shapes_match_bridge() {
 
 #[tokio::test]
 async fn every_command_name_is_dispatched() {
-    // każda nazwa z COMMANDS jest obsłużona (nie wpada w „nieznana komenda”)
+        // every name from COMMANDS is handled (does not fall into "nieznana komenda" (unknown command))
     let (g, _dir) = gui("all");
     for cmd in COMMANDS {
         if let Err(CommandError::Failed(m)) = g.dispatch(cmd, json!({})).await {

@@ -1,19 +1,19 @@
-//! Kanał HTTPS fidbeku (TASK-86.6; decyzja PC-013 w repo yt): prośby `fidbek*` jednym wywołaniem po tailnecie,
-//! pliki w Syncthingu zostają zapasem.
+//! HTTPS feedback channel (TASK-86.6; decision PC-013 in the yt repo): `fidbek*` requests in a single call over the tailnet,
+//! the files in Syncthing stay as a fallback.
 //!
-//! Kolejność w kliencie ([`try_deliver`]): `POST <fidbek_http_url>` z tokenem Decka (`X-Auth-Token`, osobny od innych
-//! usług; zakres na serwerze to tylko `fidbek*`) z krótkim limitem czasu → przy jakimkolwiek błędzie (brak sieci,
-//! 401/403/413/429/5xx, nieczytelna odpowiedź) wywołujący zapisuje tę samą prośbę o tym samym `id` do
-//! `<root>/.spektilo/petoj/` jak dotąd. Serwer składa obie drogi przez `prosby.przyjmij()` (dziennik po `id`), więc
-//! nawet gdy HTTP się powiodło, a klient o tym nie wie (przerwany odczyt odpowiedzi), tiket powstaje raz.
+//! Order in the client ([`try_deliver`]): `POST <fidbek_http_url>` with the Deck token (`X-Auth-Token`, separate from other
+//! services; the server scope is only `fidbek*`) with a short timeout → on any error (no network,
+//! 401/403/413/429/5xx, unreadable response) the caller writes the same request with the same `id` to
+//! `<root>/.spektilo/petoj/` as before. The server merges both paths through `prosby.przyjmij()` (a journal keyed by `id`), so
+//! even when HTTP succeeded and the client does not know it (an interrupted response read), the ticket is created once.
 //!
-//! Odpowiedź serwera ląduje w **lustrze** poza Syncthingiem (`<katalog stanu>/fidbek-http/<id>.json`, ten sam kształt co
-//! `respondoj/<id>.json`). Gdyby klient zapisywał ją do `respondoj/`, ten sam plik pisałby też serwer i Syncthing
-//! robiłby pliki konfliktów. [`pick_reply_path`] (używany przez `fidbek::reply_path`) wskazuje lustro, więc cały kod
-//! czytający odpowiedzi działa bez zmian. Gdy serwer jeszcze pracuje (`przyjeta`), wątek w tle odpytuje
-//! `GET ?id=<id>` co sekundę i uaktualnia lustro, aż do `gotowe`/`blad` (albo [`POLL_LIMIT`]).
+//! The server response lands in a **mirror** outside Syncthing (`<state dir>/fidbek-http/<id>.json`, the same shape as
+//! `respondoj/<id>.json`). If the client wrote it to `respondoj/`, the server would write the same file too and Syncthing
+//! would make conflict files. [`pick_reply_path`] (used by `fidbek::reply_path`) points to the mirror, so all the code
+//! reading responses works unchanged. While the server is still working (`przyjeta`, i.e. "accepted"), a background thread polls
+//! `GET ?id=<id>` every second and updates the mirror, until `gotowe`/`blad` ("ready"/"error") (or [`POLL_LIMIT`]).
 //!
-//! Token nigdy nie trafia do logów ani do adresu (tylko nagłówek, oznaczony jako wrażliwy).
+//! The token never reaches logs or the address (only a header, marked as sensitive).
 
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -24,34 +24,34 @@ use serde_json::Value;
 
 use crate::config::Config;
 
-/// Łączny limit czasu `POST` (sieć + obsługa; `fidbek` odpowiada od razu „przyjeta”, bo model liczy w tle).
+/// Total `POST` timeout (network + handling; `fidbek` answers immediately with "przyjeta" (accepted), because the model computes in the background).
 pub const POST_TIMEOUT: Duration = Duration::from_secs(6);
-/// Limit samego nawiązania połączenia — przy braku sieci szybko spadamy na pliki.
+/// Timeout for establishing the connection alone — with no network we quickly fall back to files.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
-/// Limit pojedynczego `GET ?id=` w odpytywaniu.
+/// Timeout of a single `GET ?id=` while polling.
 pub const GET_TIMEOUT: Duration = Duration::from_secs(5);
-/// Jak często odpytywać o odpowiedź (limit serwera to 120 GET/min).
+/// How often to poll for the response (the server limit is 120 GET/min).
 pub const POLL_EVERY: Duration = Duration::from_secs(1);
-/// Jak długo odpytywać, zanim wątek się podda (potem odpowiedź i tak przyjdzie plikiem przez Syncthing).
+/// How long to poll before the thread gives up (the response will arrive anyway as a file through Syncthing).
 pub const POLL_LIMIT: Duration = Duration::from_secs(150);
-/// Lustra starsze niż to są sprzątane przy zapisie.
+/// Mirrors older than this are cleaned up on write.
 const MIRROR_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
-/// Tyle odpowiedzi serwera czytamy najwyżej (zwykła odpowiedź ma kilka KB).
+/// We read at most this much of a server response (a normal response is a few KB).
 const MAX_REPLY_BYTES: u64 = 512 * 1024;
 const TOKEN_MIN_LEN: usize = 24;
 
-/// Wynik próby dostarczenia prośby kanałem HTTP.
+/// Result of an attempt to deliver a request over the HTTP channel.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
-    /// Serwer przyjął prośbę; odpowiedź jest w lustrze, a wątek w tle ją uaktualnia.
+    /// The server accepted the request; the response is in the mirror, and a background thread updates it.
     Sent,
-    /// Kanał nie skonfigurowany (brak `fidbek_http_url`/`fidbek_token_file`) — wysyłka plikiem, bez ostrzeżeń.
+    /// Channel not configured (no `fidbek_http_url`/`fidbek_token_file`) — sending by file, without warnings.
     Disabled,
-    /// Kanał skonfigurowany, ale się nie udał — wysyłka plikiem; powód bez tokenu.
+    /// Channel configured but it failed — sending by file; the reason without the token.
     Failed(String),
 }
 
-/// Adres i token kanału HTTPS.
+/// Address and token of the HTTPS channel.
 #[derive(Clone)]
 pub struct Channel {
     pub url: String,
@@ -69,7 +69,7 @@ impl Channel {
         Self { url: url.into(), token: token.into() }
     }
 
-    /// Kanał z configu: wymaga obu pól; błąd tokenu (zły plik) to `Err` z powodem do logu, brak pól to `Ok(None)`.
+    /// Channel from the config: requires both fields; a token error (bad file) is an `Err` with a reason for the log, missing fields give `Ok(None)`.
     pub fn from_config(cfg: &Config) -> Result<Option<Self>, String> {
         let url = cfg.fidbek_http_url.as_deref().map(str::trim).filter(|u| !u.is_empty());
         let Some(path) = cfg.fidbek_token_path() else {
@@ -83,7 +83,7 @@ impl Channel {
     }
 }
 
-/// Czyta token z pliku: zwykły plik (bez dowiązania), bez uprawnień grupy/innych, ≥ 24 znaki, bez białych znaków w środku.
+/// Reads the token from a file: a regular file (no symlink), without group/other permissions, ≥ 24 characters, no whitespace inside.
 pub fn read_token(path: &Path) -> Result<String, String> {
     use std::os::unix::fs::PermissionsExt;
     let meta = std::fs::symlink_metadata(path).map_err(|e| format!("plik tokenu {}: {}", path.display(), e.kind()))?;
@@ -101,16 +101,16 @@ pub fn read_token(path: &Path) -> Result<String, String> {
     Ok(token.to_owned())
 }
 
-// ── lustro odpowiedzi ──────────────────────────────────────────────────────────
+// ── response mirror ──────────────────────────────────────────────────────────
 
 #[cfg(test)]
 thread_local! {
-    /// Testy: kanał i lustro podstawiane per wątek (nie dotykają configu ani katalogu stanu użytkownika).
+    /// Tests: the channel and mirror are injected per thread (they do not touch the user's config or state directory).
     static TEST_CHANNEL: std::cell::RefCell<Option<Channel>> = const { std::cell::RefCell::new(None) };
     static TEST_MIRROR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
 }
 
-/// Katalog lustra poza Syncthingiem (`<katalog stanu>/fidbek-http`).
+/// Mirror directory outside Syncthing (`<state dir>/fidbek-http`).
 pub fn mirror_dir() -> Option<PathBuf> {
     #[cfg(test)]
     {
@@ -122,7 +122,7 @@ pub fn mirror_dir() -> Option<PathBuf> {
     }
 }
 
-/// Plik lustra dla `id` (`None` = brak katalogu stanu albo złe id).
+/// Mirror file for `id` (`None` = no state directory or a bad id).
 pub fn mirror_path(id: &str) -> Option<PathBuf> {
     mirror_path_in(mirror_dir()?.as_path(), id)
 }
@@ -131,7 +131,7 @@ fn mirror_path_in(dir: &Path, id: &str) -> Option<PathBuf> {
     crate::fidbek_okno::valid_id(id).then(|| dir.join(format!("{id}.json")))
 }
 
-/// Pliki lustra (najnowsze po nazwie na końcu) — dla list budowanych z odpowiedzi lokalnych.
+/// Mirror files (newest by name at the end) — for lists built from local responses.
 pub fn mirror_files() -> Vec<PathBuf> {
     let Some(dir) = mirror_dir() else { return Vec::new() };
     let mut v: Vec<PathBuf> = std::fs::read_dir(dir)
@@ -141,7 +141,7 @@ pub fn mirror_files() -> Vec<PathBuf> {
     v
 }
 
-/// Czy treść odpowiedzi jest ostateczna (`gotowe` / `blad`); nieczytelna = nie.
+/// Whether the response content is final (`gotowe` / `blad`); unreadable = no.
 pub fn is_final(text: &str) -> bool {
     serde_json::from_str::<Value>(text)
         .ok()
@@ -154,8 +154,8 @@ fn is_final_file(path: &Path) -> bool {
         && std::fs::read_to_string(path).is_ok_and(|t| is_final(&t))
 }
 
-/// Którą odpowiedź czytać: lustro HTTP (jeśli jest), chyba że to wciąż „w toku”, a plik z Syncthinga jest już ostateczny
-/// (wątek odpytywania umarł razem z procesem, a serwer dokończył i zapisał plik).
+/// Which response to read: the HTTP mirror (if present), unless it is still "in progress" and the Syncthing file is already final
+/// (the polling thread died with the process, and the server finished and wrote the file).
 pub fn pick_reply_path(id: &str, synced: PathBuf) -> PathBuf {
     match mirror_dir().and_then(|d| mirror_path_in(&d, id)) {
         Some(m) if m.is_file() => {
@@ -189,7 +189,7 @@ fn write_mirror(dir: &Path, id: &str, text: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Usuwa lustra starsze niż [`MIRROR_MAX_AGE`] (best effort).
+/// Removes mirrors older than [`MIRROR_MAX_AGE`] (best effort).
 fn prune(dir: &Path) {
     let Ok(rd) = std::fs::read_dir(dir) else { return };
     let now = SystemTime::now();
@@ -208,8 +208,8 @@ fn prune(dir: &Path) {
 
 // ── HTTP ───────────────────────────────────────────────────────────────────────
 
-/// Wykonuje future na własnym wątku z własnym, jednowątkowym środowiskiem tokio — działa z dowolnego kontekstu
-/// (zwykły wątek demona, wątek polecenia Tauri, test), także z wnętrza innego środowiska async.
+/// Runs a future on its own thread with its own single-threaded tokio runtime — works from any context
+/// (a plain daemon thread, a Tauri command thread, a test), also from inside another async runtime.
 fn block_on<T: Send + 'static>(fut: impl Future<Output = T> + Send + 'static) -> Result<T, String> {
     std::thread::Builder::new()
         .name("fidbek-http".into())
@@ -234,12 +234,12 @@ fn client(token: &str, timeout: Duration) -> Result<reqwest::Client, String> {
         .default_headers(headers)
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(timeout)
-        .redirect(reqwest::redirect::Policy::none()) // token nie idzie za przekierowaniem na inny adres
+        .redirect(reqwest::redirect::Policy::none()) // the token does not follow a redirect to another address
         .build()
         .map_err(|e| format!("klient HTTP: {}", e.without_url()))
 }
 
-/// Odpowiedź serwera: kod i treść (≤ [`MAX_REPLY_BYTES`]).
+/// Server response: code and body (≤ [`MAX_REPLY_BYTES`]).
 async fn finish(resp: reqwest::Response) -> Result<(u16, String), String> {
     let code = resp.status().as_u16();
     if resp.content_length().is_some_and(|n| n > MAX_REPLY_BYTES) {
@@ -267,7 +267,7 @@ async fn http_get(client: &reqwest::Client, url: &str, id: &str) -> Result<(u16,
     finish(resp).await
 }
 
-/// Odpowiedź ma stan znany klientowi (`przyjeta`/`w_toku`/`gotowe`/`blad`) — inaczej to nie rekord prośby.
+/// The response has a state known to the client (`przyjeta`/`w_toku`/`gotowe`/`blad`) — otherwise it is not a request record.
 fn is_reply(text: &str) -> bool {
     serde_json::from_str::<Value>(text)
         .ok()
@@ -275,8 +275,8 @@ fn is_reply(text: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Wątek w tle: uaktualnia lustro odpowiedzi na `id`, aż będzie ostateczna (`gotowe`/`blad`), do [`POLL_LIMIT`].
-/// Kończy od razu po `401`/`403` (zły token — odpowiedź przyjdzie plikiem), błędy sieci pomija i próbuje dalej.
+/// Background thread: updates the response mirror for `id` until it is final (`gotowe`/`blad`), up to [`POLL_LIMIT`].
+/// Finishes immediately on `401`/`403` (bad token — the response will arrive as a file), skips network errors and keeps trying.
 fn spawn_poller(ch: Channel, dir: PathBuf, id: String) {
     let _ = std::thread::Builder::new().name("fidbek-http-poll".into()).spawn(move || {
         let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
@@ -306,8 +306,8 @@ fn spawn_poller(ch: Channel, dir: PathBuf, id: String) {
     });
 }
 
-/// Próbuje dostarczyć prośbę `body` (o `id`) kanałem HTTPS. Kanał i lustro wynikają z configu i katalogu stanu.
-/// `Sent` = serwer przyjął; `Disabled`/`Failed` = wywołujący zapisuje plik do `petoj/`.
+/// Tries to deliver the request `body` (with `id`) over the HTTPS channel. The channel and mirror come from the config and state directory.
+/// `Sent` = the server accepted; `Disabled`/`Failed` = the caller writes a file to `petoj/`.
 pub fn try_deliver(id: &str, body: &Value) -> Outcome {
     let ch = match channel() {
         Ok(Some(c)) => c,
@@ -320,7 +320,7 @@ pub fn try_deliver(id: &str, body: &Value) -> Outcome {
     deliver_via(&ch, &dir, id, body)
 }
 
-/// Jak [`try_deliver`] dla jawnego kanału i katalogu lustra (testowalne bez configu).
+/// Like [`try_deliver`] for an explicit channel and mirror directory (testable without a config).
 pub fn deliver_via(ch: &Channel, dir: &Path, id: &str, body: &Value) -> Outcome {
     if !crate::fidbek_okno::valid_id(id) {
         return Outcome::Failed("złe id prośby".into());
@@ -346,7 +346,7 @@ pub fn deliver_via(ch: &Channel, dir: &Path, id: &str, body: &Value) -> Outcome 
     Outcome::Sent
 }
 
-/// Kanał z configu (`Ok(None)` = wyłączony; `Err` = skonfigurowany, ale token nieczytelny).
+/// Channel from the config (`Ok(None)` = disabled; `Err` = configured but the token is unreadable).
 fn channel() -> Result<Option<Channel>, String> {
     #[cfg(test)]
     {
@@ -356,7 +356,7 @@ fn channel() -> Result<Option<Channel>, String> {
     {
         match Config::load() {
             Ok(cfg) => Channel::from_config(&cfg),
-            Err(_) => Ok(None), // zepsuty config zgłaszają inne ścieżki; fidbek dalej działa plikiem
+            Err(_) => Ok(None), // a broken config is reported by other paths; feedback keeps working by file
         }
     }
 }
@@ -380,8 +380,8 @@ mod tests {
 
     type Seen = Arc<Mutex<Vec<(String, String, Option<String>, String)>>>;
 
-    /// Mały serwer HTTP: `POST` → `przyjeta`, każdy `GET` → `gotowe` (albo `status` zamiast tego); zapisuje
-    /// (metoda, ścieżka, nagłówek tokenu, treść).
+    /// Small HTTP server: `POST` → `przyjeta`, every `GET` → `gotowe` (or `status` instead); records
+    /// (method, path, token header, body).
     fn mock(post_status: u16, get_final: bool) -> (String, Seen) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/api/prosba", listener.local_addr().unwrap());
@@ -446,7 +446,7 @@ mod tests {
         assert_eq!(out, Outcome::Sent);
         let m = mirror_path_in(&dir, "1-deck-aa").unwrap();
         assert!(m.is_file(), "lustro zapisane po POST");
-        // poller doprowadza do stanu ostatecznego
+        // the poller drives it to the final state
         let t0 = std::time::Instant::now();
         while !is_final_file(&m) && t0.elapsed() < Duration::from_secs(10) {
             std::thread::sleep(Duration::from_millis(100));
@@ -484,7 +484,7 @@ mod tests {
         let dead = {
             let l = TcpListener::bind("127.0.0.1:0").unwrap();
             format!("http://{}/api/prosba", l.local_addr().unwrap())
-        }; // port zwolniony: nikt nie słucha
+        }; // port released: nobody is listening
         let out = deliver_via(&Channel::new(dead, TOKEN), &tmp("dead"), "1-deck-aa", &json!({"typ": "fidbek"}));
         assert!(matches!(out, Outcome::Failed(_)), "{out:?}");
     }
@@ -501,15 +501,15 @@ mod tests {
         let dir = tmp("pick");
         TEST_MIRROR.with(|m| *m.borrow_mut() = Some(dir.join("mirror")));
         let synced = dir.join("synced.json");
-        // brak lustra → plik z Syncthinga
+        // no mirror → the file from Syncthing
         assert_eq!(pick_reply_path("5-deck-aa", synced.clone()), synced);
         write_mirror(&dir.join("mirror"), "5-deck-aa", r#"{"stan":"przyjeta"}"#).unwrap();
-        // lustro w toku, pliku nie ma → lustro
+        // mirror in progress, no file → the mirror
         assert_eq!(pick_reply_path("5-deck-aa", synced.clone()), dir.join("mirror/5-deck-aa.json"));
-        // lustro w toku, a plik z serwera już ostateczny → plik
+        // mirror in progress, but the server file already final → the file
         std::fs::write(&synced, r#"{"stan":"gotowe"}"#).unwrap();
         assert_eq!(pick_reply_path("5-deck-aa", synced.clone()), synced);
-        // lustro ostateczne → lustro
+        // mirror final → the mirror
         write_mirror(&dir.join("mirror"), "5-deck-aa", r#"{"stan":"gotowe"}"#).unwrap();
         assert_eq!(pick_reply_path("5-deck-aa", synced.clone()), dir.join("mirror/5-deck-aa.json"));
         TEST_MIRROR.with(|m| *m.borrow_mut() = None);

@@ -1,27 +1,27 @@
-//! Fidbek głosowy na Decku (TASK-64) — port z `diktilo.py` (`~/aparati/steamdeck/diktilo-deck`,
-//! źródło: commit `d192637`).
+//! Voice feedback on the Deck (TASK-64) — a port of `diktilo.py` (`~/aparati/steamdeck/diktilo-deck`,
+//! source: commit `d192637`).
 //!
-//! Przytrzymanie kombinacji przycisków (Deck: L4+R4 wg PC-006, zwykły pad: L2+R2+View+Menu) przez [`HOLD`]:
-//! - pierwsze przytrzymanie robi zrzut ekranu (`gamescopectl screenshot`, PRZED sygnałem startu)
-//!   i zaczyna nagranie ([`ControlCommand::StartFile`] — tekst nie jest wklejany, tylko
-//!   odbierany ze zdarzenia [`Event::Result`]);
-//! - kolejne kończy nagranie, a wynik jedzie jako prośba `fidbek` do folderu Syncthinga
-//!   biblioteki wideo (`<root>/.spektilo/petoj/<id>.json` + `<root>/.spektilo/fidbek/<id>-zrzut.png`,
-//!   zapis przez `*.part`, więc Syncthing nie rozsyła połówek). Serwer zamienia ją w tiket w repo
-//!   aplikacji (`yt_smart/fidbek.py`).
-//! - w oknach z wpisu `klawisz` (mpv: Ludilo, Kinetoskopo) demon tylko wysyła skrót
-//!   (`xdotool key ctrl+alt+f`), bo fidbek robi tam moduł Lua z kontekstem ekranu; wyjątek to okno
-//!   o tytule z wpisu `tytul` (host biblioteki Spektilo) — tam nagrywa sam demon.
+//! Holding a button combination (Deck: L4+R4 per PC-006, regular gamepad: L2+R2+View+Menu) for [`HOLD`]:
+//! - the first hold takes a screenshot (`gamescopectl screenshot`, BEFORE the start signal)
+//!   and starts recording ([`ControlCommand::StartFile`] — the text is not pasted, it is
+//!   received from the [`Event::Result`] event);
+//! - the next one ends the recording, and the result travels as a `fidbek` request to the Syncthing folder
+//!   of the video library (`<root>/.spektilo/petoj/<id>.json` + `<root>/.spektilo/fidbek/<id>-zrzut.png`,
+//!   written via `*.part`, so Syncthing does not distribute half-files). The server turns it into a ticket in the app's
+//!   repo (`yt_smart/fidbek.py`).
+//! - in windows with a `klawisz` (key) entry (mpv: Ludilo, Kinetoskopo) the daemon only sends the shortcut
+//!   (`xdotool key ctrl+alt+f`), because feedback there is handled by a Lua module with screen context; the exception is a window
+//!   with a title from the `tytul` (title) entry (Spektilo library host) — there the daemon records itself.
 //!
-//! Architektura: [`spawn_pad_watch`] to osobny wątek z własnymi czytnikami pada (te same
-//! `detect`/`open_device`/`spawn_reader` co `hotkey::pad`, hidraw i evdev pozwalają na wielu
-//! czytelników, nie ma `EVIOCGRAB`), więc fidbek działa niezależnie od `hotkey_backend`, a
-//! `PadBackend` zostaje bez zmian. Wątek przekłada wciśnięcia na „trafienia” ([`HoldMachine`]),
-//! a zadanie tokio ([`spawn`]) prowadzi cykl nagrania ([`Flow`]) na strumieniu zdarzeń rdzenia.
+//! Architecture: [`spawn_pad_watch`] is a separate thread with its own gamepad readers (the same
+//! `detect`/`open_device`/`spawn_reader` as `hotkey::pad`; hidraw and evdev allow multiple
+//! readers, there is no `EVIOCGRAB`), so feedback works independently of `hotkey_backend`, and
+//! `PadBackend` stays unchanged. The thread turns presses into "hits" ([`HoldMachine`]),
+//! and a tokio task ([`spawn`]) drives the recording cycle ([`Flow`]) on the stream of core events.
 //!
-//! Przyciski, slugi aplikacji i skróty: sekcja `fidbek` w `przyciski.json` (ten sam plik co
-//! dyktowanie z pada), parsowana tu niezależnie od `ButtonMap`; brak sekcji = wbudowane wartości.
-//! Tekstu uwagi nie ma w logach.
+//! Buttons, application slugs and shortcuts: the `fidbek` section in `przyciski.json` (the same file as
+//! gamepad dictation), parsed here independently of `ButtonMap`; no section = built-in values.
+//! The note text is not in the logs.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -44,34 +44,34 @@ use crate::hotkey::pad::{self, btn_code, PadPress};
 use crate::overlay::model::{Note, NoteKind, ReviewItem, ReviewView};
 use crate::spawn_util::spawn_retry;
 
-/// Jak długo kombinacja musi być trzymana (dłużej niż atrapa 0,3 s w układach Steam Input, krócej
-/// niż zamykanie aplikacji).
+/// How long the combination must be held (longer than the 0.3 s dummy in the Steam Input layouts, shorter
+/// than closing an application).
 pub const HOLD: Duration = Duration::from_millis(500);
-/// Tryb przełącznika (`fidbek_przelacznik`): tyle trzeba trzymać kombinację, żeby otworzyć przegląd tiketów
-/// (krótsze wciśnięcie to „stuk”: start albo koniec nagrania uwagi).
+/// Toggle mode (`fidbek_przelacznik`): the combination must be held this long to open the ticket review
+/// (a shorter press is a "tap": start or end of recording a note).
 pub const HOLD_REVIEW: Duration = Duration::from_millis(700);
-/// Pasek postępu przytrzymania pojawia się dopiero po tylu ms, żeby zwykły stuk go nie błyskał.
+/// The hold progress bar appears only after this many ms, so an ordinary tap does not flash it.
 pub const PROGRESS_AFTER: Duration = Duration::from_millis(150);
-/// Trafienia bliżej siebie niż to są drganiem i są pomijane.
+/// Hits closer to each other than this are bounce and are skipped.
 pub const DEBOUNCE: Duration = Duration::from_millis(400);
-/// Po tylu sekundach bez `Recording` uznajemy, że start został odrzucony (pełna kolejka, błąd audio).
+/// After this many seconds without `Recording` we conclude the start was rejected (full queue, audio error).
 const STARTING_TIMEOUT: Duration = Duration::from_secs(5);
-/// Krótsza uwaga (po `trim`) to cisza albo przypadkowe przytrzymanie.
+/// A shorter note (after `trim`) is silence or an accidental hold.
 pub const MIN_TEXT_CHARS: usize = 3;
-/// Dłuższa uwaga jest ucinana (limit jak w `diktilo.py`).
+/// A longer note is truncated (limit as in `diktilo.py`).
 pub const MAX_TEXT_CHARS: usize = 4000;
-/// Pole `od` w prośbie.
+/// The `od` (from) field in the request.
 pub const DEVICE: &str = "deck";
-/// Slug aplikacji, gdy klasa okna nie jest na liście.
+/// Application slug when the window class is not on the list.
 pub const DEFAULT_SLUG: &str = "steamdeck";
 
-// ── przyciski.json: sekcja „fidbek” ──────────────────────────────────────────
+// ── przyciski.json: the „fidbek” section ──
 
-/// Rodzaj urządzenia (od PC-020 wspólny z dyktowaniem, [`pad::PadKind`]).
+/// Device kind (since PC-020 shared with dictation, [`pad::PadKind`]).
 pub use crate::hotkey::pad::PadKind;
 
-/// Kombinacja per rodzaj urządzenia (wbudowany Deck nadaje też `BTN_START`, a zwykłe pady nie mają
-/// tylnych łopatek, więc jeden zestaw dla wszystkich by nie wystarczył).
+/// Combination per device kind (the built-in Deck also emits `BTN_START`, and regular gamepads have no
+/// back paddles, so a single set for everyone would not suffice).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Combos {
     pub deck: BTreeSet<u16>,
@@ -79,7 +79,7 @@ pub struct Combos {
 }
 
 impl Combos {
-    /// Czytelna nazwa kombinacji Decka do komunikatów: `DECK_L4`+`DECK_R4` → „L4+R4”, `BTN_C`+`BTN_Z` → „C+Z”.
+    /// Readable name of the Deck combination for messages: `DECK_L4`+`DECK_R4` → „L4+R4”, `BTN_C`+`BTN_Z` → „C+Z”.
     pub fn deck_label(&self) -> String {
         let names: Vec<String> = self
             .deck
@@ -117,7 +117,7 @@ fn codes<S: AsRef<str>>(names: &[S]) -> BTreeSet<u16> {
     names.iter().filter_map(|n| btn_code(n.as_ref())).collect()
 }
 
-/// Lista nazw przycisków albo osobne listy dla Decka i zwykłych padów (format `diktilo.py`).
+/// A list of button names or separate lists for the Deck and regular gamepads (format of `diktilo.py`).
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
 enum Names {
@@ -138,6 +138,8 @@ struct ButtonsFile {
 #[derive(Debug, Default, Deserialize)]
 struct FidbekSection {
     domyslnie: Option<Names>,
+    /// Lista dodatkowych skrótów (każdy jak `domyslnie`); pusta lista wyłącza wbudowany L3 + R3.
+    dodatkowe: Option<Vec<Names>>,
     aplikacje: Option<HashMap<String, Names>>,
     klawisz: Option<HashMap<String, String>>,
     tytul: Option<HashMap<String, String>>,
@@ -145,7 +147,7 @@ struct FidbekSection {
     domyslny_slug: Option<String>,
 }
 
-/// Skrót dla `xdotool key`: tylko nazwy klawiszy i `+` (wartość z pliku trafia do argv).
+/// Shortcut for `xdotool key`: only key names and `+` (the value from the file goes to argv).
 pub fn is_safe_key_combo(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 64
@@ -153,18 +155,21 @@ pub fn is_safe_key_combo(s: &str) -> bool {
         && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'+')
 }
 
-/// Ustawienia fidbeku: przyciski, skróty dla okien mpv, mapa okno → slug aplikacji.
+/// Feedback settings: buttons, shortcuts for mpv windows, window → application slug map.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FidbekMap {
-    /// Kombinacja wszędzie, gdzie `apps` nie mówi inaczej.
+    /// Combination everywhere `apps` does not say otherwise.
     pub default: Combos,
-    /// Klasa okna (małymi literami) → kombinacja; pusta wyłącza fidbek w tej aplikacji.
+    /// Additional shortcuts next to the main one (same effect): they work wherever the main shortcut is not disabled.
+    /// Built in: L3 + R3 (both stick clicks) on the Deck and ordinary pads; the apps' Steam Input layouts mute them in the chord.
+    pub extra: Vec<Combos>,
+    /// Window class (lowercase) → combination; empty disables feedback in that application.
     pub apps: HashMap<String, Combos>,
-    /// Klasa okna → skrót wysyłany do niego zamiast nagrywania w demonie.
+    /// Window class → shortcut sent to it instead of recording in the daemon.
     pub keys: HashMap<String, String>,
-    /// Fragment tytułu okna (małymi literami) → slug; takie okno NIE dostaje skrótu.
+    /// Window title fragment (lowercase) → slug; such a window does NOT get the shortcut.
     pub titles: BTreeMap<String, String>,
-    /// Klasa okna (małymi literami) → slug aplikacji (repo z backlogiem).
+    /// Window class (lowercase) → application slug (a repo with a backlog).
     pub slugs: HashMap<String, String>,
     pub default_slug: String,
 }
@@ -174,19 +179,20 @@ fn pairs(list: &[(&str, &str)]) -> HashMap<String, String> {
 }
 
 impl Default for FidbekMap {
-    /// Wbudowane domyślne z `DEFAULT_BUTTONS["fidbek"]` w `diktilo.py`.
+    /// Built-in defaults from `DEFAULT_BUTTONS["fidbek"]` in `diktilo.py`.
     fn default() -> Self {
         Self {
-            // Deck: L4 + R4 (tylne górne łopatki; decyzja usera 2026-11-21, PC-006 w repo steamdeck, TASK-88). Pojedyncze
-            // L4/R4 przełączają aplikacje w saltilo-deck (po ≥ 120 ms przytrzymania); druga łopatka dociśnięta wcześniej
-            // = akord, saltilo nic nie robi, a fidbek odpala dopiero po HOLD (0,5 s) obu.
-            // Zwykłe pady: L2 + R2 + View + Menu (decyzja usera 2026-11-12; Y+Menu naraz nie da się wcisnąć jednym
-            // kciukiem; 8BitDo ustawia C + Z w `przyciski.json`). R2 trzymany pierwszy robi z tego skrót rozłączny
-            // z dyktowaniem (View+Menu): `ButtonMap::closes` nie domyka dyktowania przy trzymanym R2.
+            // Deck: L4 + R4 (the upper back paddles; the user's decision 2026-11-21, PC-006 in the steamdeck repo, TASK-88). A single
+            // L4/R4 switches applications in saltilo-deck (after ≥ 120 ms of holding); a second paddle pressed earlier
+            // = a chord, saltilo does nothing, and feedback fires only after HOLD (0.5 s) of both.
+            // Regular gamepads: L2 + R2 + View + Menu (the user's decision 2026-11-12; Y+Menu cannot be pressed together with one
+            // thumb; 8BitDo sets C + Z in `przyciski.json`). R2 held first makes this a shortcut disjoint
+            // from dictation (View+Menu): `ButtonMap::closes` does not close dictation while R2 is held.
             default: Combos {
                 deck: codes(&["DECK_L4", "DECK_R4"]),
                 pad: codes(&["BTN_TL2", "BTN_TR2", "BTN_SELECT", "BTN_START"]),
             },
+            extra: vec![Combos { deck: codes(&["BTN_THUMBL", "BTN_THUMBR"]), pad: codes(&["BTN_THUMBL", "BTN_THUMBR"]) }],
             apps: HashMap::new(),
             keys: pairs(&[("mpv", "ctrl+alt+f")]),
             titles: pairs(&[("spektilo", "spektilo"), ("kinetoskopo", "kinetoskopo")])
@@ -207,11 +213,11 @@ impl Default for FidbekMap {
 }
 
 impl FidbekMap {
-    /// Parsuje `przyciski.json` i nakłada sekcję `fidbek` na wbudowane (jak Python: `domyslnie` i
-    /// `domyslny_slug` zastępują, reszta dopisuje/nadpisuje wpisy). Nieznane nazwy przycisków są
-    /// pomijane; skrót z niedozwolonymi znakami też, a pusty skrót usuwa wpis okna.
+    /// Parses `przyciski.json` and overlays the `fidbek` section on the built-in one (like Python: `domyslnie` and
+    /// `domyslny_slug` replace, the rest adds/overwrites entries). Unknown button names are
+    /// skipped; so is a shortcut with disallowed characters, and an empty shortcut removes the window's entry.
     pub fn from_json(text: &str) -> Result<Self, String> {
-        // Bez `e.to_string()`: komunikat serde zawiera fragmenty wartości z pliku (jak w ButtonMap).
+        // Without `e.to_string()`: the serde message contains fragments of the file's value (as in ButtonMap).
         let file: ButtonsFile = serde_json::from_str(text).map_err(|e| {
             let kind = match e.classify() {
                 serde_json::error::Category::Io => "błąd odczytu",
@@ -227,6 +233,9 @@ impl FidbekMap {
         };
         if let Some(names) = &section.domyslnie {
             map.default = Combos::from_names(names);
+        }
+        if let Some(list) = &section.dodatkowe {
+            map.extra = list.iter().map(Combos::from_names).collect();
         }
         for (class, names) in section.aplikacje.unwrap_or_default() {
             map.apps.insert(class.to_lowercase(), Combos::from_names(&names));
@@ -253,8 +262,8 @@ impl FidbekMap {
         Ok(map)
     }
 
-    /// Wczytuje plik; brak pliku → wbudowane bez komunikatu, nieczytelny albo za duży →
-    /// wbudowane + ostrzeżenie (jak `ButtonMap::load`: tylko zwykły plik ≤ 1 MiB).
+    /// Loads the file; no file → built-ins without a message, unreadable or too large →
+    /// built-ins + a warning (like `ButtonMap::load`: only a regular file ≤ 1 MiB).
     pub fn load(path: &Path) -> Self {
         let text = match std::fs::metadata(path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Self::default(),
@@ -276,7 +285,7 @@ impl FidbekMap {
         })
     }
 
-    /// Kombinacja dla klasy okna i rodzaju urządzenia (pusta = fidbek wyłączony w tej aplikacji).
+    /// Combination for a window class and device kind (empty = feedback disabled in that application).
     pub fn combo_for(&self, class: Option<&str>, kind: PadKind) -> &BTreeSet<u16> {
         class
             .and_then(|c| self.apps.get(&c.to_lowercase()))
@@ -284,22 +293,35 @@ impl FidbekMap {
             .for_kind(kind)
     }
 
-    /// Wszystkie przyciski z jakiejkolwiek kombinacji — tylko ich wciśnięcie warto sprawdzać
-    /// (pytanie o fokus to podprocesy).
+    /// All feedback combinations for a window class and device kind: the main one, then the extra ones. An empty main one
+    /// (feedback disabled in that application) disables the extra ones too; empty extra ones are skipped.
+    pub fn combos_for(&self, class: Option<&str>, kind: PadKind) -> Vec<&BTreeSet<u16>> {
+        let main = self.combo_for(class, kind);
+        if main.is_empty() {
+            return Vec::new();
+        }
+        std::iter::once(main)
+            .chain(self.extra.iter().map(|c| c.for_kind(kind)).filter(|c| !c.is_empty()))
+            .collect()
+    }
+
+    /// All buttons from any combination — only their presses are worth checking
+    /// (the focus query means subprocesses).
     pub fn candidates(&self) -> BTreeSet<u16> {
         std::iter::once(&self.default)
             .chain(self.apps.values())
+            .chain(self.extra.iter())
             .flat_map(|c| c.deck.iter().chain(c.pad.iter()))
             .copied()
             .collect()
     }
 
-    /// Skrót, który demon wysyła do okna tej klasy zamiast nagrywać.
+    /// The shortcut the daemon sends to a window of this class instead of recording.
     pub fn key_for(&self, class: Option<&str>) -> Option<&str> {
         self.keys.get(&class?.to_lowercase()).map(String::as_str)
     }
 
-    /// Slug z wpisu `tytul`, gdy tytuł okna zawiera jego fragment.
+    /// Slug from a `tytul` entry when the window title contains its fragment.
     pub fn slug_from_title(&self, title: &str) -> Option<&str> {
         let low = title.to_lowercase();
         self.titles
@@ -308,7 +330,7 @@ impl FidbekMap {
             .map(|(_, slug)| slug.as_str())
     }
 
-    /// Slug aplikacji: z tytułu okna, potem z klasy, na końcu domyślny.
+    /// Application slug: from the window title, then from the class, finally the default.
     pub fn slug_for(&self, class: Option<&str>, title: &str) -> &str {
         self.slug_from_title(title)
             .or_else(|| class.and_then(|c| self.slugs.get(&c.to_lowercase())).map(String::as_str))
@@ -316,9 +338,9 @@ impl FidbekMap {
     }
 }
 
-// ── przytrzymanie ────────────────────────────────────────────────────────────
+// ── hold ──
 
-/// Co zrobić teraz: nic, czekać (najwyżej tyle), albo „trafienie” (zwracane raz).
+/// What to do now: nothing, wait (at most this long), or a "hit" (returned once).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Poll {
     Idle,
@@ -326,21 +348,21 @@ pub enum Poll {
     Fire,
 }
 
-/// Maszyna przytrzymania: uzbrojona kombinacja strzela raz, gdy wszystkie jej przyciski są trzymane
-/// przez `hold`; puszczenie któregokolwiek przed czasem rozbraja ją (to nie był fidbek).
+/// Hold machine: an armed combination fires once when all its buttons are held
+/// for `hold`; releasing any of them early disarms it (it was not feedback).
 #[derive(Debug)]
 pub struct HoldMachine {
     hold: Duration,
     armed: Option<(BTreeSet<u16>, Instant)>,
-    /// Kombinacja, która wystrzeliła i nadal jest trzymana (do zgłoszenia puszczenia).
+    /// The combination that fired and is still held (to report the release).
     fired: Option<BTreeSet<u16>>,
-    /// Chwila domknięcia uzbrojonej kombinacji (początek paska postępu).
+    /// The moment the armed combination closed (start of the progress bar).
     down_at: Option<Instant>,
-    /// Pasek postępu już zgłoszony dla tego wciśnięcia.
+    /// Progress bar already reported for this press.
     progress_sent: bool,
-    /// Kombinacja właśnie się domknęła (do odebrania przez [`HoldMachine::take_down`]).
+    /// The combination has just closed (to be picked up by [`HoldMachine::take_down`]).
     down_edge: bool,
-    /// Kombinację puszczono przed czasem (do odebrania przez [`HoldMachine::take_tap`]).
+    /// The combination was released early (to be picked up by [`HoldMachine::take_tap`]).
     tapped: bool,
 }
 
@@ -349,7 +371,7 @@ impl HoldMachine {
         Self { hold, armed: None, fired: None, down_at: None, progress_sent: false, down_edge: false, tapped: false }
     }
 
-    /// Kombinacja właśnie się domknęła. Już uzbrojona albo trzymana zostaje przy swoim.
+    /// The combination has just closed. One already armed or held stays as it is.
     pub fn press(&mut self, combo: BTreeSet<u16>, now: Instant) {
         if self.armed.is_none() && self.fired.is_none() {
             self.armed = Some((combo, now + self.hold));
@@ -359,17 +381,17 @@ impl HoldMachine {
         }
     }
 
-    /// `true` raz po domknięciu kombinacji (tryb przełącznika: natychmiastowy koniec trwającego nagrania).
+    /// `true` once after the combination closes (toggle mode: immediate end of an ongoing recording).
     pub fn take_down(&mut self) -> bool {
         std::mem::take(&mut self.down_edge)
     }
 
-    /// `true` raz po puszczeniu kombinacji przed upływem `hold` („stuk”).
+    /// `true` once after the combination is released before `hold` elapses (a "tap").
     pub fn take_tap(&mut self) -> bool {
         std::mem::take(&mut self.tapped)
     }
 
-    /// `true` raz na wciśnięcie, gdy minęło `after` od domknięcia, a `hold` jeszcze nie (pasek postępu).
+    /// `true` once per press, when `after` has elapsed since closing and `hold` has not yet (progress bar).
     pub fn take_progress(&mut self, now: Instant, after: Duration) -> bool {
         match (self.armed.as_ref(), self.down_at) {
             (Some(_), Some(t)) if !self.progress_sent && now.saturating_duration_since(t) >= after => {
@@ -380,7 +402,7 @@ impl HoldMachine {
         }
     }
 
-    /// Za ile pokazać pasek postępu (`None` = nie dotyczy: nic uzbrojone albo już pokazany).
+    /// In how long to show the progress bar (`None` = not applicable: nothing armed or already shown).
     pub fn progress_wait(&self, now: Instant, after: Duration) -> Option<Duration> {
         match (self.armed.as_ref(), self.down_at) {
             (Some(_), Some(t)) if !self.progress_sent => Some((t + after).saturating_duration_since(now)),
@@ -388,8 +410,8 @@ impl HoldMachine {
         }
     }
 
-    /// Puszczenie przycisku. `true` = puszczono kombinację, która już wystrzeliła (koniec
-    /// przytrzymania); puszczenie przed czasem tylko rozbraja.
+    /// Button release. `true` = a combination that already fired was released (end of
+    /// the hold); releasing early only disarms.
     pub fn release(&mut self, code: u16) -> bool {
         if self.armed.as_ref().is_some_and(|(combo, _)| combo.contains(&code)) {
             self.armed = None;
@@ -418,45 +440,45 @@ impl HoldMachine {
     }
 }
 
-/// Co obserwator pada zgłasza zadaniu fidbeku.
+/// What the gamepad observer reports to the feedback task.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PadEvent {
-    /// Kombinacja przytrzymana przez [`HOLD`] (tryb przełącznika: [`HOLD_REVIEW`]).
+    /// A combination held for [`HOLD`] (toggle mode: [`HOLD_REVIEW`]).
     Held,
-    /// Puszczono przytrzymaną kombinację.
+    /// The held combination was released.
     Released,
-    /// Tylko tryb przełącznika: kombinacja się domknęła.
+    /// Toggle mode only: the combination closed.
     Down,
-    /// Tylko tryb przełącznika: minęło [`PROGRESS_AFTER`], a [`HOLD_REVIEW`] jeszcze nie (pasek postępu).
+    /// Toggle mode only: [`PROGRESS_AFTER`] has elapsed and [`HOLD_REVIEW`] has not yet (progress bar).
     Progress,
-    /// Tylko tryb przełącznika: kombinację puszczono przed [`HOLD_REVIEW`] („stuk”).
+    /// Toggle mode only: the combination was released before [`HOLD_REVIEW`] (a "tap").
     Tap,
-    /// Tylko tryb przełącznika, gdy otwarty jest przegląd w nakładce: wciśnięto przycisk grzbietowy (sterowanie listą).
+    /// Toggle mode only, when the review is open in the overlay: a shoulder button was pressed (list control).
     Key(ReviewKey),
 }
 
-/// Sterowanie przeglądem w nakładce. Tylko L5 i R5 (krótko albo długo): L4/R4 służą na Decku do przełączania
-/// aplikacji, a A/B/≡/D-pad trafiałyby do aplikacji z fokusem. L5/R5 demon czyta z hidraw niezależnie od Steam Input
-/// (tak samo jak skrót L5+R5), więc naciśnięcie nie wycieka do aplikacji.
+/// Review control in the overlay. Only L5 and R5 (short or long): L4/R4 serve on the Deck to switch
+/// applications, and A/B/≡/D-pad would reach the focused application. The daemon reads L5/R5 from hidraw independently of Steam Input
+/// (same as the L5+R5 shortcut), so the press does not leak to the application.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReviewKey {
-    /// R5 krótko: kursor na następną propozycję (cyklicznie).
+    /// R5 short: cursor to the next proposal (cyclically).
     Next,
-    /// L5 krótko: zaznacz / odznacz propozycję pod kursorem.
+    /// L5 short: select / deselect the proposal under the cursor.
     Toggle,
-    /// R5 długo: zatwierdź zaznaczone.
+    /// R5 long: approve the selected.
     Approve,
-    /// L5 długo: odrzuć uwagę (zamyka przegląd).
+    /// L5 long: reject the note (closes the review).
     Dismiss,
 }
 
-/// Kody L5 i R5 (`DECK_L5`, `DECK_R5`).
+/// Codes of L5 and R5 (`DECK_L5`, `DECK_R5`).
 const BACK_L5: u16 = 0x2c2;
 const BACK_R5: u16 = 0x2c3;
-/// Odpowiedniki na zwykłym padzie 8BitDo Ultimate 2C (bez tylnych łopatek): `BTN_C` = lewy, `BTN_Z` = prawy.
+/// Counterparts on a regular 8BitDo Ultimate 2C gamepad (without back paddles): `BTN_C` = left, `BTN_Z` = right.
 const PAD_L: u16 = 0x132;
 const PAD_R: u16 = 0x135;
-/// Jak długo trzeba trzymać L5/R5 w przeglądzie, żeby naciśnięcie było „długie” (zatwierdź / odrzuć).
+/// How long L5/R5 must be held in the review for the press to be "long" (approve / reject).
 pub const REVIEW_LONG: Duration = Duration::from_millis(600);
 
 impl ReviewKey {
@@ -471,12 +493,12 @@ impl ReviewKey {
     }
 }
 
-/// Rozróżnia krótkie i długie naciśnięcie L5/R5 w przeglądzie. Długie strzela po [`REVIEW_LONG`] jeszcze przy
-/// trzymaniu (bez czekania na puszczenie), krótkie przy puszczeniu. Dwa przyciski naraz (akord L5+R5) nic nie robią.
+/// Distinguishes a short and a long press of L5/R5 in the review. A long one fires after [`REVIEW_LONG`] while still
+/// held (without waiting for the release), a short one on release. Two buttons at once (an L5+R5 chord) do nothing.
 #[derive(Debug, Default)]
 struct ReviewPad {
     held: Option<(u16, Instant)>,
-    /// Naciśnięcie już obsłużone (długie wystrzeliło albo to był akord) — puszczenie nie robi nic.
+    /// Press already handled (the long one fired or it was a chord) — the release does nothing.
     spent: bool,
 }
 
@@ -512,7 +534,7 @@ impl ReviewPad {
         None
     }
 
-    /// Za ile upłynie próg długiego naciśnięcia (`None` = nic nie czeka).
+    /// In how long the long-press threshold elapses (`None` = nothing is waiting).
     fn wait(&self, now: Instant) -> Option<Duration> {
         let (_, since) = self.held?;
         (!self.spent).then(|| (since + REVIEW_LONG).saturating_duration_since(now))
@@ -524,7 +546,7 @@ impl ReviewPad {
     }
 }
 
-/// Dopasowanie wciśnięć do kombinacji aplikacji z fokusem + przytrzymanie.
+/// Matching presses to the combination of the focused application + hold.
 #[derive(Debug)]
 pub struct Matcher {
     map: Arc<FidbekMap>,
@@ -547,8 +569,8 @@ impl Matcher {
         self.kinds.insert(device, kind);
     }
 
-    /// `focus` (klasa okna z fokusem) jest wołane leniwie, tylko dla przycisku z jakiejś kombinacji.
-    /// `true` = puszczono przytrzymaną (wystrzeloną) kombinację.
+    /// `focus` (the focused window class) is called lazily, only for a button from some combination.
+    /// `true` = the held (fired) combination was released.
     pub fn on_change(&mut self, p: &PadPress, now: Instant, focus: impl FnOnce() -> Option<String>) -> bool {
         if !p.pressed {
             return self.machine.release(p.code);
@@ -558,9 +580,13 @@ impl Matcher {
         }
         let kind = self.kinds.get(&p.device).copied().unwrap_or(PadKind::Pad);
         let class = focus();
-        let combo = self.map.combo_for(class.as_deref(), kind);
-        if !combo.is_empty() && combo.contains(&p.code) && combo.is_subset(&p.down) {
-            let combo = combo.clone();
+        let hit = self
+            .map
+            .combos_for(class.as_deref(), kind)
+            .into_iter()
+            .find(|combo| combo.contains(&p.code) && combo.is_subset(&p.down))
+            .cloned();
+        if let Some(combo) = hit {
             self.machine.press(combo, now);
         }
         false
@@ -587,9 +613,9 @@ impl Matcher {
     }
 }
 
-/// Wątek z własnymi czytnikami pada: po przytrzymaniu kombinacji wysyła [`PadEvent::Held`], po jej
-/// puszczeniu [`PadEvent::Released`]. `toggle` (tryb przełącznika) zmienia czas przytrzymania na [`HOLD_REVIEW`]
-/// i dodaje zdarzenia [`PadEvent::Down`], [`PadEvent::Progress`], [`PadEvent::Tap`]. Kończy się, gdy odbiorca zniknie.
+/// A thread with its own gamepad readers: after a combination is held it sends [`PadEvent::Held`], after it
+/// is released [`PadEvent::Released`]. `toggle` (toggle mode) changes the hold time to [`HOLD_REVIEW`]
+/// and adds the events [`PadEvent::Down`], [`PadEvent::Progress`], [`PadEvent::Tap`]. Ends when the receiver disappears.
 pub fn spawn_pad_watch(
     map: Arc<FidbekMap>,
     hits: mpsc::UnboundedSender<PadEvent>,
@@ -672,8 +698,8 @@ fn watch(map: Arc<FidbekMap>, hits: mpsc::UnboundedSender<PadEvent>, toggle: boo
         }
         match rx.recv_timeout(wait) {
             Ok(p) => {
-                // przegląd w nakładce: wciśnięcia idą do sterowania listą, nie do rozpoznawania skrótu
-                // (puszczenia nadal trafiają do maszyny, żeby przytrzymanie, które otworzyło przegląd, się domknęło)
+                // review in the overlay: presses go to the list control, not to shortcut recognition
+                // (releases still reach the machine, so that the hold that opened the review gets closed)
                 if review_active.load(Ordering::Relaxed) {
                     let key = if p.pressed {
                         review_pad.press(p.code, Instant::now());
@@ -714,19 +740,19 @@ fn watch(map: Arc<FidbekMap>, hits: mpsc::UnboundedSender<PadEvent>, toggle: boo
     stop.store(true, Ordering::Relaxed);
 }
 
-// ── cykl nagrania ────────────────────────────────────────────────────────────
+// ── recording cycle ──
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
     Idle,
-    /// `StartFile` poszło, czekamy na `Recording`.
+    /// `StartFile` went out, waiting for `Recording`.
     Starting(Instant),
     Recording,
-    /// Nagranie zakończone, czekamy na `Result`.
+    /// Recording finished, waiting for `Result`.
     Processing,
 }
 
-/// Decyzja po trafieniu (poza przypadkiem skrótu dla mpv, który zapada wcześniej).
+/// Decision after a hit (apart from the mpv shortcut case, which is decided earlier).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HitAction {
     Ignore,
@@ -734,28 +760,28 @@ pub enum HitAction {
     Stop,
 }
 
-/// Skutek zdarzenia rdzenia dla trwającego fidbeku.
+/// Effect of a core event on an ongoing feedback.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
     None,
-    /// Przycisk puszczono w trakcie startu: nagranie już ruszyło, trzeba je zakończyć.
+    /// The button was released during the start: the recording has already begun, it must be ended.
     Stop,
-    /// Tekst uwagi gotowy do wysłania.
+    /// The note text is ready to be sent.
     Deliver(String),
-    /// Nagranie padło albo nic nie rozpoznano (powód bez treści uwagi).
+    /// The recording failed or nothing was recognised (a reason without the note content).
     Failed(String),
 }
 
-/// Maszyna cyklu: trafienie → start/stop, zdarzenia rdzenia → wynik. Nie robi I/O.
+/// Cycle machine: hit → start/stop, core events → result. Does no I/O.
 #[derive(Debug)]
 pub struct Flow {
     phase: Phase,
-    /// Trwa nagranie, którego nie zleciliśmy (zwykłe dyktowanie) — fidbek go nie przerywa.
+    /// A recording we did not order is in progress (regular dictation) — feedback does not interrupt it.
     other_busy: bool,
     last_hit: Option<Instant>,
-    /// Kombinacja jest trzymana od naszego startu (puszczenie ma zakończyć nagranie).
+    /// The combination is held since our start (releasing is to end the recording).
     held: bool,
-    /// Puszczono przy `Starting`: zatrzymaj, gdy tylko ruszy nagranie.
+    /// Released during `Starting`: stop as soon as the recording starts.
     stop_pending: bool,
 }
 
@@ -780,19 +806,19 @@ impl Flow {
         self.phase == Phase::Idle
     }
 
-    /// Trwa nagranie zlecone przez fidbek.
+    /// A recording ordered by feedback is in progress.
     pub fn is_recording(&self) -> bool {
         self.phase == Phase::Recording
     }
 
-    /// Tryb przełącznika: „stuk” startuje nagranie albo je kończy; nikt nie woła potem `release()`.
+    /// Toggle mode: a "tap" starts the recording or ends it; nobody calls `release()` afterwards.
     pub fn decide_toggle(&mut self, now: Instant) -> HitAction {
         let action = self.decide(now);
         self.held = false;
         action
     }
 
-    /// `true` = trafienie za blisko poprzedniego (drgania), do pominięcia.
+    /// `true` = the hit is too close to the previous one (bounce), to be skipped.
     pub fn debounced(&mut self, now: Instant) -> bool {
         if self.last_hit.is_some_and(|t| now.saturating_duration_since(t) <= DEBOUNCE) {
             return true;
@@ -809,7 +835,7 @@ impl Flow {
         }
         match self.phase {
             Phase::Recording => {
-                // kolejne przytrzymanie w trakcie nagrania (np. po zgubionym puszczeniu) kończy je
+                // another hold during recording (e.g. after a lost release) ends it
                 self.held = false;
                 HitAction::Stop
             }
@@ -824,8 +850,8 @@ impl Flow {
         }
     }
 
-    /// Puszczono przytrzymaną kombinację. Kończy tylko nagranie, które sami zaczęliśmy tym
-    /// przytrzymaniem; puszczenie w trakcie startu odkłada zatrzymanie do `Recording`.
+    /// The held combination was released. Ends only a recording that we started with this
+    /// hold; a release during the start postpones the stop until `Recording`.
     pub fn release(&mut self) -> HitAction {
         if !std::mem::take(&mut self.held) {
             return HitAction::Ignore;
@@ -882,7 +908,7 @@ impl Flow {
                     self.fail("błąd rozpoznawania".into())
                 }
                 RecordingState::Idle => {
-                    // anulowanie: nic do wysłania, bez sygnału błędu
+                    // cancellation: nothing to send, no error signal
                     self.other_busy = false;
                     if matches!(self.phase, Phase::Starting(_) | Phase::Recording) {
                         self.reset();
@@ -909,9 +935,9 @@ impl Flow {
     }
 }
 
-// ── kontekst, prośba, zapis ──────────────────────────────────────────────────
+// ── context, request, write ──
 
-/// Okno z fokusem w chwili trafienia.
+/// The window with focus at the moment of the hit.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WindowInfo {
     pub display: Option<String>,
@@ -926,12 +952,12 @@ pub fn window_info(runner: &dyn CommandRunner) -> WindowInfo {
     WindowInfo { display, class, title }
 }
 
-/// `xdotool key -- <skrót>` do okna z fokusem na `display`; `--`, żeby skrót nie został opcją.
+/// `xdotool key -- <shortcut>` to the focused window on `display`; `--` so the shortcut is not taken as an option.
 pub fn send_key(runner: &dyn CommandRunner, display: Option<&str>, key: &str) -> bool {
     runner.run("xdotool", &["key", "--", key], display).is_some()
 }
 
-/// Co user ma na ekranie w chwili trafienia: slug aplikacji, opis okna i zrzut.
+/// What the user has on screen at the moment of the hit: application slug, window description and screenshot.
 #[derive(Debug, Clone)]
 pub struct Ctx {
     pub id: String,
@@ -942,8 +968,8 @@ pub struct Ctx {
 }
 
 impl Ctx {
-    /// Odkłada lokalny zrzut do archiwum podglądu (`<katalog stanu>/zrzuty/<id>.png`, aplikacja Tikety, TASK-86);
-    /// kopia w folderze Syncthinga jest osobna i serwer ją zabiera.
+    /// Stores the local screenshot in the preview archive (`<state directory>/zrzuty/<id>.png`, the Tikety app, TASK-86);
+    /// the copy in the Syncthing folder is separate and the server takes it.
     pub fn discard(&self) {
         if let Some(p) = &self.shot {
             crate::fidbek_okno::archive_shot(p, &self.id);
@@ -971,25 +997,25 @@ pub fn make_ctx(map: &FidbekMap, info: &WindowInfo, id: String, t: u64, shot: Op
     }
 }
 
-/// Identyfikator prośby: `<sekundy>-deck-<6 cyfr szesnastkowych>` jak w `diktilo.py`.
+/// Request identifier: `<seconds>-deck-<6 hex digits>` as in `diktilo.py`.
 pub fn new_id(now: SystemTime) -> String {
     let d = now.duration_since(UNIX_EPOCH).unwrap_or_default();
     let r = (d.subsec_nanos() ^ (std::process::id() << 12)) & 0x00FF_FFFF;
     format!("{}-{DEVICE}-{r:06x}", d.as_secs())
 }
 
-/// Pole `tryb` prośby `fidbek`: serwer dzieli uwagę na propozycje tiketów i ich nie zakłada
-/// (zakłada dopiero [`build_approval`] po akceptacji w oknie).
+/// The `tryb` (mode) field of the `fidbek` request: the server splits the note into ticket proposals and does not create them
+/// (they are created only by [`build_approval`] after acceptance in the window).
 pub const MODE_PROPOSALS: &str = "propozycje";
-/// Najwięcej propozycji tiketów z jednej uwagi (jak `MAX_PROPOZYCJE` serwera).
+/// Maximum number of ticket proposals from one note (like the server's `MAX_PROPOZYCJE`).
 pub const MAX_PROPOSALS: usize = 8;
 
-/// Treść prośby `fidbek` (jeden tiket od razu). `Err` = uwaga za krótka (cisza z mikrofonu).
+/// Body of the `fidbek` request (one ticket right away). `Err` = the note is too short (silence from the microphone).
 pub fn build_request(ctx: &Ctx, text: &str, shot_name: Option<&str>) -> Result<Value, String> {
     build_request_mode(ctx, text, shot_name, false)
 }
 
-/// Jak [`build_request`]; `propose` = `tryb: "propozycje"`.
+/// Like [`build_request`]; `propose` = `tryb: "propozycje"`.
 pub fn build_request_mode(ctx: &Ctx, text: &str, shot_name: Option<&str>, propose: bool) -> Result<Value, String> {
     let text = text.trim();
     if text.chars().count() < MIN_TEXT_CHARS {
@@ -1013,8 +1039,8 @@ pub fn build_request_mode(ctx: &Ctx, text: &str, shot_name: Option<&str>, propos
     Ok(body)
 }
 
-/// `*.part` → rename: Syncthing ignoruje `*.part` (`.stignore` folderu yt-video), więc nie rozsyła
-/// pół pliku.
+/// `*.part` → rename: Syncthing ignores `*.part` (`.stignore` of the yt-video folder), so it does not distribute
+/// half a file.
 fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".part");
@@ -1023,32 +1049,32 @@ fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
     std::fs::rename(&tmp, path)
 }
 
-/// Zapisuje prośbę (i zrzut) w `<root>/.spektilo`. `Ok(id)` albo powód porażki.
+/// Writes the request (and the screenshot) in `<root>/.spektilo`. `Ok(id)` or the failure reason.
 pub fn send_request(root: &Path, ctx: &Ctx, text: &str) -> Result<String, String> {
     send_request_mode(root, ctx, text, false)
 }
 
-/// Jak [`send_request`]; `propose` = serwer odpowie propozycjami tiketów ([`Reply::Proposals`]).
+/// Like [`send_request`]; `propose` = the server will answer with ticket proposals ([`Reply::Proposals`]).
 pub fn send_request_mode(root: &Path, ctx: &Ctx, text: &str, propose: bool) -> Result<String, String> {
     send_request_timed(root, ctx, text, propose, None)
 }
 
-/// Sekundy epoki z milisekundami (znaczniki czasu kroków fidbeku, TASK-86.6).
+/// Epoch seconds with milliseconds (timestamps of feedback steps, TASK-86.6).
 pub fn epoch_secs_f64(t: SystemTime) -> f64 {
     let d = t.duration_since(UNIX_EPOCH).unwrap_or_default();
     (d.as_millis() as f64) / 1000.0
 }
 
-/// Jak [`send_request_mode`]; `czasy` (np. `{"nagranie_koniec": …, "tekst": …}`, sekundy epoki) trafia do prośby
-/// jako pole `czasy` — serwer składa z nich oś czasu opóźnienia (`python3 -m yt_smart.fidbek_czasy`).
+/// Like [`send_request_mode`]; `czasy` (timings; e.g. `{"nagranie_koniec": …, "tekst": …}`, epoch seconds) goes into the request
+/// as the `czasy` field — the server uses them to assemble a delay timeline (`python3 -m yt_smart.fidbek_czasy`).
 pub fn send_request_timed(root: &Path, ctx: &Ctx, text: &str, propose: bool, czasy: Option<Value>) -> Result<String, String> {
     send_request_extra(root, ctx, text, propose, czasy, Value::Null)
 }
 
-/// Jak [`send_request_timed`]; `extra` (obiekt JSON) = dodatkowe pola prośby dopisywane na końcu — okno fidbeku
-/// wysyła tak `sesja: true` (TASK-90: po założeniu tiketu uruchom sesję w repo aplikacji). Inna wartość niż obiekt = bez zmian.
+/// Like [`send_request_timed`]; `extra` (a JSON object) = additional request fields appended at the end — the feedback window
+/// sends `sesja: true` this way (TASK-90: after the ticket is created, start a session in the app's repo). A value other than an object = no change.
 pub fn send_request_extra(root: &Path, ctx: &Ctx, text: &str, propose: bool, czasy: Option<Value>, extra: Value) -> Result<String, String> {
-    build_request_mode(ctx, text, None, propose)?; // za krótka uwaga: bez kopiowania zrzutu
+    build_request_mode(ctx, text, None, propose)?; // note too short: without copying the screenshot
     let base = root.join(".spektilo");
     if !base.is_dir() {
         return Err(format!("brak folderu biblioteki {}", base.display()));
@@ -1076,9 +1102,9 @@ pub fn send_request_extra(root: &Path, ctx: &Ctx, text: &str, propose: bool, cza
     Ok(ctx.id.clone())
 }
 
-/// Dostarcza prośbę `body` o `id` na serwer (TASK-86.6): najpierw HTTPS po tailnecie ([`crate::fidbek_http`], gdy
-/// skonfigurowany), przy braku kanału albo błędzie plik w `<root>/.spektilo/petoj/` (Syncthing — zapas, ten sam `id`,
-/// więc serwer i tak założy jeden tiket). `base` = `<root>/.spektilo`.
+/// Delivers request `body` with `id` to the server (TASK-86.6): first HTTPS over the tailnet ([`crate::fidbek_http`], when
+/// configured), and with no channel or on error a file in `<root>/.spektilo/petoj/` (Syncthing — a fallback, the same `id`,
+/// so the server creates just one ticket anyway). `base` = `<root>/.spektilo`.
 fn deliver(base: &Path, id: &str, body: &Value) -> Result<(), String> {
     match crate::fidbek_http::try_deliver(id, body) {
         crate::fidbek_http::Outcome::Sent => return Ok(()),
@@ -1093,12 +1119,12 @@ fn deliver(base: &Path, id: &str, body: &Value) -> Result<(), String> {
     write_atomic(&base.join("petoj").join(format!("{id}.json")), &bytes).map_err(io)
 }
 
-/// Id prośby zatwierdzającej (`fidbek_zatwierdz`) dla prośby `id`.
+/// Id of the approving request (`fidbek_zatwierdz`) for request `id`.
 pub fn approval_id(id: &str) -> String {
     format!("{id}-zatw")
 }
 
-/// Treść prośby `fidbek_zatwierdz`: numery (od 0) wybranych propozycji prośby `id`.
+/// Body of the `fidbek_zatwierdz` request: numbers (from 0) of the chosen proposals of request `id`.
 pub fn build_approval(id: &str, chosen: &[usize], t: u64) -> Result<Value, String> {
     if !crate::fidbek_okno::valid_id(id) {
         return Err("niepoprawny identyfikator fidbeku".into());
@@ -1115,15 +1141,15 @@ pub fn build_approval(id: &str, chosen: &[usize], t: u64) -> Result<Value, Strin
     Ok(json!({ "typ": "fidbek_zatwierdz", "od": DEVICE, "t": t, "id": id, "wybrane": ids }))
 }
 
-/// Zapisuje prośbę zatwierdzającą w `<root>/.spektilo/petoj`. `Ok(id prośby zatwierdzającej)`; odpowiedź
-/// serwera (tikety) czyta się pod tym id, nie pod id uwagi.
+/// Writes the approving request to `<root>/.spektilo/petoj`. `Ok(id of the approving request)`; the server's
+/// response (tickets) is read under this id, not under the note id.
 pub fn send_approval(root: &Path, id: &str, chosen: &[usize], t: u64) -> Result<String, String> {
     let body = build_approval(id, chosen, t)?;
     write_request(root, &approval_id(id), &body)
 }
 
-/// Zapisuje dowolną prośbę `body` pod `<root>/.spektilo/petoj/<id>.json` (atomowo, przez `*.part`).
-/// Wspólne dla zatwierdzenia i próśb aplikacji Tikety (TASK-86). `Ok(id)` albo powód porażki.
+/// Writes any request `body` under `<root>/.spektilo/petoj/<id>.json` (atomically, via `*.part`).
+/// Shared by approval and the Tikety app requests (TASK-86). `Ok(id)` or the failure reason.
 pub fn write_request(root: &Path, id: &str, body: &Value) -> Result<String, String> {
     if !crate::fidbek_okno::valid_id(id) {
         return Err("niepoprawny identyfikator prośby".into());
@@ -1136,8 +1162,8 @@ pub fn write_request(root: &Path, id: &str, body: &Value) -> Result<String, Stri
     Ok(id.to_owned())
 }
 
-/// Zrzut ekranu z gamescope (`gamescopectl screenshot`). Gamescope zapisuje plik już po poleceniu,
-/// więc czekamy, aż przestanie rosnąć (do ~3 s). `None` = fidbek idzie bez zrzutu.
+/// Gamescope screenshot (`gamescopectl screenshot`). Gamescope writes the file only after the command,
+/// so we wait until it stops growing (up to ~3 s). `None` = feedback goes without a screenshot.
 pub fn take_screenshot(dir: &Path, id: &str) -> Option<PathBuf> {
     let path = dir.join(format!("zrzut-{id}.png"));
     let mut cmd = Command::new("gamescopectl");
@@ -1147,7 +1173,7 @@ pub fn take_screenshot(dir: &Path, id: &str) -> Option<PathBuf> {
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     if std::env::var_os("XDG_RUNTIME_DIR").is_none() {
-        // SAFETY: getuid nie ma warunków wstępnych ani skutków ubocznych.
+        // SAFETY: getuid has no preconditions or side effects.
         cmd.env("XDG_RUNTIME_DIR", format!("/run/user/{}", unsafe { libc::getuid() }));
     }
     if std::env::var_os("WAYLAND_DISPLAY").is_none() {
@@ -1185,38 +1211,38 @@ pub fn take_screenshot(dir: &Path, id: &str) -> Option<PathBuf> {
     None
 }
 
-// ── odpowiedź serwera ────────────────────────────────────────────────────────
+// ── server response ──
 
-/// Jak często zaglądać do `respondoj/` i jak długo czekać (serwer pisze odpowiedź dopiero po
-/// pracy modelu, a Syncthing dokłada opóźnienie).
+/// How often to look into `respondoj/` and how long to wait (the server writes the response only after
+/// the model's work, and Syncthing adds delay).
 const REPLY_EVERY: Duration = Duration::from_secs(1);
 const REPLY_TIMEOUT: Duration = Duration::from_secs(90);
-/// Jak długo widać ostateczny komunikat panelu (tiket / błąd).
+/// How long the final panel message (ticket / error) is visible.
 const NOTE_FINAL: Duration = Duration::from_secs(6);
-/// Zapas na komunikaty bez własnego końca (nagrywanie, oczekiwanie): panel sam nie zostanie.
+/// Margin for messages without their own end (recording, waiting): the panel will not stay on its own.
 const NOTE_LIMIT: Duration = Duration::from_secs(150);
-/// Krótki komunikat bez następstw (np. „brak tiketów do przejrzenia”).
+/// A short message without follow-ups (e.g. „brak tiketów do przejrzenia” — no tickets to review).
 const NOTE_QUICK: Duration = Duration::from_secs(3);
 
-/// Stan prośby wg pliku odpowiedzi.
+/// Request state according to the response file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Reply {
-    /// `przyjeta` / `w_toku` — serwer pracuje.
+    /// `przyjeta` / `w_toku` (accepted / in progress) — the server is working.
     Pending,
-    /// `gotowe` — opis do pokazania (tiket).
+    /// `gotowe` (done) — the description to show (ticket).
     Done(String),
-    /// `blad` — powód od serwera.
+    /// `blad` (error) — the reason from the server.
     Failed(String),
-    /// `gotowe` na prośbę z `tryb=propozycje` — tikety do zatwierdzenia (nic jeszcze nie założono).
+    /// `gotowe` for a request with `tryb=propozycje` — tickets to approve (nothing created yet).
     Proposals(Vec<Proposal>),
 }
 
-/// Propozycja tiketu od serwera.
+/// Ticket proposal from the server.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Proposal {
     pub title: String,
     pub description: String,
-    /// `blad` | `pomysl` | `uwaga`.
+    /// `blad` | `pomysl` | `uwaga` (`bug` | `idea` | `remark`).
     pub kind: String,
 }
 
@@ -1224,7 +1250,7 @@ fn clip(s: &str, max: usize) -> String {
     s.trim().chars().take(max).collect()
 }
 
-/// `wynik.propozycje` z odpowiedzi serwera (puste albo bez tytułu = brak).
+/// `wynik.propozycje` from the server response (empty or without a title = none).
 fn proposals_from(v: &Value) -> Vec<Proposal> {
     let Some(list) = v.get("wynik").and_then(|w| w.get("propozycje")).and_then(Value::as_array) else {
         return Vec::new();
@@ -1246,14 +1272,14 @@ fn proposals_from(v: &Value) -> Vec<Proposal> {
         .collect()
 }
 
-/// Odpowiedź serwera na prośbę `id`: `<root>/.spektilo/respondoj/<id>.json` albo (prośba poszła HTTPS) jej lustro.
+/// Server response to request `id`: `<root>/.spektilo/respondoj/<id>.json` or (the request went over HTTPS) its mirror.
 pub fn reply_path(root: &Path, id: &str) -> PathBuf {
     let synced = root.join(".spektilo").join("respondoj").join(format!("{id}.json"));
-    // odpowiedź na prośbę wysłaną przez HTTPS leży w lustrze poza Syncthingiem (`fidbek_http::pick_reply_path`)
+    // a response to a request sent over HTTPS lies in a mirror outside Syncthing (`fidbek_http::pick_reply_path`)
     crate::fidbek_http::pick_reply_path(id, synced)
 }
 
-/// Czyta plik odpowiedzi. Błąd = plik nieczytelny albo nieznany stan (powód bez treści pliku).
+/// Reads the response file. Error = unreadable file or unknown state (a reason without the file content).
 pub fn parse_reply(text: &str) -> Result<Reply, String> {
     let v: Value = serde_json::from_str(text).map_err(|e| format!("odpowiedź nie jest JSON-em ({:?})", e.classify()))?;
     let field = |name: &str| v.get(name).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
@@ -1280,8 +1306,8 @@ pub fn parse_reply(text: &str) -> Result<Reply, String> {
     }
 }
 
-/// Czeka na ostateczną odpowiedź (`Done`/`Failed`), zaglądając co `every`, najdłużej `timeout`.
-/// `None` = limit czasu. Nieczytelny albo niepełny plik (Syncthing dopisuje) traktuje jak brak.
+/// Waits for the final response (`Done`/`Failed`), looking in every `every`, at most `timeout`.
+/// `None` = timeout. An unreadable or incomplete file (Syncthing is still appending) is treated as missing.
 pub fn await_reply(root: &Path, id: &str, every: Duration, timeout: Duration) -> Option<Reply> {
     let path = reply_path(root, id);
     let start = Instant::now();
@@ -1298,7 +1324,7 @@ pub fn await_reply(root: &Path, id: &str, every: Duration, timeout: Duration) ->
     }
 }
 
-/// Wysyłka komunikatów panelu nakładki (cicho, gdy panelu nie ma).
+/// Sending overlay panel messages (quietly, when there is no panel).
 #[derive(Debug, Clone, Default)]
 struct Notes(Option<std_mpsc::Sender<Note>>);
 
@@ -1322,8 +1348,8 @@ impl Notes {
     }
 }
 
-/// Komunikat panelu po odpowiedzi serwera na uwagę: jeden krótki (`NOTE_FINAL`) o sukcesie albo błędzie. Wspólny dla
-/// uwagi głosowej i uwagi wysłanej z okna fidbeku.
+/// Panel message after the server's response to a note: one short (`NOTE_FINAL`) about success or error. Shared by
+/// a voice note and a note sent from the feedback window.
 fn show_reply(notes: &Notes, id: &str, reply: Option<Reply>, tikety_hint: &Option<String>) {
     match reply {
         Some(Reply::Proposals(list)) => {
@@ -1353,14 +1379,14 @@ fn show_reply(notes: &Notes, id: &str, reply: Option<Reply>, tikety_hint: &Optio
     }
 }
 
-// Znacznik `<SENT_MARKER_PREFIX><id>` (pusty plik 0600) zostawia w katalogu stanu okno fidbeku po wysłaniu uwagi
-// (`fidbek_okno::mark_sent`); okno zamyka się od razu, a demon odbiera znacznik i pokazuje wynik.
+// The `<SENT_MARKER_PREFIX><id>` marker (an empty 0600 file) is left in the state directory by the feedback window after sending a note
+// (`fidbek_okno::mark_sent`); the window closes at once, and the daemon picks up the marker and shows the result.
 use crate::fidbek_okno::SENT_MARKER_PREFIX;
-/// Znacznik starszy niż to jest sprzątany bez komunikatu (okno padło po zapisie, demon dawno nie żył).
+/// A marker older than this is cleaned up without a message (the window died after writing, the daemon was down for ages).
 const SENT_MARKER_TTL: Duration = Duration::from_secs(600);
 
-/// Zbiera znaczniki wysłania z `dir`: usuwa je wszystkie (też przeterminowane i z nieprawidłowym id) i zwraca id świeżych,
-/// posortowane. Tylko zwykłe pliki; id to `[A-Za-z0-9-]{1,64}` (trafia do ścieżki odpowiedzi).
+/// Collects sent markers from `dir`: removes them all (also expired and with an invalid id) and returns the ids of the fresh ones,
+/// sorted. Only regular files; the id is `[A-Za-z0-9-]{1,64}` (it goes into the response path).
 pub fn take_sent_markers(dir: &Path, now: SystemTime) -> Vec<String> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
@@ -1393,30 +1419,30 @@ pub fn take_sent_markers(dir: &Path, now: SystemTime) -> Vec<String> {
     ids
 }
 
-// ── przegląd propozycji w nakładce ───────────────────────────────────────────
+// ── proposal review in the overlay ──
 
-/// Po tylu sekundach bez przycisku przegląd sam się zamyka (uwaga zostaje w kolejce, nic nie jest odrzucone).
+/// After this many seconds without a button the review closes itself (the note stays in the queue, nothing is rejected).
 const REVIEW_IDLE: Duration = Duration::from_secs(300);
-/// Najdłużej czekamy na propozycje serwera po otwarciu przeglądu.
+/// At most we wait for the server's proposals after opening the review.
 const REVIEW_LOAD_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Stan listy propozycji jednej uwagi. Czysta logika (bez I/O), żeby dało się ją testować.
+/// State of the proposal list of one note. Pure logic (no I/O), so that it can be tested.
 #[derive(Debug)]
 struct Review {
     id: String,
     items: Vec<Proposal>,
     selected: Vec<bool>,
     cursor: usize,
-    /// Komunikat pod listą (pusty = podpowiedź przycisków); przed nadejściem propozycji „Czekam…”.
+    /// Message under the list (empty = button hint); before the proposals arrive „Czekam…” (Waiting…).
     status: String,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 enum ReviewAct {
     None,
-    /// Zmienił się widok — wyślij go do nakładki.
+    /// The view changed — send it to the overlay.
     Redraw,
-    /// Zatwierdź propozycje o tych numerach (od 0).
+    /// Approve the proposals with these numbers (from 0).
     Approve(Vec<usize>),
     Dismiss,
 }
@@ -1426,7 +1452,7 @@ impl Review {
         Self { id, items: Vec::new(), selected: Vec::new(), cursor: 0, status: "Czekam na propozycje…".into() }
     }
 
-    /// Propozycje nadeszły: wszystkie zaznaczone, kursor na pierwszej.
+    /// Proposals arrived: all selected, cursor on the first.
     fn load(&mut self, items: Vec<Proposal>) {
         self.selected = vec![true; items.len()];
         self.items = items;
@@ -1483,12 +1509,12 @@ impl Review {
     }
 }
 
-/// Wiadomości z zadań w tle przeglądu do pętli `run`.
+/// Messages from the review's background tasks to the `run` loop.
 #[derive(Debug)]
 enum ReviewMsg {
-    /// Propozycje uwagi `id` gotowe.
+    /// Proposals of note `id` are ready.
     Loaded { id: String, items: Vec<Proposal> },
-    /// Przegląd nie ma czego pokazać (stary serwer zrobił tiket od razu, błąd, brak odpowiedzi).
+    /// The review has nothing to show (an old server created the ticket right away, an error, no response).
     Finished { id: String, text: String, error: bool },
 }
 
@@ -1498,10 +1524,10 @@ fn close_review(review: &mut Option<Review>, active: &AtomicBool, notes: &Notes)
     notes.hide();
 }
 
-// ── sygnały ──────────────────────────────────────────────────────────────────
+// ── signals ──
 
-/// Dźwięk „gotowe”/„błąd” i powiadomienie wg `feedback`. Start i koniec nagrania sygnalizuje
-/// zwykły notifier demona (to samo zdarzenia co dyktowanie).
+/// The „ready”/„error” sound and a notification per `feedback`. The start and end of recording are signalled by
+/// the daemon's regular notifier (the same events as dictation).
 struct Feedback {
     mode: FeedbackMode,
     sounds: Vec<(Sound, PathBuf)>,
@@ -1548,35 +1574,56 @@ impl Feedback {
     }
 }
 
-// ── zadanie ──────────────────────────────────────────────────────────────────
+// ── task ──
 
-/// Ustawienia zadania fidbeku.
+/// How long „Otwieram tiketilo…” (Opening tiketilo…) is shown (it covers the „Gotowe” (Done) pill until the window appears).
+const NOTE_TIKETILO_OPEN: Duration = Duration::from_secs(4);
+
+/// The focused window is Diktilo itself (`diktilo-okno`, also the tiketilo window): the tiketilo shortcut does nothing there.
+fn is_own_window_class(class: Option<&str>) -> bool {
+    class.is_some_and(|c| c.eq_ignore_ascii_case(crate::overlay::model::OWN_WINDOW_CLASS))
+}
+
+/// Feedback task settings.
 #[derive(Debug, Clone)]
 pub struct Options {
-    /// Korzeń biblioteki wideo (w nim `.spektilo/`).
+    /// Root of the video library (`.spektilo/` is in it).
     pub root: PathBuf,
     pub map: Arc<FidbekMap>,
     pub feedback: FeedbackMode,
-    /// Kanał komunikatów panelu nakładki (`overlay::spawn_with_notes`); `None` = bez panelu.
+    /// Overlay panel message channel (`overlay::spawn_with_notes`); `None` = no panel.
     pub notes: Option<std_mpsc::Sender<Note>>,
-    /// Fidbek z oknem (`fidbek_okno`): zamiast nagrywać na przytrzymanie, zrzut + otwarcie okna.
+    /// Feedback with a window (`fidbek_okno`): instead of recording on hold, a screenshot + opening the window.
     pub window: Option<WindowMode>,
-    /// Tryb przełącznika (`fidbek_przelacznik`): stuk = start/koniec nagrania, przytrzymanie [`HOLD_REVIEW`] = przegląd
-    /// propozycji w oknie (`window`); formularz z polem tekstowym zostaje wyciszony.
+    /// Toggle mode (`fidbek_przelacznik`): tap = start/end of recording, holding [`HOLD_REVIEW`] = review of
+    /// proposals in the window (`window`); the form with the text field stays muted.
     pub toggle: bool,
-    /// Polecenie otwierające aplikację Tikety (`fidbek_tikety_cmd`): w trybie przełącznika przytrzymanie skrótu uruchamia
-    /// je zamiast przeglądu w nakładce, a komunikaty po uwadze podpowiadają to przytrzymanie.
+    /// Command that opens the Tikety app (`fidbek_tikety_cmd`): in toggle mode holding the shortcut starts
+    /// it instead of the overlay review, and the messages after a note suggest this hold.
     pub tikety: Option<Vec<String>>,
-    /// Zrzut ekranu przy fidbeku głosowym (`fidbek_zrzut`); `false` = uwaga idzie bez zrzutu.
+    /// Screenshot with voice feedback (`fidbek_zrzut`); `false` = the note goes without a screenshot.
     pub screenshot: bool,
+    /// Tiketilo mode (`tiketilo_okno`, TASK-13): the shortcut records a note without a screenshot and a request to the server, and after the result writes
+    /// a handover (class and title of the focused window + text) and opens the tiketilo window ([`crate::tiketilo`]). Requires toggle
+    /// mode (set together in [`Options::from_config`]).
+    pub tiketilo: Option<crate::tiketilo::Mode>,
 }
 
-/// Ustawienia fidbeku z oknem (patrz [`crate::fidbek_okno`]).
+impl Options {
+    /// Whether a note should come back as proposals to review (rather than as a single ticket right away): only in toggle mode
+    /// and only when there is something to review them with (the window or the Tikety app). `fidbek_przelacznik` alone = a tap
+    /// starts and ends the recording, and the note goes like the old voice feedback: one ticket, no review.
+    pub fn proposes(&self) -> bool {
+        self.toggle && (self.window.is_some() || self.tikety.is_some())
+    }
+}
+
+/// Feedback-with-a-window settings (see [`crate::fidbek_okno`]).
 #[derive(Debug, Clone)]
 pub struct WindowMode {
-    /// Katalog stanu: plik oczekującego fidbeku i zrzut (`paths::state_dir`).
+    /// State directory: the pending-feedback file and the screenshot (`paths::state_dir`).
     pub dir: PathBuf,
-    /// Polecenie otwarcia okna (argv).
+    /// Command that opens the window (argv).
     pub argv: Vec<String>,
 }
 
@@ -1591,8 +1638,21 @@ impl Options {
             map: Arc::new(map),
             feedback: cfg.feedback,
             notes: None,
-            toggle: cfg.fidbek_przelacznik,
+            // tiketilo uses the toggle events: tap = start/end of recording, hold = a window without dictation
+            toggle: cfg.fidbek_przelacznik || cfg.tiketilo_okno,
             screenshot: cfg.fidbek_zrzut,
+            tiketilo: cfg
+                .tiketilo_okno
+                .then(|| {
+                    crate::paths::state_dir().map(|dir| crate::tiketilo::Mode {
+                        dir,
+                        argv: crate::tiketilo::window_argv(
+                            cfg.tiketilo_okno_cmd.as_deref(),
+                            cfg.fidbek_okno_cmd.as_deref(),
+                        ),
+                    })
+                })
+                .flatten(),
             tikety: cfg
                 .fidbek_tikety_cmd
                 .as_deref()
@@ -1611,7 +1671,7 @@ impl Options {
         }
     }
 
-    /// Podpina panel nakładki: wynik to opcje i odbiorca do `overlay::spawn_with_notes`.
+    /// Attaches the overlay panel: the result is the options and a receiver for `overlay::spawn_with_notes`.
     pub fn with_panel(mut self) -> (Self, std_mpsc::Receiver<Note>) {
         let (tx, rx) = std_mpsc::channel();
         self.notes = Some(tx);
@@ -1619,8 +1679,8 @@ impl Options {
     }
 }
 
-/// Uruchamia obserwatora pada i zadanie fidbeku. `events` to ten sam strumień co most/nakładka,
-/// `control` — kanał komend demona (`App::with_control`). Wymaga runtime'u tokio.
+/// Starts the gamepad observer and the feedback task. `events` is the same stream as for the bridge/overlay,
+/// `control` — the daemon command channel (`App::with_control`). Requires a tokio runtime.
 pub fn spawn(
     opts: Options,
     events: broadcast::Receiver<Event>,
@@ -1635,9 +1695,9 @@ pub fn spawn(
     tokio::spawn(run(opts, pad_rx, events, control, review_active))
 }
 
-/// Skrót w trybie okna: zrzut ekranu, plik oczekującego fidbeku, otwarcie okna. Gdy fidbek już
-/// czeka (okno otwarte albo dopiero się otwiera), tylko ponawia otwarcie — nowy zrzut pokazałby
-/// samo okno fidbeku.
+/// Shortcut in window mode: screenshot, the pending-feedback file, opening the window. When feedback is already
+/// waiting (the window is open or just opening), it only retries opening — a new screenshot would show
+/// the feedback window itself.
 fn open_window(win: &WindowMode, map: &FidbekMap, info: &WindowInfo) {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1663,8 +1723,8 @@ fn open_window(win: &WindowMode, map: &FidbekMap, info: &WindowInfo) {
     }
 }
 
-/// Przegląd propozycji (tryb przełącznika): najnowsza nierozstrzygnięta uwaga z kolejki trafia do pliku oczekującego
-/// (`tryb = "przeglad"`) i otwiera się okno. Gdy nie ma czego przeglądać, krótki komunikat zamiast okna.
+/// Proposal review (toggle mode): the newest unresolved note from the queue goes to the pending file
+/// (`tryb = "przeglad"`) and a window opens. When there is nothing to review, a short message instead of a window.
 fn open_review(win: &WindowMode, root: &Path, notes: &Notes) {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
     let Some(entry) = crate::fidbek_okno::review_pick(&win.dir, root, now) else {
@@ -1694,19 +1754,24 @@ async fn run(
     let notes = Notes(opts.notes.clone());
     let mut flow = Flow::new();
     let mut ctx: Option<Ctx> = None;
-    // chwila wysłania Stop (koniec nagrania uwagi) — do znaczników czasu prośby (TASK-86.6)
+    // moment of sending Stop (end of note recording) — for the request timestamps (TASK-86.6)
     let mut stop_at: Option<SystemTime> = None;
     let toggle = opts.toggle;
-    // podpowiedź w komunikatach po uwadze: „przytrzymaj L4+R4, żeby obejrzeć w Tikety” (tylko gdy jest polecenie Tikety)
+    let propose = opts.proposes();
+    // Tiketilo mode: the focused window at the moment the recording starts (class and title — never to the log), the last live text
+    let tiketilo = opts.tiketilo.clone();
+    let mut tk_info: Option<WindowInfo> = None;
+    let mut last_live = String::new();
+    // hint in messages after a note: „przytrzymaj L4+R4, żeby obejrzeć w Tikety” (hold L4+R4 to view in Tikety) (only when there is a Tikety command)
     let tikety_hint: Option<String> =
         (toggle && opts.tikety.is_some()).then(|| opts.map.default.deck_label()).filter(|l| !l.is_empty());
-    // tryb przełącznika: to wciśnięcie już zakończyło nagranie (na Down), więc jego „stuk” ani przytrzymanie nie robią nic więcej
+    // toggle mode: this press already ended the recording (on Down), so its "tap" or hold do nothing more
     let mut swallow = false;
-    // przegląd propozycji w nakładce (tryb przełącznika): stan listy, wiadomości z zadań w tle, zamknięcie po bezczynności
+    // proposal review in the overlay (toggle mode): list state, messages from background tasks, closing after inactivity
     let mut review: Option<Review> = None;
     let (rev_tx, mut rev_rx) = mpsc::unbounded_channel::<ReviewMsg>();
     let mut review_until = tokio::time::Instant::now();
-    // znaczniki „okno fidbeku wysłało uwagę” (SENT_MARKER_PREFIX): okno zamyka się od razu, wynik pokazuje demon
+    // markers „the feedback window sent a note” (SENT_MARKER_PREFIX): the window closes at once, the daemon shows the result
     let mut marker_tick = tokio::time::interval(Duration::from_secs(1));
     marker_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -1737,7 +1802,7 @@ async fn run(
                         close_review(&mut review, &review_active, &notes);
                         notes.show(if error { NoteKind::Error } else { NoteKind::Ok }, text, Some(NOTE_FINAL));
                     }
-                    _ => {} // spóźniona odpowiedź zamkniętego przeglądu
+                    _ => {} // a late response of a closed review
                 }
             }
             pad_ev = pad_events.recv() => {
@@ -1745,7 +1810,7 @@ async fn run(
                     None => break,
                     Some(PadEvent::Released) => {
                         swallow = false;
-                        // puszczenie kończy nagranie, które to przytrzymanie zaczęło
+                        // the release ends the recording that this hold started
                         if flow.release() == HitAction::Stop {
                             tracing::info!("fidbek: puszczono — koniec nagrania");
                             stop_at = Some(SystemTime::now());
@@ -1755,18 +1820,20 @@ async fn run(
                     Some(PadEvent::Down) => {
                         swallow = false;
                         if flow.is_recording() {
-                            // kolejne wciśnięcie w trakcie nagrania kończy je od razu, bez czekania na puszczenie
+                            // another press during recording ends it at once, without waiting for the release
                             swallow = true;
                             tracing::info!("fidbek: kombinacja w trakcie nagrania — koniec");
                             let _ = flow.decide_toggle(Instant::now());
-                            notes.show(NoteKind::Waiting, "", Some(NOTE_LIMIT));
+                            let waiting = if tiketilo.is_some() { "Rozpoznaję uwagę…" } else { "" };
+                            notes.show(NoteKind::Waiting, waiting, Some(NOTE_LIMIT));
                             stop_at = Some(SystemTime::now());
                             let _ = control.send(ControlCommand::Stop);
                         }
                     }
                     Some(PadEvent::Progress) => {
-                        // pasek postępu przytrzymania (do otwarcia przeglądu); nie dla wciśnięcia, które kończy nagranie
-                        if !swallow {
+                        // hold progress bar (towards opening the review); not for a press that ends a recording
+                        // (in Tiketilo mode a hold does not open the review, so there is no bar)
+                        if !swallow && tiketilo.is_none() {
                             notes.show(NoteKind::Hold, "", Some(HOLD_REVIEW - PROGRESS_AFTER));
                         }
                     }
@@ -1813,8 +1880,32 @@ async fn run(
                             }
                         }
                     }
+                    Some(PadEvent::Held) if tiketilo.is_some() => {
+                        // hold = the tiketilo window without dictation (class and title from the focused window); when this hold
+                        // ended a recording or recording/recognition is in progress, it does nothing
+                        if std::mem::take(&mut swallow) || !flow.is_idle() {
+                            continue;
+                        }
+                        notes.hide();
+                        let Some(tk) = tiketilo.clone() else { continue };
+                        let info = tokio::task::spawn_blocking(|| window_info(&SystemRunner)).await.unwrap_or_default();
+                        if is_own_window_class(info.class.as_deref()) {
+                            continue;
+                        }
+                        let notes = notes.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+                            match crate::tiketilo::open(&tk, info.class.as_deref().unwrap_or(""), &info.title, "", now) {
+                                Ok(()) => notes.show(NoteKind::Ok, "Otwieram tiketilo…", Some(NOTE_TIKETILO_OPEN)),
+                                Err(e) => {
+                                    tracing::warn!(%e, "tiketilo: nie otwarto okna");
+                                    notes.show(NoteKind::Error, "Nie udało się otworzyć tiketilo", Some(NOTE_FINAL));
+                                }
+                            }
+                        });
+                    }
                     Some(PadEvent::Held) if toggle && opts.tikety.is_some() => {
-                        // przytrzymanie = przejście do aplikacji Tikety (osobny skrót Steam), bez przeglądu w nakładce
+                        // hold = switch to the Tikety app (a separate Steam shortcut), without the overlay review
                         if std::mem::take(&mut swallow) {
                             continue;
                         }
@@ -1887,7 +1978,7 @@ async fn run(
                             if std::mem::take(&mut swallow) {
                                 continue;
                             }
-                            notes.hide(); // pasek postępu, jeśli zdążył się pokazać
+                            notes.hide(); // progress bar, if it managed to show
                         }
                         if flow.debounced(Instant::now()) {
                             continue;
@@ -1895,9 +1986,15 @@ async fn run(
                         let info = tokio::task::spawn_blocking(|| window_info(&SystemRunner))
                             .await
                             .unwrap_or_default();
-                        // mpv (Ludilo, Kinetoskopo) ma własny moduł fidbeku: dostaje tylko skrót
-                        // (po stronie Lua nadal przełącznik: nie zna puszczenia)
-                        if let Some(key) = opts.map.key_for(info.class.as_deref()) {
+                        let tk = tiketilo.is_some();
+                        // Tiketilo mode: in the tiketilo window (diktilo-okno) the window itself dictates, the shortcut does nothing here
+                        if tk && is_own_window_class(info.class.as_deref()) {
+                            tracing::info!("tiketilo: skrót w oknie diktilo — pomijam");
+                            continue;
+                        }
+                        // mpv (Ludilo, Kinetoskopo) has its own feedback module: it gets only the shortcut
+                        // (on the Lua side still a toggle: it does not know the release); in Tiketilo mode mpv is a regular application
+                        if let Some(key) = opts.map.key_for(info.class.as_deref()).filter(|_| !tk) {
                             if opts.map.slug_from_title(&info.title).is_none() {
                                 let (key, display) = (key.to_owned(), info.display.clone());
                                 let sent = tokio::task::spawn_blocking(move || {
@@ -1909,9 +2006,9 @@ async fn run(
                                 continue;
                             }
                         }
-                        // fidbek z oknem: zrzut PRZED oknem, plik oczekującego i otwarcie okna;
-                        // bez nagrywania na przytrzymanie (uwagę wpisuje albo dyktuje user w oknie)
-                        if !tap {
+                        // feedback with a window: screenshot BEFORE the window, the pending file and opening the window;
+                        // no recording on hold (the user types or dictates the note in the window)
+                        if !tap && !tk {
                             if let Some(win) = opts.window.clone() {
                                 let (map, info) = (opts.map.clone(), info.clone());
                                 tokio::task::spawn_blocking(move || open_window(&win, &map, &info))
@@ -1933,9 +2030,20 @@ async fn run(
                                     old.discard();
                                 }
                                 stop_at = None;
+                                if tk {
+                                    // Tiketilo: no screenshot and no request to the server; the „Uwaga do tiketu” (Ticket note) pill with live text
+                                    tracing::info!("tiketilo: start nagrania uwagi");
+                                    tk_info = Some(info);
+                                    last_live.clear();
+                                    notes.show(NoteKind::Ticket, "", Some(NOTE_LIMIT));
+                                    if control.send(ControlCommand::StartFile).is_err() {
+                                        break;
+                                    }
+                                    continue;
+                                }
                                 let id = new_id(SystemTime::now());
                                 let (dir, id_shot) = (shots_dir.clone(), id.clone());
-                                // zrzut PRZED panelem i startem nagrania (gamescope robi go bez panelu); opcjonalny (`fidbek_zrzut`)
+                                // screenshot BEFORE the panel and the recording start (gamescope takes it without the panel); optional (`fidbek_zrzut`)
                                 let shot = if opts.screenshot {
                                     tokio::task::spawn_blocking(move || {
                                         let dir = dir?;
@@ -1954,7 +2062,7 @@ async fn run(
                                 tracing::info!(app = %opts.map.slug_for(info.class.as_deref(), &info.title), zrzut = shot.is_some(), "fidbek: start nagrania");
                                 ctx = Some(make_ctx(&opts.map, &info, id, t, shot));
                                 if tap {
-                                    // tryb przełącznika: sam pasek (czas i poziom), bez tekstu; kończy kolejne wciśnięcie skrótu
+                                    // toggle mode: just the bar (time and level), without text; ended by the next press of the shortcut
                                     notes.show(NoteKind::Recording, "", Some(NOTE_LIMIT));
                                 } else {
                                     notes.show(NoteKind::Recording, "Mów uwagę — puść przyciski, żeby wysłać", Some(NOTE_LIMIT));
@@ -1973,15 +2081,46 @@ async fn run(
                     Err(broadcast::error::RecvError::Lagged(_)) => continue,
                     Err(broadcast::error::RecvError::Closed) => break,
                 };
+                // Tiketilo: live text lands in the „Uwaga do tiketu” pill (dictation visible only there, not on the application)
+                if tiketilo.is_some() && flow.is_recording() {
+                    if let Event::LiveText { text } = &ev {
+                        if *text != last_live {
+                            last_live.clone_from(text);
+                            notes.show(NoteKind::Ticket, text.clone(), Some(NOTE_LIMIT));
+                        }
+                    }
+                }
                 match flow.event(&ev) {
                     Outcome::Stop => {
-                        // puszczono przyciski, zanim nagranie ruszyło
+                        // buttons released before the recording started
                         tracing::info!("fidbek: puszczono w trakcie startu — koniec nagrania");
                         stop_at = Some(SystemTime::now());
                         let _ = control.send(ControlCommand::Stop);
                     }
+                    Outcome::Deliver(text) if tiketilo.is_some() => {
+                        // Tiketilo: a handover (class, title, text) to a file and the window; nothing goes to the yt-smart server
+                        stop_at = None;
+                        let info = tk_info.take().unwrap_or_default();
+                        if text.trim().is_empty() {
+                            tracing::warn!("tiketilo: nic nie rozpoznano");
+                            notes.show(NoteKind::Error, "Nie rozpoznano uwagi", Some(NOTE_FINAL));
+                        } else if let Some(tk) = tiketilo.clone() {
+                            tracing::info!(znaki = text.chars().count(), "tiketilo: uwaga gotowa — otwieram okno");
+                            let notes = notes.clone();
+                            tokio::task::spawn_blocking(move || {
+                                let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+                                match crate::tiketilo::open(&tk, info.class.as_deref().unwrap_or(""), &info.title, &text, now) {
+                                    Ok(()) => notes.show(NoteKind::Ok, "Otwieram tiketilo…", Some(NOTE_TIKETILO_OPEN)),
+                                    Err(e) => {
+                                        tracing::warn!(%e, "tiketilo: nie otwarto okna");
+                                        notes.show(NoteKind::Error, "Nie udało się otworzyć tiketilo", Some(NOTE_FINAL));
+                                    }
+                                }
+                            });
+                        }
+                    }
                     Outcome::Deliver(text) => {
-                        // znaczniki czasu kroków (TASK-86.6): koniec nagrania i gotowa transkrypcja; zapis dopisze send
+                        // timestamps of the steps (TASK-86.6): end of recording and finished transcription; the write will append them in send
                         let mut czasy = json!({ "tekst": epoch_secs_f64(SystemTime::now()) });
                         if let Some(t) = stop_at.take() {
                             czasy["nagranie_koniec"] = json!(epoch_secs_f64(t));
@@ -1989,11 +2128,11 @@ async fn run(
                         if let Some(c) = ctx.take() {
                             let (root, feedback, notes) = (opts.root.clone(), feedback.clone(), notes.clone());
                             let tikety_hint = tikety_hint.clone();
-                            let review_dir = if toggle { shots_dir.clone() } else { None };
-                            // bez await: zapis, sygnał i czekanie na tiket nie wstrzymują strumienia zdarzeń
+                            let review_dir = if propose { shots_dir.clone() } else { None };
+                            // without await: writing, the signal and waiting for the ticket do not hold up the event stream
                             tokio::task::spawn_blocking(move || {
-                                // tryb przełącznika: serwer odpowiada propozycjami, tiket powstaje dopiero po przyjęciu w przeglądzie
-                                let sent = send_request_timed(&root, &c, &text, toggle, Some(czasy));
+                                // toggle mode: the server answers with proposals, the ticket is created only after acceptance in the review
+                                let sent = send_request_timed(&root, &c, &text, propose, Some(czasy));
                                 let sent_at = Instant::now();
                                 let (app, t) = (c.app.clone(), c.t);
                                 c.discard();
@@ -2007,11 +2146,11 @@ async fn run(
                                                 tracing::warn!(%e, "fidbek: nie zapisano kolejki przeglądu");
                                             }
                                         }
-                                        // nic nie wisi na ekranie w trakcie czekania na tiket (to trwa 5–30 s, a user robi coś innego):
-                                        // panel „Mów uwagę” znika, a po odpowiedzi serwera pojawia się jeden krótki komunikat
+                                        // nothing hangs on the screen while waiting for the ticket (it takes 5–30 s, and the user does something else):
+                                        // the „Mów uwagę” (Speak the note) panel disappears, and after the server's response one short message appears
                                         notes.hide();
                                         let reply = await_reply(&root, &id, REPLY_EVERY, REPLY_TIMEOUT);
-                                        // TASK-86.6: ile Deck czekał od zapisu prośby do odczytu odpowiedzi (Syncthing ×2 + cron + serwer)
+                                        // TASK-86.6: how long the Deck waited from writing the request to reading the response (Syncthing ×2 + cron + server)
                                         tracing::info!(id = %id, czekanie_s = sent_at.elapsed().as_secs_f32(), odpowiedz = reply.is_some(), "fidbek: koniec czekania na serwer");
                                         show_reply(&notes, &id, reply, &tikety_hint);
                                     }
@@ -2028,6 +2167,7 @@ async fn run(
                         if let Some(c) = ctx.take() {
                             c.discard();
                         }
+                        tk_info = None;
                         tracing::warn!("fidbek: nie wysłany: {reason}");
                         notes.show(NoteKind::Error, format!("Nie wysłano: {reason}"), Some(NOTE_FINAL));
                         let feedback = feedback.clone();
@@ -2036,11 +2176,14 @@ async fn run(
                         });
                     }
                     Outcome::None => {
-                        // anulowany albo odrzucony start: zrzut nie ma już po co leżeć, panel znika
+                        // cancelled or rejected start: the screenshot has no reason to lie around, the panel disappears
                         if flow.is_idle() {
                             if let Some(c) = ctx.take() {
                                 c.discard();
                                 notes.hide();
+                            }
+                            if tk_info.take().is_some() {
+                                notes.hide(); // Tiketilo: cancelled note recording
                             }
                         }
                     }
@@ -2061,10 +2204,10 @@ mod tests {
 
     const L5: u16 = 0x2c2;
     const R5: u16 = 0x2c3;
-    /// L4, R4 Decka — domyślny skrót fidbeku na Decku (PC-006, TASK-88).
+    /// L4, R4 of the Deck — the default feedback shortcut on the Deck (PC-006, TASK-88).
     const L4: u16 = 0x2c0;
     const R4: u16 = 0x2c1;
-    /// L2, R2, View, Menu — domyślny skrót fidbeku zwykłych padów (`BTN_TL2`, `BTN_TR2`, `BTN_SELECT`, `BTN_START`).
+    /// L2, R2, View, Menu — the default feedback shortcut of regular gamepads (`BTN_TL2`, `BTN_TR2`, `BTN_SELECT`, `BTN_START`).
     const L2: u16 = 312;
     const R2: u16 = 313;
     const VIEW: u16 = 314;
@@ -2111,7 +2254,7 @@ mod tests {
         dir
     }
 
-    // ── mapa ──
+    // ── map ──
 
     #[test]
     fn defaults_match_python() {
@@ -2151,7 +2294,7 @@ mod tests {
                   "domyslny_slug": "inny"}}"#,
         )
         .unwrap();
-        // `domyslnie` na poziomie pliku (dyktowanie) nie rusza fidbeku
+        // `domyslnie` at file level (dictation) does not touch feedback
         assert_eq!(m.default.deck, codes(&["DECK_L4", "DECK_R4"]));
         assert!(m.default.pad.is_empty(), "podany tylko deck: pad pusty, jak w Pythonie");
         assert_eq!(m.combo_for(Some("KONSOLE"), PadKind::Pad), &codes(&["BTN_TL2", "BTN_TR2"]));
@@ -2202,7 +2345,7 @@ mod tests {
         }
     }
 
-    // ── przytrzymanie ──
+    // ── hold ──
 
     #[test]
     fn hold_fires_once_after_deadline() {
@@ -2220,7 +2363,7 @@ mod tests {
         let t0 = Instant::now();
         let mut m = HoldMachine::new(HOLD);
         m.press(set(&[L5, R5]), t0);
-        m.release(0x130); // inny przycisk nie rozbraja
+        m.release(0x130); // another button does not disarm
         assert!(matches!(m.poll(t0), Poll::Wait(_)));
         m.release(R5);
         assert_eq!(m.poll(t0 + Duration::from_secs(2)), Poll::Idle);
@@ -2242,14 +2385,14 @@ mod tests {
         m.set_kind("/dev/hidraw3".into(), PadKind::Deck);
         m.set_kind("/dev/input/event9".into(), PadKind::Pad);
         for dev in ["/dev/hidraw3", "/dev/input/event9"] {
-            // samo View+Menu to dyktowanie, nie fidbek
+            // View+Menu alone is dictation, not feedback
             m.on_change(&press(VIEW, true, &[VIEW], dev), t0, || Some("konsole".into()));
             m.on_change(&press(MENU, true, &[VIEW, MENU], dev), t0, || Some("konsole".into()));
             assert_eq!(m.poll(t0), Poll::Idle, "{dev}: View+Menu nie uzbraja fidbeku");
             m.on_change(&press(MENU, false, &[VIEW], dev), t0, || None);
             m.on_change(&press(VIEW, false, &[], dev), t0, || None);
         }
-        // Deck: L4 samo (przełączanie aplikacji w saltilo) nic nie robi, L4+R4 uzbraja
+        // Deck: L4 alone (application switching in saltilo) does nothing, L4+R4 arms
         let deck = "/dev/hidraw3";
         m.on_change(&press(L4, true, &[L4], deck), t0, || Some("konsole".into()));
         assert_eq!(m.poll(t0 + HOLD), Poll::Idle, "Deck: samo L4 to nie fidbek");
@@ -2261,14 +2404,14 @@ mod tests {
         m.on_change(&press(R4, false, &[L4], deck), t0, || None);
         assert_eq!(m.poll(t0), Poll::Idle, "puszczenie którejś łopatki rozbraja");
         m.on_change(&press(L4, false, &[], deck), t0, || None);
-        // Deck: dawne skróty (L2+R2+View+Menu, L5+R5) już nie
+        // Deck: the old shortcuts (L2+R2+View+Menu, L5+R5) no more
         m.on_change(&press(MENU, true, &[R2, L2, VIEW, MENU], deck), t0, || None);
         assert_eq!(m.poll(t0), Poll::Idle, "Deck: L2+R2+View+Menu nie jest już skrótem");
         m.on_change(&press(MENU, false, &[], deck), t0, || None);
         m.on_change(&press(R5, true, &[L5, R5], deck), t0, || None);
         assert_eq!(m.poll(t0), Poll::Idle, "Deck: L5+R5 nie jest skrótem");
         m.on_change(&press(R5, false, &[], deck), t0, || None);
-        // zwykły pad: R2, L2, View, Menu — uzbrojone dopiero z całą czwórką
+        // regular gamepad: R2, L2, View, Menu — armed only with all four
         let dev = "/dev/input/event9";
         m.on_change(&press(R2, true, &[R2], dev), t0, || Some("konsole".into()));
         m.on_change(&press(L2, true, &[R2, L2], dev), t0, || None);
@@ -2278,6 +2421,45 @@ mod tests {
         assert!(matches!(m.poll(t0), Poll::Wait(_)), "pad: L2+R2+View+Menu uzbraja");
         m.on_change(&press(MENU, false, &[R2, L2, VIEW], dev), t0, || None);
         assert_eq!(m.poll(t0), Poll::Idle);
+    }
+
+    #[test]
+    fn extra_shortcut_l3_plus_r3_works_next_to_the_main_one() {
+        const R1: u16 = 318; // R3
+        const L3: u16 = 317;
+        let t0 = Instant::now();
+        let mut m = Matcher::new(Arc::new(FidbekMap::default()), HOLD);
+        m.set_kind("/dev/hidraw3".into(), PadKind::Deck);
+        m.set_kind("/dev/input/event9".into(), PadKind::Pad);
+        for dev in ["/dev/hidraw3", "/dev/input/event9"] {
+            m.on_change(&press(R1, true, &[R1], dev), t0, || Some("mpv".into()));
+            assert_eq!(m.poll(t0), Poll::Idle, "{dev}: samo R3 to nie fidbek");
+            m.on_change(&press(L3, true, &[R1, L3], dev), t0, || Some("mpv".into()));
+            assert!(matches!(m.poll(t0), Poll::Wait(_)), "{dev}: L3+R3 uzbraja");
+            assert_eq!(m.poll(t0 + HOLD), Poll::Fire, "{dev}: po przytrzymaniu strzela");
+            m.on_change(&press(L3, false, &[R1], dev), t0 + HOLD, || None);
+            m.on_change(&press(R1, false, &[], dev), t0 + HOLD, || None);
+        }
+        // główny skrót Decka działa dalej obok dodatkowego
+        m.on_change(&press(R4, true, &[L4, R4], "/dev/hidraw3"), t0, || Some("mpv".into()));
+        assert!(matches!(m.poll(t0), Poll::Wait(_)), "Deck: L4+R4 nadal uzbraja");
+    }
+
+    #[test]
+    fn extra_shortcut_follows_the_main_one_and_the_config_can_replace_or_drop_it() {
+        // fidbek wyłączony w aplikacji (pusta główna) wyłącza też dodatkowy
+        let map = FidbekMap::from_json(r#"{"fidbek": {"aplikacje": {"konsole": []}}}"#).unwrap();
+        assert!(map.combos_for(Some("konsole"), PadKind::Deck).is_empty());
+        assert_eq!(map.combos_for(Some("vivaldi-stable"), PadKind::Deck).len(), 2);
+        // pusta lista `dodatkowe` zostawia sam główny
+        let map = FidbekMap::from_json(r#"{"fidbek": {"dodatkowe": []}}"#).unwrap();
+        assert_eq!(map.combos_for(None, PadKind::Pad).len(), 1);
+        // własny dodatkowy zastępuje wbudowany
+        let map = FidbekMap::from_json(r#"{"fidbek": {"dodatkowe": [["BTN_TL", "BTN_THUMBR"]]}}"#).unwrap();
+        let combos = map.combos_for(None, PadKind::Deck);
+        assert_eq!(combos.len(), 2);
+        assert_eq!(combos[1], &codes(&["BTN_TL", "BTN_THUMBR"]));
+        assert!(map.candidates().contains(&318));
     }
 
     #[test]
@@ -2309,7 +2491,7 @@ mod tests {
         assert!(matches!(m.poll(t0), Poll::Wait(_)));
     }
 
-    // ── cykl ──
+    // ── cycle ──
 
     #[test]
     fn flow_start_stop_deliver() {
@@ -2331,7 +2513,7 @@ mod tests {
     fn flow_ignores_foreign_recordings_and_results() {
         let t0 = Instant::now();
         let mut f = Flow::new();
-        f.event(&state(RecordingState::Recording)); // zwykłe dyktowanie
+        f.event(&state(RecordingState::Recording)); // regular dictation
         assert_eq!(f.decide(t0), HitAction::Ignore);
         assert_eq!(f.event(&result("cudze dyktowanie")), Outcome::None);
         f.event(&state(RecordingState::Processing));
@@ -2362,7 +2544,7 @@ mod tests {
         f.event(&state(RecordingState::Recording));
         assert_eq!(f.event(&state(RecordingState::Idle)), Outcome::None);
         assert!(f.is_idle());
-        // start odrzucony (pełna kolejka): Recording nigdy nie przyszło
+        // start rejected (full queue): Recording never came
         assert_eq!(f.decide(t0), HitAction::Start);
         assert_eq!(f.decide(t0 + Duration::from_secs(1)), HitAction::Ignore);
         assert_eq!(f.decide(t0 + STARTING_TIMEOUT + Duration::from_millis(1)), HitAction::Start);
@@ -2377,7 +2559,7 @@ mod tests {
         assert!(!f.debounced(t0 + Duration::from_millis(401)));
     }
 
-    // ── prośba ──
+    // ── request ──
 
     fn info(class: &str, title: &str) -> WindowInfo {
         WindowInfo {
@@ -2393,11 +2575,11 @@ mod tests {
         let c = make_ctx(&m, &info("konsole", "bash — Konsole"), "1-deck-0000ab".into(), 7, None);
         assert_eq!(c.app, "steamdeck");
         assert_eq!(c.ekran, json!({"widok": "bash — Konsole", "okno": "konsole", "tytul_okna": "bash — Konsole"}));
-        // tytuł równy klasie nie powtarza się
+        // a title equal to the class is not repeated
         let c = make_ctx(&m, &info("audilo", "Audilo"), "x".into(), 7, None);
         assert_eq!(c.ekran, json!({"widok": "Audilo", "okno": "audilo"}));
         assert_eq!(c.app, "audilo");
-        // bez tytułu i klasy
+        // without title and class
         let c = make_ctx(&m, &info("", ""), "x".into(), 7, None);
         assert_eq!(c.ekran, json!({"widok": "?", "okno": "?"}));
         assert_eq!(c.app, "steamdeck");
@@ -2453,7 +2635,7 @@ mod tests {
         assert_eq!(req["zrzut"], "9-deck-00ff00-zrzut.png");
         assert_eq!(req["typ"], "fidbek");
         assert_eq!(std::fs::read(root.join(".spektilo/fidbek/9-deck-00ff00-zrzut.png")).unwrap(), b"PNG");
-        // żadnych niedokończonych plików
+        // no unfinished files
         for dir in ["petoj", "fidbek"] {
             for e in std::fs::read_dir(root.join(".spektilo").join(dir)).unwrap() {
                 assert!(!e.unwrap().file_name().to_string_lossy().ends_with(".part"));
@@ -2462,7 +2644,7 @@ mod tests {
         c.discard();
         assert!(!root.join("zrzut.png").exists(), "lokalny zrzut zdjęty z katalogu");
         assert!(root.join("zrzuty/9-deck-00ff00.png").is_file(), "zrzut w archiwum podglądu (TASK-86)");
-        // znaczniki czasu kroków (TASK-86.6): prośba niesie czasy z Decka i czas zapisu
+        // step timestamps (TASK-86.6): the request carries the Deck's timings and the write time
         let c2 = make_ctx(&FidbekMap::default(), &info("konsole", ""), "9-deck-00ff01".into(), 9, None);
         send_request_timed(&root, &c2, "Uwaga do aplikacji.", true, Some(json!({"tekst": 12.5, "nagranie_koniec": 10.25}))).unwrap();
         let req: Value =
@@ -2498,7 +2680,7 @@ mod tests {
                 Proposal { title: "Filtr po kanale".into(), description: "x".into(), kind: "uwaga".into() },
             ])
         );
-        // pusta lista albo brak propozycji = zwykły tiket
+        // an empty list or no proposals = a regular ticket
         assert!(matches!(parse_reply(r#"{"stan":"gotowe","opis":"TASK-1 — x","wynik":{"propozycje":[]}}"#).unwrap(), Reply::Done(_)));
         assert!(matches!(parse_reply(r#"{"stan":"przyjeta","wynik":{"propozycje":[{"tytul":"x"}]}}"#).unwrap(), Reply::Pending));
     }
@@ -2531,14 +2713,14 @@ mod tests {
     fn send_request_without_screenshot_and_failures() {
         let root = scratch("send2");
         let c = make_ctx(&FidbekMap::default(), &info("konsole", ""), "1-deck-000001".into(), 1, None);
-        // brak folderu .spektilo
+        // no .spektilo folder
         let e = send_request(&root, &c, "Uwaga do aplikacji.").unwrap_err();
         assert!(e.contains("brak folderu biblioteki"), "{e}");
         std::fs::create_dir_all(root.join(".spektilo")).unwrap();
-        // za krótka uwaga: nic nie zapisane
+        // note too short: nothing written
         assert!(send_request(&root, &c, "ee").is_err());
         assert!(!root.join(".spektilo/petoj").exists());
-        // bez zrzutu: sama prośba, bez pola `zrzut`
+        // without a screenshot: just the request, without the `zrzut` field
         send_request(&root, &c, "Uwaga do aplikacji.").unwrap();
         let req: Value =
             serde_json::from_slice(&std::fs::read(root.join(".spektilo/petoj/1-deck-000001.json")).unwrap()).unwrap();
@@ -2547,7 +2729,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    // ── okno i skrót ──
+    // ── window and shortcut ──
 
     struct FakeRunner {
         calls: std::cell::RefCell<Vec<(String, Vec<String>, Option<String>)>>,
@@ -2607,7 +2789,7 @@ mod tests {
         assert_eq!(calls[0].2.as_deref(), Some(":1"));
     }
 
-    // ── przytrzymanie: start na hold, stop na puszczenie ──
+    // ── hold: start on hold, stop on release ──
 
     #[test]
     fn releasing_a_fired_combo_is_reported_once_and_early_release_is_not() {
@@ -2686,7 +2868,7 @@ mod tests {
         );
     }
 
-    // ── odpowiedź serwera ──
+    // ── server response ──
 
     #[test]
     fn reply_states_map_to_pending_done_failed() {
@@ -2724,9 +2906,9 @@ mod tests {
         let mk = |name: &str| std::fs::write(dir.join(format!("{SENT_MARKER_PREFIX}{name}")), b"").unwrap();
         mk("1795641587-deck-c430f8");
         mk("1795641588-deck-aaaaaa");
-        mk("zły id.json"); // id spoza dozwolonych znaków: usunięty, nie zwrócony
-        std::fs::write(dir.join("fidbek-okno.json"), b"{}").unwrap(); // cudzy plik zostaje
-        std::fs::create_dir(dir.join(format!("{SENT_MARKER_PREFIX}katalog"))).unwrap(); // katalog nie jest znacznikiem
+        mk("zły id.json"); // an id outside the allowed characters: removed, not returned
+        std::fs::write(dir.join("fidbek-okno.json"), b"{}").unwrap(); // someone else's file stays
+        std::fs::create_dir(dir.join(format!("{SENT_MARKER_PREFIX}katalog"))).unwrap(); // a directory is not a marker
 
         let ids = take_sent_markers(&dir, SystemTime::now());
         assert_eq!(ids, vec!["1795641587-deck-c430f8".to_owned(), "1795641588-deck-aaaaaa".to_owned()]);
@@ -2799,6 +2981,7 @@ mod tests {
             toggle: false,
             tikety: None,
             screenshot: true,
+            tiketilo: None,
         }
         .with_panel();
         let notes = Notes(opts.notes.clone());
@@ -2809,7 +2992,7 @@ mod tests {
             Note::Show { kind: NoteKind::Waiting, text: "Wysłano".into(), ttl: Some(Duration::from_secs(1)) }
         );
         assert_eq!(rx.try_recv().unwrap(), Note::Hide);
-        Notes(None).show(NoteKind::Ok, "nic", None); // bez panelu nie panikuje
+        Notes(None).show(NoteKind::Ok, "nic", None); // without a panel it does not panic
     }
 
     fn prop(title: &str) -> Proposal {
@@ -2822,24 +3005,24 @@ mod tests {
         assert_eq!(ReviewKey::from_press(BACK_L5, false), Some(ReviewKey::Toggle));
         assert_eq!(ReviewKey::from_press(BACK_R5, true), Some(ReviewKey::Approve));
         assert_eq!(ReviewKey::from_press(BACK_L5, true), Some(ReviewKey::Dismiss));
-        // L4/R4 przełączają aplikacje, A/B/≡ trafiałyby do aplikacji z fokusem — żaden nie steruje przeglądem
+        // L4/R4 switch applications, A/B/≡ would reach the focused application — none controls the review
         for name in ["DECK_L4", "DECK_R4", "BTN_SOUTH", "BTN_EAST"] {
             if let Some(code) = btn_code(name) {
                 assert_eq!(ReviewKey::from_press(code, false), None, "{name}");
                 assert_eq!(ReviewKey::from_press(code, true), None, "{name}");
             }
         }
-        // kody w tabeli przycisków zgadzają się ze stałymi
+        // codes in the button table agree with the constants
         assert_eq!(btn_code("DECK_L5"), Some(BACK_L5));
         assert_eq!(btn_code("DECK_R5"), Some(BACK_R5));
         assert_eq!(btn_code("BTN_C"), Some(PAD_L));
         assert_eq!(btn_code("BTN_Z"), Some(PAD_R));
-        // 8BitDo: małe przyciski „L4/R4” sterują przeglądem tak samo jak L5/R5 na Decku
+        // 8BitDo: the small buttons „L4/R4” control the review the same as L5/R5 on the Deck
         assert_eq!(ReviewKey::from_press(PAD_R, false), Some(ReviewKey::Next));
         assert_eq!(ReviewKey::from_press(PAD_L, false), Some(ReviewKey::Toggle));
         assert_eq!(ReviewKey::from_press(PAD_R, true), Some(ReviewKey::Approve));
         assert_eq!(ReviewKey::from_press(PAD_L, true), Some(ReviewKey::Dismiss));
-        // Y (część skrótu otwierającego) nie steruje przeglądem
+        // Y (part of the opening shortcut) does not control the review
         assert_eq!(ReviewKey::from_press(btn_code("BTN_NORTH").unwrap(), false), None);
     }
 
@@ -2862,18 +3045,18 @@ mod tests {
     fn review_pad_chord_and_foreign_buttons_do_nothing() {
         let t0 = Instant::now();
         let mut p = ReviewPad::default();
-        // akord L5+R5 (np. dalszy ciąg przytrzymania, które otworzyło przegląd) nie steruje listą
+        // an L5+R5 chord (e.g. a continuation of the hold that opened the review) does not control the list
         p.press(BACK_L5, t0);
         p.press(BACK_R5, t0);
         assert_eq!(p.release(BACK_R5), None);
         assert_eq!(p.release(BACK_L5), None);
         assert_eq!(p.poll(t0 + REVIEW_LONG * 2), None);
-        // inne przyciski są ignorowane
+        // other buttons are ignored
         p.press(0x130, t0);
         assert_eq!(p.release(0x130), None);
-        // puszczenie przycisku, którego naciśnięcia nie widzieliśmy (trzymany od przed przeglądem)
+        // release of a button whose press we did not see (held from before the review)
         assert_eq!(p.release(BACK_R5), None);
-        // po akordzie następne naciśnięcie znów działa
+        // after a chord the next press works again
         p.press(BACK_R5, t0);
         assert_eq!(p.release(BACK_R5), Some(ReviewKey::Next));
     }
@@ -2896,10 +3079,10 @@ mod tests {
         assert!(v.items.iter().all(|i| i.selected), "po załadowaniu wszystko zaznaczone");
         assert_eq!((v.cursor, v.status.as_str()), (0, ""));
         assert_eq!(r.key(ReviewKey::Next), ReviewAct::Redraw);
-        assert_eq!(r.key(ReviewKey::Toggle), ReviewAct::Redraw); // odznacza B
+        assert_eq!(r.key(ReviewKey::Toggle), ReviewAct::Redraw); // deselects B
         assert_eq!(r.view().cursor, 1);
         assert_eq!(r.key(ReviewKey::Next), ReviewAct::Redraw);
-        assert_eq!(r.key(ReviewKey::Next), ReviewAct::Redraw); // wraca na A
+        assert_eq!(r.key(ReviewKey::Next), ReviewAct::Redraw); // returns to A
         assert_eq!(r.view().cursor, 0);
         assert_eq!(r.key(ReviewKey::Approve), ReviewAct::Approve(vec![0, 2]));
     }
@@ -2911,7 +3094,7 @@ mod tests {
         assert_eq!(r.key(ReviewKey::Toggle), ReviewAct::Redraw);
         assert_eq!(r.key(ReviewKey::Approve), ReviewAct::Redraw);
         assert!(r.view().status.contains("Zaznacz"), "{:?}", r.view().status);
-        // następny przycisk zdejmuje komunikat
+        // the next button clears the message
         assert_eq!(r.key(ReviewKey::Toggle), ReviewAct::Redraw);
         assert_eq!(r.view().status, "");
     }
@@ -2927,6 +3110,7 @@ mod tests {
             toggle: true,
             tikety: None,
             screenshot: true,
+            tiketilo: None,
         }
         .with_panel();
         let notes = Notes(opts.notes.clone());
@@ -2937,5 +3121,168 @@ mod tests {
             Note::Review(v) => assert_eq!(v.items[0].title, "A"),
             other => panic!("{other:?}"),
         }
+    }
+
+    // ── Tiketilo mode (TASK-13) ──
+
+    #[test]
+    fn tap_mode_without_a_review_surface_sends_a_single_ticket_not_proposals() {
+        let mut cfg = Config::default();
+        cfg.fidbek_przelacznik = true;
+        let o = Options::from_config(&cfg);
+        assert!(o.toggle, "fidbek_przelacznik daje zdarzenia stuknięcia");
+        assert!(o.window.is_none() && o.tikety.is_none());
+        assert!(!o.proposes(), "nie ma gdzie przejrzeć propozycji, więc uwaga idzie jako jeden tiket");
+        cfg.fidbek_tikety_cmd = Some("steam steam://rungameid/1".into());
+        assert!(Options::from_config(&cfg).proposes(), "z aplikacją Tikety propozycje wracają jak dotąd");
+    }
+
+    #[test]
+    fn tiketilo_options_follow_config_and_force_the_toggle_events() {
+        let mut cfg = Config::default();
+        let o = Options::from_config(&cfg);
+        assert!(o.tiketilo.is_none() && !o.toggle, "domyślnie nic się nie zmienia: stary fidbek");
+        cfg.tiketilo_okno = true;
+        let o = Options::from_config(&cfg);
+        assert!(o.toggle, "tiketilo korzysta ze zdarzeń przełącznika (stuk, przytrzymanie)");
+        if let Some(tk) = o.tiketilo {
+            assert_eq!(tk.argv, ["diktilo-okno", "--tiketilo"]);
+        }
+        cfg.tiketilo_okno_cmd = Some("diktilo-okno-box --tiketilo".into());
+        if let Some(tk) = Options::from_config(&cfg).tiketilo {
+            assert_eq!(tk.argv, ["diktilo-okno-box", "--tiketilo"]);
+        }
+        assert!(is_own_window_class(Some("diktilo-okno")) && is_own_window_class(Some("Diktilo-Okno")));
+        assert!(!is_own_window_class(Some("konsole")) && !is_own_window_class(None));
+    }
+
+    /// Waits for the first panel message satisfying the condition (skips earlier ones: e.g. `Hide` on a tap).
+    async fn wait_note(rx: &std_mpsc::Receiver<Note>, want: impl Fn(&Note) -> bool) -> Note {
+        for _ in 0..500 {
+            while let Ok(n) = rx.try_recv() {
+                if want(&n) {
+                    return n;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("oczekiwany komunikat panelu nie przyszedł");
+    }
+
+    fn ticket(text: &str) -> Note {
+        Note::Show { kind: NoteKind::Ticket, text: text.into(), ttl: Some(NOTE_LIMIT) }
+    }
+
+    async fn wait_for_handoff(dir: &Path) -> crate::tiketilo::Handoff {
+        for _ in 0..500 {
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+            if let Some(h) = crate::tiketilo::read_handoff(dir, now) {
+                return h;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("przekazanie nie powstało");
+    }
+
+    fn tiketilo_options(dir: &Path) -> (Options, std_mpsc::Receiver<Note>) {
+        Options {
+            root: dir.join("biblioteka"),
+            map: Arc::new(FidbekMap::default()),
+            feedback: FeedbackMode::Notify,
+            notes: None,
+            window: None,
+            toggle: true,
+            tikety: None,
+            screenshot: true,
+            // `true` (a program with no effect) poses as the tiketilo window
+            tiketilo: Some(crate::tiketilo::Mode { dir: dir.to_path_buf(), argv: vec!["true".into()] }),
+        }
+        .with_panel()
+    }
+
+    #[tokio::test]
+    async fn tiketilo_records_with_live_text_in_the_pill_and_hands_the_text_to_the_window() {
+        let dir = scratch("tiketilo-obieg");
+        let (opts, notes) = tiketilo_options(&dir);
+        let (pad_tx, pad_rx) = mpsc::unbounded_channel();
+        let (ev_tx, ev_rx) = broadcast::channel(32);
+        let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel();
+        let task = tokio::spawn(run(opts, pad_rx, ev_rx, ctl_tx, Arc::new(AtomicBool::new(false))));
+
+        // shortcut tap: recording starts at once, the „Uwaga do tiketu” (Ticket note) pill, no screenshot
+        pad_tx.send(PadEvent::Tap).unwrap();
+        assert_eq!(ctl_rx.recv().await, Some(ControlCommand::StartFile));
+        wait_note(&notes, |n| *n == ticket("")).await;
+        ev_tx.send(state(RecordingState::Recording)).unwrap();
+        ev_tx.send(Event::LiveText { text: "pierwsze słowa".into() }).unwrap();
+        ev_tx.send(Event::LiveText { text: "pierwsze słowa uwagi".into() }).unwrap();
+        // live text goes to the overlay pill (dictation visible only there)
+        wait_note(&notes, |n| *n == ticket("pierwsze słowa")).await;
+        wait_note(&notes, |n| *n == ticket("pierwsze słowa uwagi")).await;
+        // the next press ends the recording
+        pad_tx.send(PadEvent::Down).unwrap();
+        assert_eq!(ctl_rx.recv().await, Some(ControlCommand::Stop));
+        wait_note(&notes, |n| matches!(n, Note::Show { kind: NoteKind::Waiting, .. })).await;
+        ev_tx.send(state(RecordingState::Processing)).unwrap();
+        ev_tx.send(result("podyktowana uwaga do tiketu")).unwrap();
+
+        let h = wait_for_handoff(&dir).await;
+        assert_eq!(h.tekst, "podyktowana uwaga do tiketu");
+        wait_note(&notes, |n| matches!(n, Note::Show { kind: NoteKind::Ok, .. })).await; // „Otwieram tiketilo…” (Opening tiketilo…)
+        // nothing went to the yt-smart server nor took a screenshot
+        assert!(!dir.join("biblioteka").exists(), "żadnej prośby fidbek w folderze Syncthinga");
+        let shots: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with("zrzut-"))
+            .collect();
+        assert!(shots.is_empty(), "bez zrzutu ekranu");
+        drop(pad_tx);
+        let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+    }
+
+    #[tokio::test]
+    async fn tiketilo_hold_opens_the_window_without_dictation_and_failures_leave_no_window() {
+        let dir = scratch("tiketilo-przytrzymanie");
+        let (opts, notes) = tiketilo_options(&dir);
+        let (pad_tx, pad_rx) = mpsc::unbounded_channel();
+        let (ev_tx, ev_rx) = broadcast::channel(32);
+        let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel();
+        let task = tokio::spawn(run(opts, pad_rx, ev_rx, ctl_tx, Arc::new(AtomicBool::new(false))));
+
+        // hold when idle: a window without dictation (empty text); the review progress bar does not show
+        pad_tx.send(PadEvent::Progress).unwrap();
+        pad_tx.send(PadEvent::Held).unwrap();
+        let h = wait_for_handoff(&dir).await;
+        assert!(h.tekst.is_empty());
+        wait_note(&notes, |n| matches!(n, Note::Show { kind: NoteKind::Ok, .. })).await;
+        while let Ok(n) = notes.try_recv() {
+            assert!(!matches!(n, Note::Show { kind: NoteKind::Hold, .. }), "w trybie Tiketilo nie ma paska przeglądu");
+        }
+
+        // a cancelled recording hides the „Uwaga do tiketu” (Ticket note) pill
+        crate::tiketilo::clear_handoff(&dir);
+        pad_tx.send(PadEvent::Tap).unwrap();
+        assert_eq!(ctl_rx.recv().await, Some(ControlCommand::StartFile));
+        wait_note(&notes, |n| *n == ticket("")).await;
+        ev_tx.send(state(RecordingState::Recording)).unwrap();
+        ev_tx.send(state(RecordingState::Idle)).unwrap();
+        wait_note(&notes, |n| *n == Note::Hide).await;
+
+        // nothing recognised: an error message and no window
+        tokio::time::sleep(DEBOUNCE + Duration::from_millis(100)).await; // taps closer than DEBOUNCE are bounce
+        pad_tx.send(PadEvent::Tap).unwrap();
+        assert_eq!(ctl_rx.recv().await, Some(ControlCommand::StartFile));
+        ev_tx.send(state(RecordingState::Recording)).unwrap();
+        ev_tx.send(Event::LiveText { text: "szum".into() }).unwrap();
+        wait_note(&notes, |n| *n == ticket("szum")).await; // the recording is already in progress in the cycle machine
+        pad_tx.send(PadEvent::Down).unwrap();
+        assert_eq!(ctl_rx.recv().await, Some(ControlCommand::Stop));
+        ev_tx.send(state(RecordingState::Processing)).unwrap();
+        ev_tx.send(result("   ")).unwrap();
+        wait_note(&notes, |n| matches!(n, Note::Show { kind: NoteKind::Error, .. })).await;
+        assert!(!crate::tiketilo::handoff_path(&dir).exists());
+        drop(pad_tx);
+        let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
     }
 }

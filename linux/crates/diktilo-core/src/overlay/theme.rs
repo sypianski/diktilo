@@ -1,13 +1,13 @@
-//! Barwy pigułki zależne od aplikacji, do której trafi dyktowany tekst.
+//! Pill colours depending on the application the dictated text goes to.
 //!
-//! Pigułka ma wyglądać jak część okna, w którym się dyktuje: w Konsole (a więc i w Herdrze,
-//! który w nim działa) jest granatowa jak motyw Tokyo Night i pisze czcionką terminala, w
-//! pozostałych aplikacjach zostaje ciepły „Notch” z Maka z Alegreyą. Aplikację rozpoznaje klasa okna z fokusem w chwili startu nagrania
-//! ([`crate::focus::focused_app_class_with`]); zmieniają się pięć barw (w tym kropka nagrywania)
-//! i krój pisma, a zielony ptaszek i pomarańczowy błąd zostają takie same w każdej aplikacji.
+//! The pill should look like part of the window you are dictating in: in Konsole (and so in Herdr,
+//! which runs in it) it is navy like the Tokyo Night theme and uses the terminal font, in
+//! other applications the warm "Notch" from the Mac client with Alegreya stays. The application is recognised by the class of the focused window at the moment recording starts
+//! ([`crate::focus::focused_app_class_with`]); five colours change (including the recording dot)
+//! and the typeface, while the green check mark and the orange error stay the same in every application.
 //!
-//! Wbudowane są barwy z [`ThemeBook::builtin`]; własne i nadpisania wczytuje
-//! `kolory.toml` obok `config.toml` (sekcja = klasa okna małymi literami, pola opcjonalne):
+//! Built-in colours come from [`ThemeBook::builtin`]; custom ones and overrides are loaded from
+//! `kolory.toml` next to `config.toml` (section = window class in lowercase, optional fields):
 //!
 //! ```toml
 //! [konsole]
@@ -15,20 +15,20 @@
 //! ink        = "#C0CAF5"
 //! rule       = "#414868"
 //! accent     = "#FF9E64"
-//! rec        = "#F7768E"                             # kropka nagrywania
-//! font       = "FantasqueSansM Nerd Font Mono"   # nazwa rodziny albo ścieżka do pliku
+//! rec        = "#F7768E"                             # recording dot
+//! font       = "FantasqueSansM Nerd Font Mono"   # family name or path to a file
 //! ```
 //!
-//! Czcionki nie ma w pliku? Dla `konsole` nazwę bierze się z domyślnego profilu Konsole
-//! ([`konsole_font_family`]), więc pigułka pisze tym samym krojem co terminal i Herdr.
+//! No font in the file? For `konsole` the name is taken from the default Konsole profile
+//! ([`konsole_font_family`]), so the pill writes in the same typeface as the terminal and Herdr.
 //!
-//! Barwy `konsole` nie są na sztywno: przy starcie nagrania [`live_terminal_theme`] pyta
-//! Konsole o profil bieżącej sesji (a gdy się nie da — o domyślny z `konsolerc`), czyta jego
-//! schemat kolorów i składa z niego motyw ([`theme_from_scheme`]): tło, tekst, linia i kropka
-//! nagrywania wprost ze schematu, akcent z jasnego „żółtego” (`Color3Intense`) dosuniętego do
-//! kontrastu z tłem. Dzięki temu nocny i dzienny profil (przełączane przez `sunilo`; Herdr
-//! idzie za tłem terminala, `theme.auto_switch`) dają własny akcent. Wbudowany Tokyo Night to
-//! tylko zapas, gdy schematu nie da się odczytać; `kolory.toml` nadpisuje pojedyncze pola.
+//! The `konsole` colours are not hard-coded: at the start of recording [`live_terminal_theme`] asks
+//! Konsole for the profile of the current session (and when that is not possible — for the default one from `konsolerc`), reads its
+//! colour scheme and builds a theme from it ([`theme_from_scheme`]): background, text, line and recording
+//! dot straight from the scheme, the accent from the bright "yellow" (`Color3Intense`) pushed toward
+//! contrast with the background. Thanks to that the night and day profiles (switched by `sunilo`; Herdr
+//! follows the terminal background, `theme.auto_switch`) each give their own accent. The built-in Tokyo Night is
+//! only a fallback when the scheme cannot be read; `kolory.toml` overrides single fields.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -39,26 +39,26 @@ use crate::focus::{CommandRunner, SystemRunner};
 
 type Rgb = [u8; 3];
 
-/// Pięć barw i krój pisma zmieniane per aplikacja.
+/// Five colours and a typeface changed per application.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Theme {
-    /// Tło pigułki.
+    /// Pill background.
     pub background: Rgb,
-    /// Etykieta i tekst transkrypcji.
+    /// Label and transcription text.
     pub ink: Rgb,
-    /// Przerywana linia nad tekstem.
+    /// Dashed line above the text.
     pub rule: Rgb,
-    /// Łuk „Przetwarzam…” i słupki fali.
+    /// The "Przetwarzam…" ("Processing…") arc and the wave bars.
     pub accent: Rgb,
-    /// Kropka nagrywania.
+    /// Recording dot.
     pub rec: Rgb,
-    /// Krój pisma: nazwa rodziny (rozwiązywana przez fontconfig) albo ścieżka do pliku
-    /// (`/…`, `~/…`). `None` = wbudowana Alegreya Sans.
+    /// Typeface: a family name (resolved by fontconfig) or a path to a file
+    /// (`/…`, `~/…`). `None` = the built-in Alegreya Sans.
     pub font: Option<String>,
 }
 
 impl Default for Theme {
-    /// Ciepły „Notch” z klienta na Maka (węgiel, atrament, bursztyn).
+    /// Warm "Notch" from the Mac client (charcoal, ink, amber).
     fn default() -> Self {
         Self {
             background: [0x1E, 0x1B, 0x18],
@@ -71,33 +71,33 @@ impl Default for Theme {
     }
 }
 
-/// O ile akcent jest przygaszony w tekście, który już był w polu: udział tła w mieszance.
-/// Tło ciemne → akcent ciemnieje, jasne → jaśnieje, więc stary tekst jest tym samym kolorem
-/// co nowy, tylko mniej wyrazistym.
+/// How much the accent is dimmed in text that was already in the field: the share of the background in the mix.
+/// Dark background → the accent darkens, light → it lightens, so old text is the same colour
+/// as the new, just less vivid.
 const ACCENT_DIM: f32 = 0.45;
 
-/// Minimalny kontrast akcentu do tła (WCAG: 3:1 dla dużego/graficznego elementu).
+/// Minimum contrast of the accent against the background (WCAG: 3:1 for a large/graphical element).
 const ACCENT_MIN_CONTRAST: f32 = 3.0;
 
 impl Theme {
-    /// Akcent przygaszony w stronę tła ([`ACCENT_DIM`]): barwa tekstu, który był w polu przed
-    /// dyktowaniem (nowy tekst ma pełny `accent`).
+    /// Accent dimmed toward the background ([`ACCENT_DIM`]): the colour of text that was in the field before
+    /// dictation (new text has the full `accent`).
     pub fn dimmed(&self) -> Rgb {
         mix(self.accent, self.background, ACCENT_DIM)
     }
 
-    /// Tokyo Night — ten sam schemat co `TokyoNight.colorscheme` Konsole na Decku.
+    /// Tokyo Night — the same scheme as Konsole's `TokyoNight.colorscheme` on the Deck.
     pub const TOKYO_NIGHT: Theme = Theme {
         background: [0x1A, 0x1B, 0x26],
         ink: [0xC0, 0xCA, 0xF5],
         rule: [0x41, 0x48, 0x68],
-        accent: [0xFF, 0x9E, 0x64], // pomarańcz Tokyo Night: mocny kontrast do granatu i niebieskiego tekstu
-        rec: [0xF7, 0x76, 0x8E],    // czerwień Tokyo Night — mniej krzycząca niż E5484D na granacie
+        accent: [0xFF, 0x9E, 0x64], // Tokyo Night orange: strong contrast to the navy and blue text
+        rec: [0xF7, 0x76, 0x8E],    // Tokyo Night red — less loud than E5484D on navy
         font: None,
     };
 }
 
-/// Sekcja `kolory.toml`; brakujące pola dziedziczą po barwach wbudowanych (albo domyślnych).
+/// A `kolory.toml` section; missing fields inherit from the built-in (or default) colours.
 #[derive(Debug, Default, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ThemePatch {
@@ -131,7 +131,7 @@ impl ThemePatch {
     }
 }
 
-/// `#RRGGBB` albo `RRGGBB`.
+/// `#RRGGBB` or `RRGGBB`.
 pub fn parse_hex(s: &str) -> Option<Rgb> {
     let h = s.trim().trim_start_matches('#');
     if h.len() != 6 || !h.is_ascii() {
@@ -141,16 +141,16 @@ pub fn parse_hex(s: &str) -> Option<Rgb> {
     Some([byte(0)?, byte(2)?, byte(4)?])
 }
 
-/// Klasa okna → barwy.
+/// Window class → colours.
 #[derive(Debug, Clone)]
 pub struct ThemeBook {
     by_class: BTreeMap<String, Theme>,
-    /// Surowe sekcje z `kolory.toml` — nakładane na barwy żywe z terminala.
+    /// Raw sections from `kolory.toml` — layered over the live colours from the terminal.
     patches: BTreeMap<String, ThemePatch>,
 }
 
 impl ThemeBook {
-    /// Tylko barwy wbudowane: terminal (`konsole`), bez czytania czegokolwiek z dysku.
+    /// Built-in colours only: the terminal (`konsole`), without reading anything from disk.
     pub fn builtin() -> Self {
         Self::builtin_with_terminal_font(None)
     }
@@ -161,8 +161,8 @@ impl ThemeBook {
         Self { by_class, patches: BTreeMap::new() }
     }
 
-    /// Barwy wbudowane (z czcionką z profilu Konsole) + `kolory.toml` (brak pliku = same
-    /// wbudowane). Zły plik lub zła sekcja nie psuje nakładki: ostrzeżenie w logu i pominięcie.
+    /// Built-in colours (with the font from the Konsole profile) + `kolory.toml` (no file = just
+    /// the built-in ones). A bad file or a bad section does not break the overlay: a warning in the log and it is skipped.
     pub fn load(path: &Path) -> Self {
         let mut book = Self::builtin_with_terminal_font(konsole_font_family());
         match std::fs::read_to_string(path) {
@@ -194,7 +194,7 @@ impl ThemeBook {
         }
     }
 
-    /// Barwy dla klasy okna (`None` albo nieznana klasa → domyślne).
+    /// Colours for a window class (`None` or an unknown class → defaults).
     pub fn for_class(&self, class: Option<&str>) -> Theme {
         class
             .and_then(|c| self.by_class.get(&c.to_lowercase()))
@@ -202,10 +202,10 @@ impl ThemeBook {
             .unwrap_or_default()
     }
 
-    /// Jak [`Self::for_class`], ale dla terminala (`konsole`) barwy bierze z `live` — schematu
-    /// kolorów, który właśnie jest w użyciu — a nie z wbudowanego Tokyo Night. Pole z
-    /// `kolory.toml` nadal wygrywa; czcionka zostaje ta z motywu (profil Konsole / plik).
-    /// `live` zwraca `None` (nie wiemy, jaki schemat) → barwy jak w `for_class`.
+    /// Like [`Self::for_class`], but for the terminal (`konsole`) the colours come from `live` — the colour
+    /// scheme that is currently in use — and not from the built-in Tokyo Night. A field from
+    /// `kolory.toml` still wins; the font stays the one from the theme (Konsole profile / file).
+    /// `live` returns `None` (we do not know which scheme) → colours as in `for_class`.
     pub fn for_class_live(&self, class: Option<&str>, live: &dyn Fn() -> Option<Theme>) -> Theme {
         let fixed = self.for_class(class);
         let Some(key) = class.map(str::to_lowercase).filter(|k| k == "konsole") else {
@@ -222,10 +222,10 @@ impl ThemeBook {
     }
 }
 
-/// Motyw terminala z schematu kolorów profilu, w którym Konsole z fokusem działa teraz.
-/// Profil: `Session.profile` bieżącej sesji przez D-Bus (to ustawia `sunilo` przy zmianie
-/// dnia i nocy), a gdy Konsole nie odpowie — `DefaultProfile` z `konsolerc`. `None` = nie
-/// udało się dojść do schematu (wtedy wbudowany Tokyo Night).
+/// Terminal theme from the colour scheme of the profile in which the focused Konsole is running now.
+/// Profile: `Session.profile` of the current session over D-Bus (set by `sunilo` on the change of
+/// day and night), and when Konsole does not answer — `DefaultProfile` from `konsolerc`. `None` = could
+/// not reach the scheme (then the built-in Tokyo Night).
 pub fn live_terminal_theme(runner: &dyn CommandRunner, display: &str) -> Option<Theme> {
     let profile = active_profile(runner, display).or_else(default_profile_name)?;
     let data = dirs::data_dir()?.join("konsole");
@@ -237,11 +237,11 @@ pub fn live_terminal_theme(runner: &dyn CommandRunner, display: &str) -> Option<
     theme_from_scheme(&scheme_text)
 }
 
-/// Czy domyślny profil Konsole ma ciemne tło (do motywu okna Diktilo na Decku, TASK-80).
-/// Okno ma fokus, więc `Session.profile` nie wchodzi w grę (fokus ma nie Konsole) — czyta się
-/// `DefaultProfile` z `konsolerc`, który `sunilo` przestawia razem z otwartymi sesjami
-/// (`DeckJasny` w dzień, `Deck` w nocy). `None` = brak profilu albo schematu: okno zostaje
-/// przy motywie systemowym.
+/// Whether the default Konsole profile has a dark background (for the Diktilo window theme on the Deck, TASK-80).
+/// The window has focus, so `Session.profile` is out of the question (Konsole does not have focus) — we read
+/// `DefaultProfile` from `konsolerc`, which `sunilo` switches together with the open sessions
+/// (`DeckJasny` by day, `Deck` by night). `None` = no profile or scheme: the window stays
+/// on the system theme.
 pub fn default_terminal_is_dark() -> Option<bool> {
     let profile = default_profile_name()?;
     let data = dirs::data_dir()?.join("konsole");
@@ -253,12 +253,12 @@ pub fn default_terminal_is_dark() -> Option<bool> {
     scheme_is_dark(&scheme_text)
 }
 
-/// Tło schematu ciemniejsze niż połowa luminancji = schemat ciemny. Brak `[Background]` = `None`.
+/// A scheme background darker than half the luminance = a dark scheme. No `[Background]` = `None`.
 pub fn scheme_is_dark(text: &str) -> Option<bool> {
     scheme_color(text, "Background").map(|bg| luminance(bg) < 0.5)
 }
 
-/// Nazwa profilu bieżącej sesji Konsole z fokusem (`Session.profile` po D-Bus).
+/// Name of the profile of the current focused Konsole session (`Session.profile` over D-Bus).
 fn active_profile(runner: &dyn CommandRunner, display: &str) -> Option<String> {
     let (service, path) = crate::paste::konsole_session(runner, display).ok()?;
     let out = runner.run(
@@ -269,26 +269,26 @@ fn active_profile(runner: &dyn CommandRunner, display: &str) -> Option<String> {
     parse_busctl_string(&out).filter(|p| safe_name(p))
 }
 
-/// Nazwa domyślnego profilu (bez `.profile`) z `konsolerc`.
+/// Name of the default profile (without `.profile`) from `konsolerc`.
 fn default_profile_name() -> Option<String> {
     let rc = std::fs::read_to_string(dirs::config_dir()?.join("konsolerc")).ok()?;
     let file = parse_default_profile(&rc)?;
     Some(file.strip_suffix(".profile").unwrap_or(&file).to_owned())
 }
 
-/// Nazwa pliku bez ścieżki (profil i schemat trafiają do `join`).
+/// File name without a path (the profile and scheme go to `join`).
 fn safe_name(s: &str) -> bool {
     !s.is_empty() && !s.contains('/') && !s.contains("..") && !s.contains('\0')
 }
 
-/// `s "TokyoNightDay"` z odpowiedzi `busctl call` → `TokyoNightDay`.
+/// `s "TokyoNightDay"` from the `busctl call` reply → `TokyoNightDay`.
 pub fn parse_busctl_string(out: &str) -> Option<String> {
     let rest = out.trim().strip_prefix("s ")?.trim();
     let inner = rest.strip_prefix('"')?.strip_suffix('"')?;
     Some(inner.to_owned())
 }
 
-/// `ColorScheme=TokyoNight` z pliku `.profile`.
+/// `ColorScheme=TokyoNight` from a `.profile` file.
 pub fn parse_profile_scheme(profile: &str) -> Option<String> {
     profile
         .lines()
@@ -297,7 +297,7 @@ pub fn parse_profile_scheme(profile: &str) -> Option<String> {
         .filter(|v| safe_name(v))
 }
 
-/// `Color=r,g,b` z sekcji `[section]` pliku `.colorscheme`.
+/// `Color=r,g,b` from the `[section]` section of a `.colorscheme` file.
 pub fn scheme_color(text: &str, section: &str) -> Option<Rgb> {
     let header = format!("[{section}]");
     let mut in_section = false;
@@ -314,9 +314,9 @@ pub fn scheme_color(text: &str, section: &str) -> Option<Rgb> {
     None
 }
 
-/// Motyw ze schematu Konsole: tło, tekst, linia (`Color0Intense`) i kropka nagrywania
-/// (`Color1`) wprost; akcent z `Color3Intense` (`Color3`, gdy brak), dosunięty do kontrastu
-/// 3:1 z tłem. Brak tła albo tekstu = `None` (schemat nieczytelny).
+/// Theme from a Konsole scheme: background, text, line (`Color0Intense`) and recording dot
+/// (`Color1`) straight; the accent from `Color3Intense` (`Color3` when missing), pushed to a 3:1
+/// contrast against the background. No background or text = `None` (an unreadable scheme).
 pub fn theme_from_scheme(text: &str) -> Option<Theme> {
     let background = scheme_color(text, "Background")?;
     let ink = scheme_color(text, "Foreground")?;
@@ -333,13 +333,13 @@ pub fn theme_from_scheme(text: &str) -> Option<Theme> {
     })
 }
 
-/// Mieszanka `a` z `b`: `t` = udział `b` (0 → `a`, 1 → `b`).
+/// Mix of `a` with `b`: `t` = the share of `b` (0 → `a`, 1 → `b`).
 fn mix(a: Rgb, b: Rgb, t: f32) -> Rgb {
     let m = |x: u8, y: u8| (f32::from(x) * (1.0 - t) + f32::from(y) * t).round() as u8;
     [m(a[0], b[0]), m(a[1], b[1]), m(a[2], b[2])]
 }
 
-/// Luminancja względna WCAG 2.x.
+/// WCAG 2.x relative luminance.
 fn luminance(c: Rgb) -> f32 {
     let lin = |v: u8| {
         let v = f32::from(v) / 255.0;
@@ -353,8 +353,8 @@ fn contrast(a: Rgb, b: Rgb) -> f32 {
     (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
 }
 
-/// `color`, a jeśli kontrast do `background` jest za mały — odsunięty od tła (ku bieli na
-/// ciemnym, ku czerni na jasnym) minimalnie, by dobić do `min`; odcień zostaje.
+/// `color`, and if the contrast against `background` is too small — moved away from the background (toward white on
+/// dark, toward black on light) by the minimum needed to reach `min`; the hue stays.
 fn with_contrast(color: Rgb, background: Rgb, min: f32) -> Rgb {
     let toward = if luminance(background) < 0.5 { [255, 255, 255] } else { [0, 0, 0] };
     (0..=20)
@@ -363,7 +363,7 @@ fn with_contrast(color: Rgb, background: Rgb, min: f32) -> Rgb {
         .unwrap_or(toward)
 }
 
-/// Rodzina czcionki z domyślnego profilu Konsole (`konsolerc` → `DefaultProfile` → `Font=`).
+/// Font family from the default Konsole profile (`konsolerc` → `DefaultProfile` → `Font=`).
 pub fn konsole_font_family() -> Option<String> {
     let rc = std::fs::read_to_string(dirs::config_dir()?.join("konsolerc")).ok()?;
     let profile = parse_default_profile(&rc)?;
@@ -371,7 +371,7 @@ pub fn konsole_font_family() -> Option<String> {
     parse_profile_font_family(&text)
 }
 
-/// `DefaultProfile=Deck.profile` z `konsolerc`.
+/// `DefaultProfile=Deck.profile` from `konsolerc`.
 pub fn parse_default_profile(konsolerc: &str) -> Option<String> {
     konsolerc
         .lines()
@@ -380,8 +380,8 @@ pub fn parse_default_profile(konsolerc: &str) -> Option<String> {
         .filter(|v| !v.is_empty() && !v.contains('/') && !v.contains(".."))
 }
 
-/// `Font=FantasqueSansM Nerd Font Mono,16,-1,5,…` z profilu → rodzina (pole przed pierwszym
-/// przecinkiem).
+/// `Font=FantasqueSansM Nerd Font Mono,16,-1,5,…` from the profile → family (the field before the first
+/// comma).
 pub fn parse_profile_font_family(profile: &str) -> Option<String> {
     profile
         .lines()
@@ -391,8 +391,8 @@ pub fn parse_profile_font_family(profile: &str) -> Option<String> {
         .filter(|f| !f.is_empty())
 }
 
-/// Plik czcionki dla `font` z motywu: ścieżka (`/…`, `~/…`) albo rodzina rozwiązana przez
-/// `fc-list` (zwykły krój, bez kopii `sync-conflict` Syncthinga). `None` = nie znaleziono.
+/// Font file for `font` from the theme: a path (`/…`, `~/…`) or a family resolved by
+/// `fc-list` (a regular face, without Syncthing `sync-conflict` copies). `None` = not found.
 pub fn font_file(font: &str) -> Option<PathBuf> {
     if font.starts_with('/') {
         return Some(PathBuf::from(font));
@@ -405,8 +405,8 @@ pub fn font_file(font: &str) -> Option<PathBuf> {
     pick_font_file(&listing).map(PathBuf::from)
 }
 
-/// Z wyjścia `fc-list -f '%{file}\n'` wybiera plik TTF/OTF, pomijając kopie konfliktów
-/// synchronizacji.
+/// From the output of `fc-list -f '%{file}\n'` picks a TTF/OTF file, skipping synchronization
+/// conflict copies.
 pub fn pick_font_file(listing: &str) -> Option<&str> {
     listing
         .lines()
@@ -424,7 +424,7 @@ mod tests {
 
     #[test]
     fn scheme_darkness_follows_background_luminance() {
-        // schematy `sunilo`: noc = TokyoNight (ciemny), dzień = TokyoNightDay (jasny)
+        // `sunilo` schemes: night = TokyoNight (dark), day = TokyoNightDay (light)
         assert_eq!(scheme_is_dark(NIGHT), Some(true));
         assert_eq!(scheme_is_dark(DAY), Some(false));
         assert_eq!(scheme_is_dark("[Foreground]\nColor=1,2,3\n"), None, "brak tła = nie wiadomo");
@@ -518,13 +518,13 @@ mod tests {
 
     #[test]
     fn weak_accent_is_pushed_away_from_the_background() {
-        // żółty prawie jak jasne tło: bez korekty niewidoczny
+        // yellow almost like the light background: invisible without correction
         let pale = [235, 230, 200];
         let bg = [225, 226, 231];
         assert!(contrast(pale, bg) < ACCENT_MIN_CONTRAST);
         let fixed = with_contrast(pale, bg, ACCENT_MIN_CONTRAST);
         assert!(contrast(fixed, bg) >= ACCENT_MIN_CONTRAST);
-        // dobry kontrast zostaje nietknięty
+        // good contrast stays untouched
         assert_eq!(with_contrast([250, 186, 74], [26, 27, 38], ACCENT_MIN_CONTRAST), [250, 186, 74]);
     }
 
@@ -546,7 +546,7 @@ mod tests {
         let t = book.for_class_live(Some("konsole"), &live);
         assert_eq!(t.background, [225, 226, 231], "jasny profil = jasne tło");
         assert_eq!(t.font.as_deref(), Some("Terminal Mono"), "czcionka z profilu zostaje");
-        // pole z kolory.toml wygrywa z paletą z terminala, reszta idzie za terminalem
+        // a kolory.toml field wins over the terminal palette, the rest follows the terminal
         book.merge_toml("[konsole]\naccent = \"#FF0000\"\n");
         let t = book.for_class_live(Some("KONSOLE"), &live);
         assert_eq!(t.accent, [0xFF, 0, 0]);
@@ -613,7 +613,7 @@ mod tests {
     #[test]
     fn missing_file_gives_builtin() {
         let book = ThemeBook::load(Path::new("/nieistniejacy/kolory.toml"));
-        // czcionkę terminala czyta z maszyny, więc porównujemy same barwy
+        // the terminal font is read from the machine, so we compare only the colours
         let konsole = book.for_class(Some("konsole"));
         assert_eq!(konsole.background, Theme::TOKYO_NIGHT.background);
         assert_eq!(konsole.accent, Theme::TOKYO_NIGHT.accent);

@@ -1,25 +1,25 @@
-//! Modele Whisper (ggml) we wspólnym cache Hugging Face (TASK-84, PC-012).
+//! Whisper models (ggml) in the shared Hugging Face cache (TASK-84, PC-012).
 //!
-//! Kontrakt dzielony z Bernardinem i Diktilo na macOS (`decyzje/PC-012-…`, ten sam tekst co
-//! `bernardino/docs/wspolny-magazyn-modeli.md`): plik leży w
-//! `<cache>/models--{org}--{repo}/blobs/{sha256}`, a `snapshots/{commit}/{plik}` to symlink
-//! WZGLĘDNY `../../blobs/{sha256}`. Katalog cache: `HF_HUB_CACHE` > `HF_HOME/hub` >
+//! A contract shared with Bernardino and Diktilo on macOS (`decyzje/PC-012-…`, the same text as
+//! `bernardino/docs/wspolny-magazyn-modeli.md`): the file lives in
+//! `<cache>/models--{org}--{repo}/blobs/{sha256}`, and `snapshots/{commit}/{file}` is a
+//! RELATIVE symlink `../../blobs/{sha256}`. Cache directory: `HF_HUB_CACHE` > `HF_HOME/hub` >
 //! `XDG_CACHE_HOME/huggingface/hub` > `~/.cache/huggingface/hub`.
 //!
-//! Ten moduł tylko ODCZYTUJE i migruje (Diktilo Linux nie pobiera modeli samo — komunikat o
-//! braku modelu wskazuje `hf download` z przypiętym commitem). Zasady:
+//! The daemon only READS and migrates; the one place that downloads is [`download`], called by
+//! `diktilo setup` after the user agreed to it. Rules:
 //!
-//! * znamy SHA-256 → blob `blobs/{sha}` o oczekiwanym rozmiarze jest modelem bez liczenia sumy
-//!   (nazwa bloba = suma); brakujący symlink w `snapshots/` jest dopisywany;
-//! * plik spoza tej konwencji (cudzy snapshot, stara ścieżka apki) jest weryfikowany PEŁNYM
-//!   SHA-256 — wynik pamiętany w procesie (klucz: ścieżka + rozmiar + mtime), więc suma liczy
-//!   się raz na uruchomienie demona, a po migracji plik i tak leży już jako blob;
-//! * zła suma/rozmiar = błąd z czytelnym komunikatem; cudzego pliku NIGDY nie kasujemy;
-//! * migracja starego pliku: `rename` do `blobs/{sha}` (ten sam wolumen) albo kopia przez
-//!   `.incomplete` i `rename`, potem symlink w `snapshots/`; pod blokadą `flock` z `.locks/`
-//!   (zajęta przez inny program → używamy starego pliku w miejscu, bez migracji).
+//! * we know the SHA-256 → the blob `blobs/{sha}` of the expected size is the model without computing the sum
+//!   (the blob name = the sum); a missing symlink in `snapshots/` is added;
+//! * a file outside this convention (someone else's snapshot, the app's old path) is verified with the FULL
+//!   SHA-256 — the result is remembered in the process (key: path + size + mtime), so the sum is computed
+//!   once per daemon run, and after migration the file already lives as a blob anyway;
+//! * a wrong sum/size = an error with a readable message; we NEVER delete someone else's file;
+//! * migrating an old file: `rename` to `blobs/{sha}` (same volume) or a copy via
+//!   `.incomplete` and `rename`, then a symlink in `snapshots/`; under a `flock` lock from `.locks/`
+//!   (held by another program → we use the old file in place, without migration).
 //!
-//! Środowisko ([`CacheEnv`]) jest wstrzykiwane — testy nie dotykają prawdziwego
+//! The environment ([`CacheEnv`]) is injected — tests do not touch the real
 //! `~/.cache/huggingface`.
 
 use std::collections::HashMap;
@@ -31,22 +31,23 @@ use std::sync::{Mutex, OnceLock};
 use sha2::{Digest, Sha256};
 
 use crate::error::{Error, Result};
+use crate::lang::tr;
 
-/// Model z przypiętym commitem i sumą (jeden wiersz tabeli z PC-012).
+/// A model with a pinned commit and sum (one row of the table from PC-012).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ModelSpec {
-    /// `org/repo` na Hugging Face.
+    /// `org/repo` on Hugging Face.
     pub repo: &'static str,
-    /// Pełny commit (40 znaków hex).
+    /// Full commit (40 hex characters).
     pub commit: &'static str,
-    /// Plik w repozytorium (może mieć podkatalogi).
+    /// File in the repository (may have subdirectories).
     pub file: &'static str,
     pub size: u64,
-    /// SHA-256 treści (64 znaki hex, małe litery) — jednocześnie nazwa bloba.
+    /// SHA-256 of the content (64 hex characters, lowercase) — at the same time the blob name.
     pub sha256: &'static str,
 }
 
-/// Domyślny model Diktilo (identyczny wiersz jak w PC-012 i `catalog.json` Bernardina).
+/// The default Diktilo model (the same row as in PC-012 and Bernardino's `catalog.json`).
 pub const DEFAULT_SPEC: ModelSpec = ModelSpec {
     repo: "ggerganov/whisper.cpp",
     commit: "5359861c739e955e79d9a303bcbc70fb988958b1",
@@ -55,13 +56,27 @@ pub const DEFAULT_SPEC: ModelSpec = ModelSpec {
     sha256: "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2",
 };
 
+/// Smaller models from the same commit, offered by `diktilo setup`.
+pub const SMALL_SPEC: ModelSpec = ModelSpec {
+    file: "ggml-small.bin",
+    size: 487_601_967,
+    sha256: "1be3a9b2063867b937e64e2ec7483364a79917e157fa98c5d94b5c1fffea987b",
+    ..DEFAULT_SPEC
+};
+pub const BASE_SPEC: ModelSpec = ModelSpec {
+    file: "ggml-base.bin",
+    size: 147_951_465,
+    sha256: "60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe",
+    ..DEFAULT_SPEC
+};
+
 impl ModelSpec {
     /// `models--{org}--{repo}`.
     pub fn repo_dir_name(&self) -> String {
         format!("models--{}", self.repo.replace('/', "--"))
     }
 
-    /// URL z przypiętym commitem (nie `main`).
+    /// URL with a pinned commit (not `main`).
     pub fn url(&self) -> String {
         format!(
             "https://huggingface.co/{}/resolve/{}/{}",
@@ -69,13 +84,13 @@ impl ModelSpec {
         )
     }
 
-    /// Sama nazwa pliku (ostatni składnik `file`).
+    /// The bare file name (the last component of `file`).
     pub fn file_name(&self) -> &str {
         self.file.rsplit('/').next().unwrap_or(self.file)
     }
 }
 
-/// Zmienne środowiska istotne dla położenia cache (puste = nieustawione).
+/// Environment variables relevant to the cache location (empty = unset).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CacheEnv {
     pub hf_hub_cache: Option<PathBuf>,
@@ -85,7 +100,7 @@ pub struct CacheEnv {
 }
 
 impl CacheEnv {
-    /// Środowisko bieżącego procesu (jedyne miejsce, które czyta zmienne globalnie).
+    /// Environment of the current process (the only place that reads global variables).
     pub fn from_process() -> Self {
         let var = |k: &str| {
             std::env::var_os(k)
@@ -100,7 +115,7 @@ impl CacheEnv {
         }
     }
 
-    /// Katalog cache wg PC-012; `None` tylko bez `$HOME` i bez żadnej zmiennej.
+    /// Cache directory per PC-012; `None` only without `$HOME` and without any variable.
     pub fn cache_dir(&self) -> Option<PathBuf> {
         if let Some(p) = &self.hf_hub_cache {
             return Some(p.clone());
@@ -117,16 +132,16 @@ impl CacheEnv {
     }
 }
 
-/// Wynik szukania.
+/// Search result.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Lookup {
-    /// Gotowy plik modelu (ścieżka `snapshots/{commit}/{plik}`, a gdy się nie da — blob).
+    /// A ready model file (path `snapshots/{commit}/{file}`, and when that is not possible — the blob).
     Found(PathBuf),
-    /// Nie ma go ani w cache, ani w starym miejscu.
+    /// It is neither in the cache nor in the old location.
     Missing,
 }
 
-/// Katalog repozytorium w cache: `<cache>/models--{org}--{repo}`.
+/// Repository directory in the cache: `<cache>/models--{org}--{repo}`.
 pub fn repo_dir(spec: &ModelSpec, cache: &Path) -> PathBuf {
     cache.join(spec.repo_dir_name())
 }
@@ -136,7 +151,7 @@ pub fn blob_path(spec: &ModelSpec, cache: &Path) -> PathBuf {
     repo_dir(spec, cache).join("blobs").join(spec.sha256)
 }
 
-/// `snapshots/{commit}/{plik}`.
+/// `snapshots/{commit}/{file}`.
 pub fn snapshot_path(spec: &ModelSpec, cache: &Path) -> PathBuf {
     repo_dir(spec, cache)
         .join("snapshots")
@@ -144,9 +159,9 @@ pub fn snapshot_path(spec: &ModelSpec, cache: &Path) -> PathBuf {
         .join(spec.file)
 }
 
-/// Szuka modelu: cache HF → `legacy` (stara ścieżka apki, z migracją do cache).
+/// Looks for the model: HF cache → `legacy` (the app's old path, with migration to the cache).
 ///
-/// `Err` = plik jest, ale ma złą wielkość/sumę (komunikat po polsku, nic nie kasujemy).
+/// `Err` = the file exists but has a wrong size/sum (message in Polish, we delete nothing).
 pub fn resolve(spec: &ModelSpec, env: &CacheEnv, legacy: Option<&Path>) -> Result<Lookup> {
     let Some(cache) = env.cache_dir() else {
         return Ok(Lookup::Missing);
@@ -154,7 +169,7 @@ pub fn resolve(spec: &ModelSpec, env: &CacheEnv, legacy: Option<&Path>) -> Resul
     let blob = blob_path(spec, &cache);
     let snap = snapshot_path(spec, &cache);
 
-    // 1. blob o znanej nazwie (suma = nazwa): wystarczy rozmiar.
+    // 1. a blob with a known name (sum = name): the size is enough.
     if let Ok(m) = std::fs::metadata(&blob) {
         if m.is_file() {
             if m.len() != spec.size {
@@ -174,13 +189,13 @@ pub fn resolve(spec: &ModelSpec, env: &CacheEnv, legacy: Option<&Path>) -> Resul
         }
     }
 
-    // 2. cudzy snapshot bez bloba o naszej nazwie (np. kopia, inna konwencja): pełna suma raz.
+    // 2. someone else's snapshot without a blob of our name (e.g. a copy, another convention): a full sum once.
     if snap.is_file() {
         verify_full(&snap, spec)?;
         return Ok(Lookup::Found(snap));
     }
 
-    // 3. stara ścieżka apki → weryfikacja sumy i migracja.
+    // 3. the app's old path → verify the sum and migrate.
     if let Some(old) = legacy {
         if old.is_file() {
             verify_full(old, spec)?;
@@ -188,7 +203,7 @@ pub fn resolve(spec: &ModelSpec, env: &CacheEnv, legacy: Option<&Path>) -> Resul
                 .map(|m| m.file_type().is_symlink())
                 .unwrap_or(false);
             if is_symlink {
-                // użytkownik sam podlinkował plik — nie ruszamy
+                // the user linked the file themselves — we do not touch it
                 return Ok(Lookup::Found(old.to_path_buf()));
             }
             return Ok(Lookup::Found(match migrate(spec, &cache, old) {
@@ -203,8 +218,8 @@ pub fn resolve(spec: &ModelSpec, env: &CacheEnv, legacy: Option<&Path>) -> Resul
     Ok(Lookup::Missing)
 }
 
-/// Przenosi zweryfikowany stary plik do `blobs/{sha}` + symlink w `snapshots/`; na starej
-/// ścieżce zostaje symlink do snapshotu (stara usługa Python nadal widzi model).
+/// Moves the verified old file to `blobs/{sha}` + a symlink in `snapshots/`; at the old
+/// path a symlink to the snapshot remains (the old Python service still sees the model).
 fn migrate(spec: &ModelSpec, cache: &Path, old: &Path) -> std::io::Result<PathBuf> {
     let blob = blob_path(spec, cache);
     let blobs_dir = blob.parent().expect("blobs/");
@@ -222,7 +237,7 @@ fn migrate(spec: &ModelSpec, cache: &Path, old: &Path) -> std::io::Result<PathBu
     if !blob.exists() {
         move_file(old, &blob, spec.sha256)?;
     } else {
-        // ktoś zdążył położyć blob: stary plik już niepotrzebny — ale najpierw rozmiar bloba
+        // someone managed to put the blob there: the old file is no longer needed — but first the blob's size
         if std::fs::metadata(&blob)?.len() != spec.size {
             return Err(std::io::Error::other("blob w cache ma zły rozmiar"));
         }
@@ -231,15 +246,15 @@ fn migrate(spec: &ModelSpec, cache: &Path, old: &Path) -> std::io::Result<PathBu
     ensure_snapshot_link(spec, cache)?;
     drop(lock);
     let snap = snapshot_path(spec, cache);
-    // symlink na starym miejscu — best effort
+    // symlink at the old location — best effort
     if !old.exists() {
         let _ = std::os::unix::fs::symlink(&snap, old);
     }
     Ok(snap)
 }
 
-/// `rename`, a gdy nie wolno (inny wolumen) — kopia do `{blob}.incomplete`, `rename`, usunięcie
-/// źródła dopiero po sukcesie.
+/// `rename`, and when not allowed (another volume) — a copy to `{blob}.incomplete`, `rename`, removing
+/// the source only after success.
 fn move_file(src: &Path, dst: &Path, sha: &str) -> std::io::Result<()> {
     if std::fs::rename(src, dst).is_ok() {
         return Ok(());
@@ -259,8 +274,8 @@ fn move_file(src: &Path, dst: &Path, sha: &str) -> std::io::Result<()> {
     std::fs::remove_file(src)
 }
 
-/// Symlink względny `snapshots/{commit}/{plik}` → `../../blobs/{sha}` (więcej `../` dla plików
-/// w podkatalogach). Symlink wskazujący gdzie indziej jest podmieniany; zwykły plik zostaje.
+/// Relative symlink `snapshots/{commit}/{file}` → `../../blobs/{sha}` (more `../` for files
+/// in subdirectories). A symlink pointing elsewhere is replaced; a regular file stays.
 fn ensure_snapshot_link(spec: &ModelSpec, cache: &Path) -> std::io::Result<()> {
     let snap = snapshot_path(spec, cache);
     let depth = 1 + spec.file.split('/').count();
@@ -272,7 +287,7 @@ fn ensure_snapshot_link(spec: &ModelSpec, cache: &Path) -> std::io::Result<()> {
             }
             std::fs::remove_file(&snap)?;
         } else {
-            return Ok(()); // zwykły plik (np. kopia) — nie ruszamy
+            return Ok(()); // a regular file (e.g. a copy) — we do not touch it
         }
     }
     if let Some(dir) = snap.parent() {
@@ -281,7 +296,7 @@ fn ensure_snapshot_link(spec: &ModelSpec, cache: &Path) -> std::io::Result<()> {
     std::os::unix::fs::symlink(target, &snap)
 }
 
-/// `CACHEDIR.TAG` jak w huggingface_hub (best effort, opcjonalny wg PC-012).
+/// `CACHEDIR.TAG` as in huggingface_hub (best effort, optional per PC-012).
 fn write_cachedir_tag(cache: &Path) {
     let tag = cache.join("CACHEDIR.TAG");
     if !tag.exists() {
@@ -294,7 +309,7 @@ fn write_cachedir_tag(cache: &Path) {
     }
 }
 
-/// Blokada `.locks/models--…/{sha}.lock` (exclusive `flock`, nieblokująca). `None` = zajęta.
+/// Lock `.locks/models--…/{sha}.lock` (exclusive `flock`, non-blocking). `None` = held.
 fn lock_blob(spec: &ModelSpec, cache: &Path) -> std::io::Result<Option<LockGuard>> {
     let dir = cache.join(".locks").join(spec.repo_dir_name());
     std::fs::create_dir_all(&dir)?;
@@ -303,7 +318,7 @@ fn lock_blob(spec: &ModelSpec, cache: &Path) -> std::io::Result<Option<LockGuard
         .truncate(false)
         .write(true)
         .open(dir.join(format!("{}.lock", spec.sha256)))?;
-    // SAFETY: poprawny deskryptor otwartego pliku; flock nie dotyka pamięci.
+    // SAFETY: a valid descriptor of an open file; flock does not touch memory.
     let rc = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
     if rc == 0 {
         Ok(Some(LockGuard(f)))
@@ -312,10 +327,130 @@ fn lock_blob(spec: &ModelSpec, cache: &Path) -> std::io::Result<Option<LockGuard
     }
 }
 
-/// Zwolnienie blokady = zamknięcie pliku.
+/// Releasing the lock = closing the file.
 struct LockGuard(#[allow(dead_code)] std::fs::File);
 
-/// Pełna weryfikacja: rozmiar, potem SHA-256 (wynik pamiętany w procesie).
+/// No data for this long = the download is broken (it can be resumed).
+const DOWNLOAD_STALL: std::time::Duration = std::time::Duration::from_secs(60);
+/// Free space required beyond the size of the model.
+const DOWNLOAD_MARGIN: u64 = 200 * 1024 * 1024;
+
+/// Downloads the model from `url` (normally [`ModelSpec::url`]) into the shared cache and returns its path.
+///
+/// Data goes to `blobs/{sha}.incomplete` and becomes `blobs/{sha}` only after its size and SHA-256 match, so
+/// nobody ever sees a partial model. An interrupted download is resumed with HTTP `Range`. `progress` gets
+/// (bytes ready, all bytes). An `https` address never falls back to plain `http`, also through a redirect.
+pub async fn download(
+    spec: &ModelSpec,
+    env: &CacheEnv,
+    url: &str,
+    mut progress: impl FnMut(u64, u64),
+) -> Result<PathBuf> {
+    use std::io::Write;
+
+    let cache = env
+        .cache_dir()
+        .ok_or_else(|| Error::Config(tr("nie ustalono katalogu cache (brak $HOME)", "no cache directory (no $HOME)").into()))?;
+    if let Lookup::Found(p) = resolve(spec, env, None)? {
+        return Ok(p);
+    }
+    let blob = blob_path(spec, &cache);
+    std::fs::create_dir_all(blob.parent().expect("blobs/"))?;
+    write_cachedir_tag(&cache);
+    let _lock = lock_blob(spec, &cache)?.ok_or_else(|| {
+        Error::Config(
+            tr("ten model pobiera właśnie inny program", "another program is downloading this model right now").into(),
+        )
+    })?;
+
+    let partial = blob.with_file_name(format!("{}.incomplete", spec.sha256));
+    let mut have = std::fs::metadata(&partial).map(|m| m.len()).unwrap_or(0);
+    if have > spec.size {
+        have = 0;
+    }
+    if have < spec.size {
+        let needed = spec.size - have + DOWNLOAD_MARGIN;
+        if let Some(free) = free_space(&cache).filter(|f| *f < needed) {
+            return Err(Error::Config(tr(
+                format!("za mało miejsca na model: wolne {} MB, potrzeba {} MB", free >> 20, needed >> 20),
+                format!("not enough space for the model: {} MB free, {} MB needed", free >> 20, needed >> 20),
+            )));
+        }
+        let http = |e: reqwest::Error| Error::Http(e.without_url().to_string());
+        let client = reqwest::Client::builder()
+            .https_only(url.starts_with("https://"))
+            .connect_timeout(std::time::Duration::from_secs(20))
+            .read_timeout(DOWNLOAD_STALL)
+            .user_agent(concat!("diktilo/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .map_err(http)?;
+        let mut req = client.get(url);
+        if have > 0 {
+            req = req.header(reqwest::header::RANGE, format!("bytes={have}-"));
+        }
+        let mut resp = req.send().await.map_err(http)?;
+        match resp.status() {
+            reqwest::StatusCode::PARTIAL_CONTENT => {}
+            // the server ignored the range: it sends the file from the beginning
+            reqwest::StatusCode::OK => have = 0,
+            other => return Err(Error::Http(format!("{}: HTTP {}", spec.file, other.as_u16()))),
+        }
+        let mut out = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&partial)?;
+        out.set_len(have)?;
+        std::io::Seek::seek(&mut out, std::io::SeekFrom::Start(have))?;
+        progress(have, spec.size);
+        while let Some(chunk) = resp.chunk().await.map_err(http)? {
+            have += chunk.len() as u64;
+            if have > spec.size {
+                break;
+            }
+            out.write_all(&chunk)?;
+            progress(have, spec.size);
+        }
+        out.sync_all()?;
+        if have < spec.size {
+            return Err(Error::Http(tr(
+                format!("pobieranie przerwane po {} MB — uruchom ponownie, ruszy od tego miejsca", have >> 20),
+                format!("download interrupted after {} MB — run it again, it will continue from there", have >> 20),
+            )));
+        }
+    }
+    let partial_for_sum = partial.clone();
+    let sum = tokio::task::spawn_blocking(move || sha256_file(&partial_for_sum))
+        .await
+        .map_err(|e| Error::Config(e.to_string()))??;
+    if have != spec.size || sum != spec.sha256 {
+        // our own partial file: a resumed download would never fix it
+        let _ = std::fs::remove_file(&partial);
+        return Err(Error::Config(tr(
+            format!("pobrany plik {} ma złą sumę kontrolną — usunięto go, spróbuj ponownie", spec.file),
+            format!("the downloaded file {} has a wrong checksum — it was removed, try again", spec.file),
+        )));
+    }
+    std::fs::rename(&partial, &blob)?;
+    if let Err(e) = ensure_snapshot_link(spec, &cache) {
+        tracing::warn!("model_cache: no symlink in snapshots: {e}");
+    }
+    let snap = snapshot_path(spec, &cache);
+    Ok(if snap.is_file() { snap } else { blob })
+}
+
+/// Free bytes for this user on the file system of `dir`; `None` = unknown.
+fn free_space(dir: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+    // SAFETY: a zeroed statvfs is valid and the path is a live NUL-terminated string.
+    unsafe {
+        let mut st: libc::statvfs = std::mem::zeroed();
+        (libc::statvfs(path.as_ptr(), &mut st) == 0).then(|| st.f_bavail as u64 * st.f_frsize as u64)
+    }
+}
+
+/// Full verification: size, then SHA-256 (the result remembered in the process).
 fn verify_full(path: &Path, spec: &ModelSpec) -> Result<()> {
     let meta = std::fs::metadata(path)?;
     if meta.len() != spec.size {
@@ -360,12 +495,12 @@ fn verify_full(path: &Path, spec: &ModelSpec) -> Result<()> {
     }
 }
 
-/// SHA-256 (hex) bajtów — dla testów i małych danych.
+/// SHA-256 (hex) of bytes — for tests and small data.
 pub fn sha256_hex(data: &[u8]) -> String {
     format!("{:x}", Sha256::digest(data))
 }
 
-/// SHA-256 (hex) pliku, strumieniowo (bufor 1 MiB).
+/// SHA-256 (hex) of a file, streaming (1 MiB buffer).
 pub fn sha256_file(path: &Path) -> std::io::Result<String> {
     let mut f = std::fs::File::open(path)?;
     let mut hasher = Sha256::new();
@@ -486,7 +621,7 @@ mod tests {
             resolve(&ABC, &env, None).unwrap(),
             Lookup::Found(snap.clone())
         );
-        // symlink względny, bez kopiowania
+        // relative symlink, without copying
         let target = std::fs::read_link(&snap).unwrap();
         assert_eq!(
             target,
@@ -494,7 +629,7 @@ mod tests {
             "symlink względny do bloba"
         );
         assert_eq!(std::fs::read(&snap).unwrap(), b"abc");
-        // idempotentnie
+        // idempotent
         assert_eq!(resolve(&ABC, &env, None).unwrap(), Lookup::Found(snap));
     }
 
@@ -553,7 +688,7 @@ mod tests {
         let env = env_in(&root);
         let snap = snapshot_path(&ABC, &env.cache_dir().unwrap());
         std::fs::create_dir_all(snap.parent().unwrap()).unwrap();
-        // ta sama długość, inna treść → zła suma
+        // same length, different content → wrong sum
         std::fs::write(&snap, b"abd").unwrap();
         let e = resolve(&ABC, &env, None).unwrap_err().to_string();
         assert!(e.contains("złą sumę"), "{e}");
@@ -580,14 +715,14 @@ mod tests {
             .unwrap()
             .file_type()
             .is_symlink());
-        // stara ścieżka nadal czytelna (symlink do snapshotu), ale to już nie osobny plik
+        // the old path is still readable (a symlink to the snapshot), but it is no longer a separate file
         assert!(std::fs::symlink_metadata(&legacy)
             .unwrap()
             .file_type()
             .is_symlink());
         assert_eq!(std::fs::read(&legacy).unwrap(), b"abc");
 
-        // drugie wywołanie: cache wygrywa, nic się nie zmienia
+        // second call: the cache wins, nothing changes
         assert_eq!(
             resolve(&ABC, &env, Some(&legacy)).unwrap(),
             Lookup::Found(snap.clone())
@@ -630,7 +765,7 @@ mod tests {
         let legacy = root.join("stary.bin");
         std::fs::write(&legacy, b"abc").unwrap();
         let _held = lock_blob(&ABC, &cache).unwrap().expect("blokada wolna");
-        // flock jest per otwarty opis pliku — drugi open() w tym samym procesie też się blokuje
+        // flock is per open file description — a second open() in the same process blocks too
         assert_eq!(
             resolve(&ABC, &env, Some(&legacy)).unwrap(),
             Lookup::Found(legacy.clone())
@@ -644,18 +779,84 @@ mod tests {
 
     #[test]
     fn move_file_copy_fallback_keeps_content_and_removes_source() {
-        // rename na nieistniejący katalog docelowy zawodzi → ścieżka kopii też zawiedzie
-        // (brak katalogu), a źródło ma zostać nietknięte
+        // rename to a nonexistent target directory fails → the copy path will fail too
+        // (no directory), and the source must stay untouched
         let root = tmp("move");
         let src = root.join("a.bin");
         std::fs::write(&src, b"abc").unwrap();
         let dst = root.join("brak-katalogu").join("b");
         assert!(move_file(&src, &dst, ABC.sha256).is_err());
         assert_eq!(std::fs::read(&src).unwrap(), b"abc");
-        // zwykły ruch
+        // ordinary move
         let dst = root.join("b.bin");
         move_file(&src, &dst, ABC.sha256).unwrap();
         assert!(!src.exists());
         assert_eq!(std::fs::read(&dst).unwrap(), b"abc");
+    }
+
+    /// A one-file HTTP server; answers `Range` requests and records them. `limit` = bytes sent before it hangs up.
+    fn serve(body: &'static [u8], limits: Vec<usize>) -> (String, std::sync::Arc<Mutex<Vec<String>>>) {
+        use std::io::{BufRead, BufReader, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/m.bin", l.local_addr().unwrap());
+        let seen = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for limit in limits {
+                let (mut c, _) = l.accept().unwrap();
+                let mut range = String::new();
+                for line in BufReader::new(c.try_clone().unwrap()).lines() {
+                    let line = line.unwrap();
+                    if line.is_empty() {
+                        break;
+                    }
+                    if let Some(r) = line.to_ascii_lowercase().strip_prefix("range: ") {
+                        range = r.to_owned();
+                    }
+                }
+                let from: usize = range
+                    .strip_prefix("bytes=")
+                    .and_then(|r| r.trim_end_matches('-').parse().ok())
+                    .unwrap_or(0);
+                log.lock().unwrap().push(range);
+                let rest = &body[from..];
+                let status = if from > 0 { "206 Partial Content" } else { "200 OK" };
+                write!(c, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", rest.len()).unwrap();
+                c.write_all(&rest[..limit.min(rest.len())]).unwrap();
+            }
+        });
+        (url, seen)
+    }
+
+    #[tokio::test]
+    async fn download_resumes_and_lands_in_the_shared_cache() {
+        let root = tmp("dl");
+        let env = env_in(&root);
+        let (url, seen) = serve(b"abc", vec![2, 3]);
+        assert!(download(&ABC, &env, &url, |_, _| {}).await.is_err(), "hung up after 2 of 3 bytes");
+        assert_eq!(resolve(&ABC, &env, None).unwrap(), Lookup::Missing, "a partial file is not a model");
+        let mut last = (0, 0);
+        let p = download(&ABC, &env, &url, |a, b| last = (a, b)).await.unwrap();
+        assert_eq!(std::fs::read(&p).unwrap(), b"abc");
+        assert_eq!(last, (3, 3));
+        assert_eq!(*seen.lock().unwrap(), ["", "bytes=2-"]);
+        let cache = env.cache_dir().unwrap();
+        assert_eq!(p, snapshot_path(&ABC, &cache));
+        assert_eq!(resolve(&ABC, &env, None).unwrap(), Lookup::Found(p));
+        // the model is there: no request at all
+        assert!(download(&ABC, &env, "http://127.0.0.1:1/", |_, _| {}).await.is_ok());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn download_rejects_wrong_content() {
+        let root = tmp("dlbad");
+        let env = env_in(&root);
+        let (url, _) = serve(b"abX", vec![3]);
+        assert!(download(&ABC, &env, &url, |_, _| {}).await.is_err());
+        let blob = blob_path(&ABC, &env.cache_dir().unwrap());
+        assert!(!blob.exists());
+        assert!(!blob.with_file_name(format!("{}.incomplete", ABC.sha256)).exists());
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

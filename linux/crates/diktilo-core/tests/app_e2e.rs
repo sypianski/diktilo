@@ -1,7 +1,7 @@
-//! TASK-43: testy demona push-to-talk na mockach — skrót (`MockHotkey`), audio (fałszywe
-//! narzędzie `sh` wypisujące znane PCM), speaches (mock WS / HTTP batch), LLM (mock
-//! `/v1/chat/completions`), schowek/wklejanie (fałszywe skrypty), powiadomienia
-//! (`MockNotifier`). Zegar `ManualClock` + `hotkey_debounce_ms = 0` — stop zapada od razu.
+//! TASK-43: tests of the push-to-talk daemon on mocks — shortcut (`MockHotkey`), audio (a fake
+//! `sh` tool printing known PCM), speaches (mock WS / HTTP batch), LLM (mock
+//! `/v1/chat/completions`), clipboard/pasting (fake scripts), notifications
+//! (`MockNotifier`). The `ManualClock` clock + `hotkey_debounce_ms = 0` — the stop takes effect immediately.
 
 mod common;
 
@@ -25,11 +25,11 @@ use diktilo_core::paste::{PasteMode, PasteShortcut, Paster};
 use diktilo_core::realtime::{RealtimeConfig, TranscriptSource};
 use tokio::sync::{mpsc, oneshot};
 
-/// Próbek na nagranie: 0,2 s = 5 chunków po 40 ms.
+/// Samples per recording: 0.2 s = 5 chunks of 40 ms.
 const N: usize = 4_800;
 const LIVE: &str = "Dzisiaj testujemy demona dyktowania na Steam Decku";
 
-/// Katalog roboczy testu: fałszywe narzędzia, PCM, pliki ratunkowe.
+/// Test working directory: fake tools, PCM, rescue files.
 struct Dir(PathBuf);
 
 impl Dir {
@@ -42,7 +42,7 @@ impl Dir {
         Dir(d)
     }
 
-    /// Fałszywe narzędzie schowka/wklejania (zapisuje argv i stdin, kończy się `code`).
+    /// A fake clipboard/paste tool (records argv and stdin, exits with `code`).
     fn tool(&self, name: &str, code: i32) {
         let script = format!(
             "#!/bin/sh\nf=\"{}/$(date +%s%N)-{name}\"\nprintf '%s\\0' \"$@\" > \"$f.argv\"\ncat > \"$f.stdin\"\nexit {code}\n",
@@ -53,7 +53,7 @@ impl Dir {
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
-    /// Wywołania narzędzia `name` w kolejności: (argv, stdin).
+    /// Calls of the tool `name` in order: (argv, stdin).
     fn calls(&self, name: &str) -> Vec<(Vec<String>, String)> {
         let mut files: Vec<PathBuf> = std::fs::read_dir(self.0.join("calls"))
             .unwrap()
@@ -84,7 +84,7 @@ impl Dir {
             .collect()
     }
 
-    /// Fałszywe narzędzie audio: wypisuje N znanych próbek, potem `tail` (np. `exec sleep 30`).
+    /// A fake audio tool: prints N known samples, then `tail` (e.g. `exec sleep 30`).
     fn audio(&self, tail: &str) -> AudioSource {
         let pcm = self.0.join("pcm.raw");
         let bytes: Vec<u8> = (0..N)
@@ -94,7 +94,7 @@ impl Dir {
         AudioSource::Command {
             cmd: CaptureCommand {
                 program: "sh".into(),
-                // `{pcm}` w `tail` = ten sam plik PCM (np. drugi fragment mowy, TASK-70)
+                // `{pcm}` in `tail` = the same PCM file (e.g. a second fragment of speech, TASK-70)
                 args: vec![
                     "-c".into(),
                     format!(
@@ -119,10 +119,12 @@ struct Opts {
     audio_tail: &'static str,
     audio: Option<AudioSource>,
     max_pending: usize,
-    /// Historia jak w `diktilo run` ([`diktilo_core::api::attach_history`], TASK-65.2).
+    /// History as in `diktilo run` ([`diktilo_core::api::attach_history`], TASK-65.2).
     history: bool,
-    /// `hotkey_max_recording_secs` (długość odcinka, TASK-70); `None` = domyślne.
+    /// `hotkey_max_recording_secs` (segment length, TASK-70); `None` = default.
     max_recording_secs: Option<u64>,
+    /// Remote recognition (whisper on the Mac via `korekto`); `None` = without it.
+    remote: Option<Arc<diktilo_core::remote::RemoteTranscriber>>,
 }
 
 impl Default for Opts {
@@ -137,6 +139,7 @@ impl Default for Opts {
             max_pending: 3,
             history: false,
             max_recording_secs: None,
+            remote: None,
         }
     }
 }
@@ -150,7 +153,7 @@ struct Harness {
     stop: Option<oneshot::Sender<()>>,
     task: tokio::task::JoinHandle<diktilo_core::error::Result<()>>,
     history: Option<CorePaths>,
-    /// Zegar demona (maszyna skrótu) — `advance` przesuwa terminy odcinków (TASK-70).
+    /// Daemon clock (the shortcut machine) — `advance` moves the segment deadlines (TASK-70).
     clock: ManualClock,
 }
 
@@ -175,6 +178,7 @@ fn start(tag: &str, o: Opts) -> Harness {
     let enhancer = Enhancer::with_clock(&cfg, Arc::new(clock.clone())).unwrap();
     let mut realtime = RealtimeConfig::new(cfg.speaches_url.clone(), cfg.model.clone());
     realtime.language = cfg.language.clone();
+    realtime.remote = o.remote.clone();
     realtime.connect_timeout = Duration::from_secs(5);
     realtime.finish_timeout = Duration::from_secs(5);
     realtime.batch_timeout = Duration::from_secs(5);
@@ -202,6 +206,7 @@ fn start(tag: &str, o: Opts) -> Harness {
         rescue_dir: Some(dir.0.join("rescue")),
         shutdown_grace: Duration::from_secs(5),
         reports: Some(rtx),
+        pole: None,
         config: cfg,
     };
     let (stop, stop_rx) = oneshot::channel::<()>();
@@ -265,9 +270,9 @@ fn pasted_text(report: &JobReport) -> String {
         .clone()
 }
 
-/// (a) Pełny potok: wciśnięcie → chunki → podgląd realtime → spekulatywne zapytanie LLM
-/// w trakcie nagrywania → puszczenie → completed → trafienie prewarmu (bez drugiego
-/// zapytania) → schowek + wpisanie dokładnego tekstu → powiadomienia w kolejności.
+/// (a) Full pipeline: press → chunks → realtime preview → speculative LLM request
+/// during recording → release → completed → prewarm hit (no second
+/// request) → clipboard + typing of the exact text → notifications in order.
 #[tokio::test]
 async fn e2e_press_stream_prewarm_paste() {
     let speaches = SpeachesMock::spawn(vec![Script {
@@ -289,7 +294,7 @@ async fn e2e_press_stream_prewarm_paste() {
 
     h.inj.press().await;
     wait_samples(&speaches, N).await;
-    // spekulatywne zapytanie podczas nagrywania (klawisz wciąż wciśnięty)
+    // speculative request during recording (key still pressed)
     let seen = llm.next_request().await;
     assert_eq!(seen.user, for_ai);
     assert_eq!(seen.path, "/v1/chat/completions");
@@ -314,7 +319,7 @@ async fn e2e_press_stream_prewarm_paste() {
         (p.clipboard_tool, p.pasted_with),
         (Some("wl-copy"), Some("wtype"))
     );
-    llm.assert_quiet().await; // brak drugiego zapytania przy stopie
+    llm.assert_quiet().await; // no second request at stop
 
     let copy = h.dir.calls("wl-copy");
     assert_eq!(copy.len(), 1);
@@ -333,6 +338,7 @@ async fn e2e_press_stream_prewarm_paste() {
             Notification::Pasted {
                 preview: fin(&expected),
                 tool: "wtype".into(),
+                clipboard: true,
                 llm_error: None
             },
         ]
@@ -341,7 +347,7 @@ async fn e2e_press_stream_prewarm_paste() {
     h.shutdown().await;
 }
 
-/// (b) Serwer realtime niedostępny (503 na upgrade WS) → fallback batch → tekst wklejony.
+/// (b) Realtime server unavailable (503 on the WS upgrade) → batch fallback → text pasted.
 #[tokio::test]
 async fn realtime_down_falls_back_to_batch_and_pastes() {
     let (base, batch_req) = spawn_batch_server("tekst z fallbacku batch").await;
@@ -355,8 +361,8 @@ async fn realtime_down_falls_back_to_batch_and_pastes() {
     h.inj.press().await;
     let notes = h.wait_notes(1).await;
     assert_eq!(notes[0], Notification::RecordingStarted { queued: 0 });
-    // poczekaj, aż narzędzie audio odda całe PCM (bez serwera nie da się tego zobaczyć
-    // po stronie WS — wystarczy chwila czasu rzeczywistego; 5 chunków to ~ms)
+    // wait until the audio tool hands over the whole PCM (without a server this cannot be seen
+    // on the WS side — a moment of real time is enough; 5 chunks take ~ms)
     tokio::time::sleep(Duration::from_millis(200)).await;
     h.inj.release().await;
 
@@ -375,14 +381,14 @@ async fn realtime_down_falls_back_to_batch_and_pastes() {
         h.dir.calls("wtype")[0].0.last().unwrap(),
         &format!("{} ", fin(&expected))
     );
-    // batch dostał WAV z nagraniem
+    // batch received the WAV with the recording
     let req = batch_req.await.unwrap();
     assert!(req.windows(4).any(|w| w == b"RIFF"));
     h.shutdown().await;
 }
 
-/// TASK-65.2 AC1: demon uruchomiony jak `diktilo run` (bez okna) zapisuje wynik do magazynu
-/// historii w katalogu danych — tym samym pliku, który czyta okno (`Core::history_store`).
+/// TASK-65.2 AC1: a daemon run like `diktilo run` (without the window) writes the result to the history
+/// store in the data directory — the same file the window reads (`Core::history_store`).
 #[tokio::test]
 async fn daemon_without_window_records_result_to_window_history() {
     let (base, _req) = spawn_batch_server("zapisz mnie w historii").await;
@@ -401,14 +407,14 @@ async fn daemon_without_window_records_result_to_window_history() {
     let r = h.report().await;
     let pasted = pasted_text(&r);
 
-    // okno: osobny Core na tych samych ścieżkach (inna instancja magazynu = inny proces)
+    // window: a separate Core on the same paths (another store instance = another process)
     let paths = h.history.clone().unwrap();
     let window = diktilo_core::api::Core::new(paths.clone());
     let page = window.history_store().list(0, 10).unwrap();
     assert_eq!(page.total, 1, "wynik usługi nie trafił do historii");
     let rec = &page.items[0];
     assert_eq!(rec.raw_text, "zapisz mnie w historii");
-    assert_eq!(rec.final_text, fin(&pasted)); // tekst jak wklejony (z kropką końcową)
+    assert_eq!(rec.final_text, fin(&pasted)); // text as pasted (with the final period)
     assert_eq!(rec.source, diktilo_core::history::HistorySource::Batch);
     assert_eq!(
         rec.mode,
@@ -419,7 +425,7 @@ async fn daemon_without_window_records_result_to_window_history() {
     h.shutdown().await;
 }
 
-/// (c1) Brak narzędzia wpisywania → tekst w schowku, powiadomienie to mówi.
+/// (c1) No typing tool → text in the clipboard, the notification says so.
 #[tokio::test]
 async fn paste_tool_missing_leaves_text_in_clipboard() {
     let speaches = SpeachesMock::spawn(vec![Script {
@@ -456,7 +462,7 @@ async fn paste_tool_missing_leaves_text_in_clipboard() {
     h.shutdown().await;
 }
 
-/// (c2) Ani schowka, ani wpisywania → tekst zapisany do pliku ratunkowego + powiadomienie.
+/// (c2) Neither clipboard nor typing → text saved to a rescue file + notification.
 #[tokio::test]
 async fn no_paste_tools_rescues_text_to_file() {
     let speaches = SpeachesMock::spawn(vec![Script {
@@ -487,8 +493,8 @@ async fn no_paste_tools_rescues_text_to_file() {
     h.shutdown().await;
 }
 
-/// (d) Wciśnięcie w trakcie przetwarzania: nowe nagranie startuje od razu, wklejanie
-/// w kolejności nagrań.
+/// (d) A press during processing: a new recording starts right away, pasting
+/// in recording order.
 #[tokio::test]
 async fn press_during_processing_is_queued_and_pasted_in_order() {
     let speaches = SpeachesMock::spawn(vec![
@@ -518,7 +524,7 @@ async fn press_during_processing_is_queued_and_pasted_in_order() {
     h.inj.press().await;
     wait_samples(&speaches, N).await;
     h.inj.release().await;
-    assert_eq!(llm.next_request().await.user, t1); // wstrzymane — przetwarzanie trwa
+    assert_eq!(llm.next_request().await.user, t1); // held — processing continues
 
     h.inj.press().await;
     wait_samples(&speaches, 2 * N).await;
@@ -561,8 +567,8 @@ async fn press_during_processing_is_queued_and_pasted_in_order() {
     h.shutdown().await;
 }
 
-/// (d2) Pełna kolejka (`max_pending = 1`) → nowe wciśnięcie odrzucone z powiadomieniem;
-/// po opróżnieniu kolejki nagrywanie znowu działa.
+/// (d2) Full queue (`max_pending = 1`) → the new press is rejected with a notification;
+/// after the queue drains, recording works again.
 #[tokio::test]
 async fn press_with_full_queue_is_rejected() {
     let speaches = SpeachesMock::spawn(vec![Script {
@@ -589,7 +595,7 @@ async fn press_with_full_queue_is_rejected() {
     h.inj.press().await;
     let notes = h.wait_notes(3).await;
     assert_eq!(notes[2], Notification::Rejected { queued: 1 });
-    h.inj.release().await; // stop odrzuconego nagrania — ignorowany
+    h.inj.release().await; // stop of the rejected recording — ignored
 
     llm.release();
     h.report().await;
@@ -604,7 +610,7 @@ async fn press_with_full_queue_is_rejected() {
     h.shutdown().await;
 }
 
-/// (e) Brak narzędzia audio → powiadomienie z podpowiedzią, demon działa dalej.
+/// (e) No audio tool → a notification with a hint, the daemon keeps running.
 #[tokio::test]
 async fn missing_audio_tool_notifies_and_daemon_survives() {
     let speaches = SpeachesMock::spawn(vec![Script::default()]).await;
@@ -645,8 +651,8 @@ async fn missing_audio_tool_notifies_and_daemon_survives() {
     h.shutdown().await;
 }
 
-/// (e2) Narzędzie audio pada w trakcie nagrania → powiadomienie od razu, a to, co
-/// nagrano, i tak jest transkrybowane i wklejane.
+/// (e2) The audio tool dies during recording → a notification right away, and what
+/// was recorded is still transcribed and pasted.
 #[tokio::test]
 async fn audio_tool_crash_mid_recording_still_pastes_recorded_part() {
     let speaches = SpeachesMock::spawn(vec![Script {
@@ -679,7 +685,7 @@ async fn audio_tool_crash_mid_recording_still_pastes_recorded_part() {
     h.shutdown().await;
 }
 
-/// SIGINT/SIGTERM w trakcie nagrania: nagranie jest dokończone i wklejone przed wyjściem.
+/// SIGINT/SIGTERM during recording: the recording is finished and pasted before exit.
 #[tokio::test]
 async fn shutdown_while_recording_finishes_the_recording() {
     let speaches = SpeachesMock::spawn(vec![Script {
@@ -699,7 +705,7 @@ async fn shutdown_while_recording_finishes_the_recording() {
     let mut reports = std::mem::replace(&mut h.reports, mpsc::unbounded_channel().1);
     let expected = h.enhancer.text_for_ai("ostatnie słowa");
     let notes = h.notes.clone();
-    h.shutdown().await; // czeka na zakończenie run()
+    h.shutdown().await; // waits for run() to finish
     let r = reports
         .try_recv()
         .expect("nagranie nie zostało przetworzone");
@@ -712,7 +718,7 @@ async fn shutdown_while_recording_finishes_the_recording() {
 
 // ---------------------------------------------------------------- TASK-70
 
-/// Mock batch odpowiadający na KAŻDE zapytanie POST (zwykły `spawn_batch_server` odpowiada raz).
+/// A batch mock answering EVERY POST request (the ordinary `spawn_batch_server` answers once).
 async fn spawn_batch_server_many(reply: &'static str) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
     use tokio::io::AsyncWriteExt;
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -741,11 +747,11 @@ async fn spawn_batch_server_many(reply: &'static str) -> (String, Arc<std::sync:
     (base, posts)
 }
 
-/// TASK-70 AC1/AC5/AC6: syntetyczne nagranie dłuższe niż limit odcinka (1 s na zegarze
-/// demona) — limit NIE kończy dyktowania: pierwszy odcinek jest rozpoznany i wklejony,
-/// nagrywanie trwa bez luki (drugi fragment mowy trafia do drugiego odcinka, suma próbek się
-/// zgadza), puszczenie kończy całość. W historii dwa wpisy z tym samym `utterance`, a każdy
-/// ma swój WAV `0600` w `nagrania/` obok `historia.jsonl`.
+/// TASK-70 AC1/AC5/AC6: a synthetic recording longer than the segment limit (1 s on the daemon
+/// clock) — the limit does NOT end dictation: the first segment is recognized and pasted,
+/// recording continues with no gap (the second fragment of speech lands in the second segment, the sample total
+/// matches), a release ends the whole. History has two entries with the same `utterance`, and each
+/// has its own `0600` WAV in `nagrania/` next to `historia.jsonl`.
 #[tokio::test]
 async fn long_dictation_is_split_into_segments_without_loss() {
     let (base, posts) = spawn_batch_server_many("odcinek długiej wypowiedzi").await;
@@ -755,7 +761,7 @@ async fn long_dictation_is_split_into_segments_without_loss() {
             speaches: base,
             history: true,
             max_recording_secs: Some(1),
-            // drugi fragment mowy dopiero po cięciu na odcinki
+            // the second fragment of speech only after the cut into segments
             audio_tail: "sleep 1; cat '{pcm}'; exec sleep 30",
             ..Opts::default()
         },
@@ -764,7 +770,7 @@ async fn long_dictation_is_split_into_segments_without_loss() {
     let notes = h.wait_notes(1).await;
     assert_eq!(notes[0], Notification::RecordingStarted { queued: 0 });
     tokio::time::sleep(Duration::from_millis(300)).await;
-    // limit odcinka mija w trakcie mówienia
+    // the segment limit elapses during speech
     h.clock.advance(Duration::from_secs(1));
     let notes = h.wait_notes(2).await;
     assert_eq!(notes[1], Notification::SegmentSplit { part: 2 });
@@ -773,7 +779,7 @@ async fn long_dictation_is_split_into_segments_without_loss() {
         first.transcript.as_ref().unwrap().text,
         "odcinek długiej wypowiedzi"
     );
-    // nagrywanie trwa: drugi fragment (po `sleep 1`) wpada do drugiego odcinka
+    // recording continues: the second fragment (after `sleep 1`) falls into the second segment
     tokio::time::sleep(Duration::from_millis(1500)).await;
     h.inj.release().await;
     let second = h.report().await;
@@ -802,7 +808,7 @@ async fn long_dictation_is_split_into_segments_without_loss() {
     assert!(p1.utterance.is_some());
     assert_eq!(p1.utterance, p2.utterance, "jedna wypowiedź");
     assert_eq!((p1.part, p2.part), (Some(1), Some(2)));
-    // bez luki: oba fragmenty po N próbek, nic nie zginęło między odcinkami
+    // no gap: both fragments of N samples, nothing was lost between segments
     let total: f64 = page.items.iter().map(|r| r.duration_secs).sum();
     assert!((total - 2.0 * N as f64 / 24_000.0).abs() < 1e-9, "{total}");
     for r in &page.items {
@@ -812,5 +818,110 @@ async fn long_dictation_is_split_into_segments_without_loss() {
         let (_, _, pcm) = diktilo_core::audio::parse_wav(&std::fs::read(&wav).unwrap()).unwrap();
         assert_eq!(pcm.len(), N);
     }
+    h.shutdown().await;
+}
+
+// ---------------------------------------------------------------- pipelining
+
+/// `korekto` mock: to each `POST /transkrypcja` it replies with the next text from `replies`
+/// (`{"tekst": …}`), counts requests and records the WAV length (body bytes) of each.
+async fn spawn_remote_mock(
+    replies: Vec<&'static str>,
+) -> (String, Arc<std::sync::atomic::AtomicUsize>, Arc<std::sync::Mutex<Vec<usize>>>) {
+    use tokio::io::AsyncWriteExt;
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", l.local_addr().unwrap());
+    let posts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let sizes = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (p, sz) = (posts.clone(), sizes.clone());
+    tokio::spawn(async move {
+        loop {
+            let (mut tcp, _) = l.accept().await.unwrap();
+            let (p, sz) = (p.clone(), sz.clone());
+            let replies = replies.clone();
+            tokio::spawn(async move {
+                let buf = common::ws::read_request(&mut tcp).await;
+                let n = p.fetch_add(1, Ordering::SeqCst);
+                let body_len = buf
+                    .windows(4)
+                    .position(|w| w == b"\r\n\r\n")
+                    .map_or(0, |i| buf.len() - i - 4);
+                sz.lock().unwrap().push(body_len);
+                let tekst = replies.get(n).copied().unwrap_or("nadmiarowe żądanie");
+                let body = serde_json::json!({ "tekst": tekst }).to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = tcp.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+    (base, posts, sizes)
+}
+
+/// Pipelining: a recording longer than 30 s — the first full chunk goes to whisper on the Mac
+/// WHILE STILL SPEAKING (before the shortcut is released), after release only the tail remains,
+/// and the pasted text is both chunks joined in recording order.
+#[tokio::test]
+async fn long_dictation_sends_first_chunk_before_release() {
+    let (base, posts, sizes) = spawn_remote_mock(vec![
+        "pierwszy kawałek wypowiedzi",
+        "drugi kawałek wypowiedzi",
+    ])
+    .await;
+    // 35 s of non-silent sound (a sawtooth), supplied at once; then the tool "stays silent"
+    let secs = 35usize;
+    let pcm_path = std::env::temp_dir().join(format!("diktilo-pipe-{}.raw", std::process::id()));
+    let bytes: Vec<u8> = (0..secs * 24_000)
+        .flat_map(|i| (((i % 200) as i16 - 100) * 50).to_le_bytes())
+        .collect();
+    std::fs::write(&pcm_path, bytes).unwrap();
+    let audio = AudioSource::Command {
+        cmd: CaptureCommand {
+            program: "sh".into(),
+            args: vec![
+                "-c".into(),
+                format!("cat '{}'; exec sleep 30", pcm_path.display()),
+            ],
+            rate: 24_000,
+            channels: 1,
+        },
+        chunk_ms: 40,
+    };
+    let remote = Arc::new(diktilo_core::remote::RemoteTranscriber::new(&base, "TOK"));
+    let mut h = start(
+        "pipeline",
+        Opts {
+            audio: Some(audio),
+            remote: Some(remote),
+            ..Opts::default()
+        },
+    );
+    h.inj.press().await;
+    // the first chunk goes to the server while the shortcut is still pressed
+    let p = posts.clone();
+    wait_until("kawałek rozpoznany w trakcie mówienia", || {
+        p.load(Ordering::SeqCst) >= 1
+    })
+    .await;
+    assert_eq!(posts.load(Ordering::SeqCst), 1, "przed puszczeniem tylko pierwszy kawałek");
+    h.inj.release().await;
+    let report = h.report().await;
+    assert_eq!(
+        report.transcript.as_ref().unwrap().source,
+        TranscriptSource::Remote
+    );
+    assert_eq!(posts.load(Ordering::SeqCst), 2, "pierwszy kawałek + ogon, nic więcej");
+    let text = pasted_text(&report);
+    assert!(
+        text.starts_with("pierwszy kawałek wypowiedzi drugi kawałek wypowiedzi"),
+        "{text}"
+    );
+    // the early chunk ≈ 30 s (24 kHz 16-bit WAV + header), the tail ≈ 6 s
+    let sizes = sizes.lock().unwrap().clone();
+    assert!(sizes[0] > 28 * 48_000 && sizes[0] <= 30 * 48_000 + 64, "{sizes:?}");
+    assert!(sizes[1] < 8 * 48_000, "{sizes:?}");
+    let _ = std::fs::remove_file(&pcm_path);
     h.shutdown().await;
 }

@@ -1,29 +1,29 @@
-//! Geometria panelu nagrywania (`recorder.html`, TASK-52/55) i tryb układu okna (TASK-65.5).
+//! Geometry of the recording panel (`recorder.html`, TASK-52/55) and the window layout mode (TASK-65.5).
 
-/// Etykieta okna głównego.
+/// Label of the main window.
 pub const MAIN_LABEL: &str = "main";
-/// Etykieta panelu nagrywania.
+/// Label of the recording panel.
 pub const RECORDER_LABEL: &str = "recorder";
-/// Rozmiar panelu w pikselach logicznych (jak `tauri.conf.json`).
+/// Panel size in logical pixels (like `tauri.conf.json`).
 pub const RECORDER_SIZE: (f64, f64) = (500.0, 170.0);
-/// Odstęp panelu od dolnej krawędzi monitora (px logiczne).
+/// Panel distance from the bottom edge of the monitor (logical px).
 pub const RECORDER_BOTTOM_MARGIN: f64 = 24.0;
 
-/// Zmienna środowiskowa wymuszająca tryb układu okna: `deck` albo `desktop` (TASK-65.5).
+/// Environment variable forcing the window layout mode: `deck` or `desktop` (TASK-65.5).
 pub const UI_MODE_ENV: &str = "DIKTILO_UI";
 
-/// Tryb układu okna głównego.
+/// Layout mode of the main window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UiMode {
-    /// Zwykły Linux: okno 900x600 z dekoracjami, panel nagrywania.
+    /// Regular Linux: a 900x600 window with decorations, a recording panel.
     Desktop,
-    /// Steam Deck w trybie gry: 1280x800 pełny ekran, bez przewijania, bez panelu nagrywania
-    /// (nakładkę pokazuje usługa systemd).
+    /// Steam Deck in game mode: 1280x800 fullscreen, no scrolling, no recording panel
+    /// (the overlay is shown by the systemd service).
     Deck,
 }
 
 impl UiMode {
-    /// Wartość przekazywana do UI (`window.__DIKTILO_UI__`, `?ui=`).
+    /// Value passed to the UI (`window.__DIKTILO_UI__`, `?ui=`).
     pub fn as_str(self) -> &'static str {
         match self {
             UiMode::Desktop => "desktop",
@@ -31,13 +31,13 @@ impl UiMode {
         }
     }
 
-    /// Skrypt wstrzykiwany do WebView przed skryptami strony (`ui/js/deck-init.js` go czyta).
+    /// Script injected into the WebView before the page scripts (`ui/js/deck-init.js` reads it).
     pub fn init_script(self) -> String {
         format!("window.__DIKTILO_UI__ = {:?};", self.as_str())
     }
 }
 
-/// Czy działamy pod gamescope (Gaming Mode na Decku). `env` = odczyt zmiennej środowiskowej.
+/// Whether we run under gamescope (Gaming Mode on the Deck). `env` = reading an environment variable.
 pub fn is_gamescope(env: impl Fn(&str) -> Option<String>) -> bool {
     env("GAMESCOPE_WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
         || env("XDG_CURRENT_DESKTOP")
@@ -45,8 +45,8 @@ pub fn is_gamescope(env: impl Fn(&str) -> Option<String>) -> bool {
             .unwrap_or(false)
 }
 
-/// Tryb układu: jawnie `DIKTILO_UI=deck|desktop` (bez względu na wielkość liter), inaczej
-/// automatycznie Deck pod gamescope. Nieznana wartość = jak brak (wykrywanie automatyczne).
+/// Layout mode: explicitly `DIKTILO_UI=deck|desktop` (case-insensitive), otherwise
+/// automatically Deck under gamescope. An unknown value = as absent (automatic detection).
 pub fn ui_mode(env: impl Fn(&str) -> Option<String>) -> UiMode {
     match env(UI_MODE_ENV)
         .map(|v| v.trim().to_ascii_lowercase())
@@ -59,13 +59,13 @@ pub fn ui_mode(env: impl Fn(&str) -> Option<String>) -> UiMode {
     }
 }
 
-/// [`ui_mode`] dla bieżącego środowiska procesu.
+/// [`ui_mode`] for the process's current environment.
 pub fn ui_mode_from_env() -> UiMode {
     ui_mode(|k| std::env::var(k).ok())
 }
 
-/// Pozycja (px fizyczne) panelu: środek poziomo, `margin` nad dolną krawędzią monitora.
-/// `monitor_pos`/`monitor_size` w px fizycznych, `win`/`margin` w logicznych, `scale` = skala.
+/// Panel position (physical px): centred horizontally, `margin` above the bottom edge of the monitor.
+/// `monitor_pos`/`monitor_size` in physical px, `win`/`margin` in logical, `scale` = the scale.
 pub fn recorder_position(
     monitor_pos: (i32, i32),
     monitor_size: (u32, u32),
@@ -96,17 +96,17 @@ mod tests {
 
     #[test]
     fn deck_screen_centered_bottom() {
-        // Deck: 1280x800, skala 1
+        // Deck: 1280x800, scale 1
         assert_eq!(
             recorder_position((0, 0), (1280, 800), 1.0, RECORDER_SIZE, 24.0),
             (390, 606)
         );
-        // 4K, skala 2, drugi monitor z przesunięciem
+        // 4K, scale 2, a second monitor with an offset
         assert_eq!(
             recorder_position((1920, 0), (3840, 2160), 2.0, RECORDER_SIZE, 24.0),
             (1920 + 1420, 2160 - 340 - 48)
         );
-        // za mały monitor / zła skala — bez ujemnych przesunięć
+        // monitor too small / bad scale — no negative offsets
         assert_eq!(
             recorder_position((0, 0), (300, 100), f64::NAN, RECORDER_SIZE, 24.0),
             (0, 0)

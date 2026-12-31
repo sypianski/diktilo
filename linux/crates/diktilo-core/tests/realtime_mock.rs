@@ -1,8 +1,8 @@
-//! Testy klienta realtime na zamockowanym serwerze speaches (TASK-38).
+//! Tests of the realtime client against a mocked speaches server (TASK-38).
 //!
-//! Serwer WebSocket: tokio-tungstenite na 127.0.0.1:0. Serwer HTTP (fallback batch):
-//! ręczny `TcpListener` — czyta jedno zapytanie i odsyła stały JSON. Helpery serwerów
-//! są w `common/ws.rs` (reużywane przez testy demona, TASK-43).
+//! WebSocket server: tokio-tungstenite on 127.0.0.1:0. HTTP server (batch fallback):
+//! a hand-written `TcpListener` — reads one request and sends back a fixed JSON. The server helpers
+//! are in `common/ws.rs` (reused by the daemon tests, TASK-43).
 
 mod common;
 
@@ -25,8 +25,8 @@ fn config(base: &str) -> RealtimeConfig {
     c
 }
 
-/// Pełny przebieg: handshake (asercje URL i session.update), append, wypowiedź z VAD,
-/// jawny commit i odbiór `completed`.
+/// Full run: handshake (URL and session.update assertions), append, a VAD utterance,
+/// an explicit commit and receiving `completed`.
 #[tokio::test]
 async fn handshake_append_commit_completed() {
     let (listener, base) = ws_listener().await;
@@ -51,7 +51,7 @@ async fn handshake_append_commit_completed() {
                 "create_response": false,
             })
         );
-        // niegroźne ostrzeżenie speaches — klient ma je zignorować
+                // a harmless speaches warning — the client should ignore it
         send(
             &mut ws,
             json!({"type":"error","error":{"message":"prefix_padding_ms is not supported"}}),
@@ -59,7 +59,7 @@ async fn handshake_append_commit_completed() {
         .await;
 
         assert_eq!(decode_append(&recv_json(&mut ws).await), vec![1, -2, 3]);
-        // wypowiedź zatwierdzona przez VAD w trakcie nagrywania
+                // an utterance committed by VAD during recording
         send(&mut ws, committed("i1")).await;
         send(&mut ws, completed("i1", "ala ma kota")).await;
         assert_eq!(decode_append(&recv_json(&mut ws).await), vec![4, 5]);
@@ -71,7 +71,7 @@ async fn handshake_append_commit_completed() {
         send(&mut ws, committed("i2")).await;
         send(&mut ws, json!({"type": "conversation.item.created"})).await;
         send(&mut ws, completed("i2", "a kot ma alę")).await;
-        // klient powinien zamknąć połączenie
+                // the client should close the connection
         while let Some(Ok(m)) = ws.next().await {
             if m.is_close() {
                 break;
@@ -82,7 +82,7 @@ async fn handshake_append_commit_completed() {
     let mut s = RealtimeSession::connect(config(&base)).await.unwrap();
     assert!(s.is_streaming());
     s.send_audio(&[1, -2, 3]).await;
-    // poczekaj na wypowiedź z VAD
+        // wait for the VAD utterance
     let mut events = s.poll_events();
     for _ in 0..100 {
         if events
@@ -105,7 +105,7 @@ async fn handshake_append_commit_completed() {
     server.await.unwrap();
 }
 
-/// Pusty transkrypt końcowego commitu (sama cisza) potwierdza commit i nie psuje tekstu.
+/// An empty final-commit transcript (pure silence) confirms the commit and does not spoil the text.
 #[tokio::test]
 async fn empty_transcript_acknowledges_commit() {
     let (listener, base) = ws_listener().await;
@@ -136,8 +136,8 @@ async fn empty_transcript_acknowledges_commit() {
     server.await.unwrap();
 }
 
-/// Wariant: commit ścigał się z auto-commitem VAD → błąd „buffer too small”
-/// traktowany jak `Committed("")`, bez fallbacku.
+/// Variant: the commit raced with the VAD auto-commit → the "buffer too small" error
+/// treated like `Committed("")`, without a fallback.
 #[tokio::test]
 async fn buffer_too_small_counts_as_empty_commit() {
     let (listener, base) = ws_listener().await;
@@ -161,8 +161,8 @@ async fn buffer_too_small_counts_as_empty_commit() {
     server.await.unwrap();
 }
 
-/// Zerwanie połączenia w trakcie nagrywania → `finish()` sam robi batch na CAŁYM
-/// zbuforowanym audio (także wysłanym przed zerwaniem).
+/// A dropped connection during recording → `finish()` does a batch itself on the WHOLE
+/// buffered audio (also what was sent before the drop).
 #[tokio::test]
 async fn connection_drop_falls_back_to_batch() {
     let (listener, ws_base) = ws_listener().await;
@@ -172,12 +172,12 @@ async fn connection_drop_falls_back_to_batch() {
         let (_, mut ws) = accept(&listener).await.unwrap();
         greet(&mut ws).await;
         decode_append(&recv_json(&mut ws).await);
-        drop(ws); // zerwanie bez ramki Close
+        drop(ws); // a drop without a Close frame
         let _ = dropped_tx.send(());
     });
 
-    // WS i HTTP na różnych portach w teście: łączymy się jawnym URL WS,
-    // a `speaches_url` wskazuje mock batch.
+        // WS and HTTP on different ports in the test: we connect with an explicit WS URL,
+        // and `speaches_url` points at the batch mock.
     let ws_url = realtime_url(&ws_base, "Systran/faster-whisper-small").unwrap();
     let mut s = RealtimeSession::connect_url(&ws_url, config(&batch_base))
         .await
@@ -211,11 +211,11 @@ async fn connection_drop_falls_back_to_batch() {
     let wav = &req[riff..];
     assert_eq!(u32::from_le_bytes(wav[24..28].try_into().unwrap()), 24_000);
     assert_eq!(u16::from_le_bytes(wav[22..24].try_into().unwrap()), 1);
-    // 1500 próbek × 2 bajty — całe nagranie, nie tylko część po zerwaniu
+        // 1500 samples × 2 bytes — the whole recording, not only the part after the drop
     assert_eq!(u32::from_le_bytes(wav[40..44].try_into().unwrap()), 3000);
 }
 
-/// Serwer milczy po commicie → timeout `finish_timeout` → automatyczny batch.
+/// The server stays silent after the commit → `finish_timeout` times out → an automatic batch.
 #[tokio::test]
 async fn finish_timeout_falls_back_to_batch() {
     let (listener, ws_base) = ws_listener().await;
@@ -223,7 +223,7 @@ async fn finish_timeout_falls_back_to_batch() {
     tokio::spawn(async move {
         let (_, mut ws) = accept(&listener).await.unwrap();
         greet(&mut ws).await;
-        while let Some(Ok(_)) = ws.next().await {} // ignoruje commit
+        while let Some(Ok(_)) = ws.next().await {} // ignores the commit
     });
     let ws_url = realtime_url(&ws_base, "m").unwrap();
     let mut cfg = config(&batch_base);
@@ -240,7 +240,7 @@ async fn finish_timeout_falls_back_to_batch() {
     );
 }
 
-/// Błąd serwera w trakcie sesji (np. tura LLM) → batch.
+/// A server error during the session (e.g. an LLM turn) → batch.
 #[tokio::test]
 async fn server_error_falls_back_to_batch() {
     let (listener, ws_base) = ws_listener().await;
@@ -273,14 +273,14 @@ async fn server_error_falls_back_to_batch() {
     assert_eq!(t.text, "ok");
 }
 
-/// Brak `?model=` → serwer odrzuca handshake 403; klient zgłasza czytelny błąd.
-/// `start()` w tej sytuacji nie zawodzi, tylko przechodzi na batch.
+/// No `?model=` → the server rejects the handshake with 403; the client reports a readable error.
+/// `start()` does not fail in this situation, it switches to batch.
 #[tokio::test]
 async fn handshake_403_without_model() {
     let (listener, ws_base) = ws_listener().await;
     let server = tokio::spawn(async move {
-        let r1 = accept(&listener).await; // bez `?model=`
-        let r2 = accept(&listener).await; // z pustym `?model=`
+        let r1 = accept(&listener).await; // without `?model=`
+        let r2 = accept(&listener).await; // with an empty `?model=`
         (r1.is_err(), r2.is_err())
     });
     let no_model = format!("{}/v1/realtime", ws_base.replace("http://", "ws://"));
@@ -291,21 +291,21 @@ async fn handshake_403_without_model() {
     let msg = err.to_string();
     assert!(msg.contains("403"), "{msg}");
 
-    // drugi raz z pustym `model=` (też 403 u serwera)
+        // a second time with an empty `model=` (also 403 on the server)
     let empty_model = format!("{no_model}?model=");
     assert!(RealtimeSession::connect_url(&empty_model, config(&ws_base))
         .await
         .is_err());
     assert_eq!(server.await.unwrap(), (true, true));
 
-    // pusty model w konfiguracji jest odrzucany lokalnie, przed handshake'iem
+        // an empty model in the configuration is rejected locally, before the handshake
     let mut cfg = config(&ws_base);
     cfg.model = String::new();
     assert!(RealtimeSession::connect(cfg).await.is_err());
 }
 
-/// Realtime niedostępny od początku (WS-upgrade odrzucony) → `start()` zwraca
-/// sesję batch-only, a `finish()` automatycznie robi batch na tym samym hoście.
+/// Realtime unavailable from the start (WS upgrade rejected) → `start()` returns
+/// a batch-only session, and `finish()` automatically does a batch on the same host.
 #[tokio::test]
 async fn start_without_realtime_uses_batch() {
     let (base, req) = spawn_batch_server("offline").await;
@@ -325,8 +325,8 @@ async fn start_without_realtime_uses_batch() {
     assert!(req.starts_with(b"POST /v1/audio/transcriptions "));
 }
 
-/// TASK-59.9.1: początek słownika jedzie w polu `prompt` batcha (speaches → `initial_prompt`
-/// Whispera); bez promptu pole w ogóle nie jest wysyłane.
+/// TASK-59.9.1: the beginning of the vocabulary goes in the batch's `prompt` field (speaches → Whisper's
+/// `initial_prompt`); without a prompt the field is not sent at all.
 #[tokio::test]
 async fn batch_sends_prompt_only_when_set() {
     for (prompt, expect) in [
@@ -349,8 +349,8 @@ async fn batch_sends_prompt_only_when_set() {
     }
 }
 
-/// Test na żywo przeciw prawdziwemu speaches (AC3). Z VPS Tailscale-IP speaches
-/// nie odpowiada (HTTP 000), więc domyślnie pominięty. Uruchomienie (np. na Decku):
+/// A live test against a real speaches. From the VPS the Tailscale IP of speaches
+/// does not answer (HTTP 000), so it is skipped by default. Running it (e.g. on the Deck):
 ///
 /// ```text
 /// DIKTILO_LIVE_URL=http://100.64.0.10:8000 \
@@ -359,8 +359,8 @@ async fn batch_sends_prompt_only_when_set() {
 ///   cargo test --test realtime_mock live_speaches -- --ignored --nocapture
 /// ```
 ///
-/// Bez `DIKTILO_LIVE_WAV` wysyła 2 s ciszy (oczekiwany pusty tekst). Test wymaga,
-/// by transkrypt przyszedł ze streamingu (`TranscriptSource::Realtime`), nie z batcha.
+/// Without `DIKTILO_LIVE_WAV` it sends 2 s of silence (an empty text is expected). The test requires
+/// the transcript to come from streaming (`TranscriptSource::Realtime`), not from batch.
 #[tokio::test]
 #[ignore = "wymaga speaches przez Tailscale; ustaw DIKTILO_LIVE_URL"]
 async fn live_speaches() {
@@ -383,7 +383,7 @@ async fn live_speaches() {
         .expect("połączenie realtime");
     for chunk in pcm.chunks(2_400) {
         s.send_audio(chunk).await;
-        tokio::time::sleep(Duration::from_millis(100)).await; // tempo czasu rzeczywistego
+        tokio::time::sleep(Duration::from_millis(100)).await; // real-time pace
         for e in s.poll_events() {
             eprintln!("zdarzenie: {e:?}");
         }

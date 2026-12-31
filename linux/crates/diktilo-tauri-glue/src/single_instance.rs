@@ -1,17 +1,17 @@
-//! Jedna instancja okna bez dodatkowych zależności (TASK-55).
+//! Single window instance without extra dependencies (TASK-55).
 //!
-//! Zamiast `tauri-plugin-single-instance` (na Linuksie: nazwa na sesyjnej szynie D-Bus przez
-//! własną kopię `zbus`, plus uprawnienia pluginu) — blokada pliku i gniazdo uniksowe w
-//! prywatnym katalogu:
+//! Instead of `tauri-plugin-single-instance` (on Linux: a name on the session D-Bus bus through
+//! its own copy of `zbus`, plus the plugin's permissions) — a file lock and a Unix socket in a
+//! private directory:
 //!
-//! 1. `diktilo-okno.lock` — `File::try_lock` (flock, zwalniany przez jądro także po awarii).
-//!    Kto ją ma, jest instancją główną: usuwa stare gniazdo i nasłuchuje na `diktilo-okno.sock`.
-//! 2. Kolejne uruchomienie nie dostaje blokady → łączy się z gniazdem, wysyła `show\n` i kończy;
-//!    instancja główna pokazuje okno.
+//! 1. `diktilo-okno.lock` — `File::try_lock` (flock, released by the kernel even after a crash).
+//!    Whoever holds it is the main instance: removes the old socket and listens on `diktilo-okno.sock`.
+//! 2. A subsequent launch does not get the lock → connects to the socket, sends `show\n` and exits;
+//!    the main instance shows the window.
 //!
-//! Katalog: `$XDG_RUNTIME_DIR` (tylko użytkownik, czyszczony przy wylogowaniu), inaczej katalog
-//! stanu rdzenia `~/.local/state/diktilo-gui/` (`0700`). Protokół przyjmuje wyłącznie `show`
-//! (maks. 16 bajtów, limit czasu odczytu) — nic innego nie wywołuje żadnej akcji.
+//! Directory: `$XDG_RUNTIME_DIR` (user only, cleaned on logout), otherwise the core's state
+//! directory `~/.local/state/diktilo-gui/` (`0700`). The protocol accepts only `show`
+//! (max 16 bytes, read timeout) — nothing else triggers any action.
 
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
@@ -19,23 +19,23 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// Nazwa pliku blokady.
+/// Lock file name.
 pub const LOCK_FILE: &str = "diktilo-okno.lock";
-/// Nazwa gniazda.
+/// Socket name.
 pub const SOCKET_FILE: &str = "diktilo-okno.sock";
-/// Jedyna obsługiwana wiadomość.
+/// The only supported message.
 pub const SHOW: &[u8] = b"show\n";
 
-/// Wynik próby zostania instancją główną.
+/// Result of an attempt to become the main instance.
 #[derive(Debug)]
 pub enum Instance {
-    /// Ta instancja jest główna — trzymaj wartość przez cały czas życia procesu.
+    /// This instance is the main one — hold the value for the whole lifetime of the process.
     Primary(Primary),
-    /// Inna instancja już działa i dostała prośbę o pokazanie okna.
+    /// Another instance is already running and received a request to show the window.
     Secondary,
 }
 
-/// Instancja główna: blokada + gniazdo.
+/// Main instance: lock + socket.
 #[derive(Debug)]
 pub struct Primary {
     _lock: File,
@@ -43,7 +43,7 @@ pub struct Primary {
     socket: PathBuf,
 }
 
-/// Domyślny katalog blokady/gniazda.
+/// Default lock/socket directory.
 pub fn default_dir() -> Option<PathBuf> {
     std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
@@ -51,7 +51,7 @@ pub fn default_dir() -> Option<PathBuf> {
         .or_else(diktilo_core::paths::state_dir)
 }
 
-/// Próbuje zostać instancją główną w `dir`. Gdy inna działa, wysyła jej `show`.
+/// Tries to become the main instance in `dir`. When another is running, sends it `show`.
 pub fn acquire(dir: &Path) -> std::io::Result<Instance> {
     diktilo_core::paths::ensure_private_dir(dir)?;
     let lock = OpenOptions::new()
@@ -62,7 +62,7 @@ pub fn acquire(dir: &Path) -> std::io::Result<Instance> {
     let socket = dir.join(SOCKET_FILE);
     match lock.try_lock() {
         Ok(()) => {
-            let _ = std::fs::remove_file(&socket); // po awarii poprzedniej instancji
+            let _ = std::fs::remove_file(&socket); // after the previous instance crashed
             let listener = UnixListener::bind(&socket)?;
             Ok(Instance::Primary(Primary {
                 _lock: lock,
@@ -71,7 +71,7 @@ pub fn acquire(dir: &Path) -> std::io::Result<Instance> {
             }))
         }
         Err(std::fs::TryLockError::WouldBlock) => {
-            // Główna instancja mogła jeszcze nie zdążyć z bind — kilka prób.
+            // The main instance may not have finished bind yet — a few attempts.
             let mut last = None;
             for _ in 0..20 {
                 match UnixStream::connect(&socket) {
@@ -94,8 +94,8 @@ impl Primary {
         &self.socket
     }
 
-    /// Nasłuch w osobnym wątku: każde poprawne `show` wywołuje `on_show`.
-    /// Wątek żyje do końca procesu (blokada jest przenoszona do wątku).
+    /// Listens in a separate thread: every valid `show` calls `on_show`.
+    /// The thread lives until the end of the process (the lock is moved into the thread).
     pub fn listen<F>(self, on_show: F) -> std::io::Result<std::thread::JoinHandle<()>>
     where
         F: Fn() + Send + 'static,

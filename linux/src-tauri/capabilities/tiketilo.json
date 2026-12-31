@@ -1,0 +1,16 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "tiketilo-remote",
+  "description": "Okno tiketilo (TASK-13, `diktilo-okno --tiketilo`): zdalna strona usługi tiketilo po tailnecie ma dostęp WYŁĄCZNIE do wyjścia z okna. Tylko ta jedna witryna (domyślny adres tiketilo, https); nasłuch zdarzeń, konfiguracja, historia, pliki i reszta komend są dla niej zamknięte. Test bridge_contract pilnuje, że to jedyna capability z `remote`.",
+  "windows": [
+    "main"
+  ],
+  "remote": {
+    "urls": [
+      "https://tiketilo.invalid/*"
+    ]
+  },
+  "permissions": [
+    "allow-tiketilo-wyjdz"
+  ]
+}

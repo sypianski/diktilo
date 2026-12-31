@@ -1,25 +1,25 @@
-//! Wklejanie transkryptu do aktywnego okna (TASK-42).
+//! Pasting the transcript into the active window (TASK-42).
 //!
-//! Zasada nadrzędna: **tekst nigdy nie ginie**. Zawsze najpierw trafia do schowka
-//! (siatka bezpieczeństwa, jak na macOS), dopiero potem próbujemy go „wpisać” lub wkleić.
-//! Każdy krok jest niezależny — porażka schowka nie blokuje próby wpisania, a porażka
-//! wpisania nie cofa schowka. [`PasteOutcome`] mówi wprost, co się udało i co nie.
+//! Overriding principle: **the text is never lost**. It always goes to the clipboard first
+//! (a safety net, as on macOS), and only then do we try to "type" or paste it.
+//! Each step is independent — a clipboard failure does not block the typing attempt, and a typing
+//! failure does not undo the clipboard. [`PasteOutcome`] says plainly what succeeded and what did not.
 //!
-//! Backendy to **podprocesy** (bez linkowania bibliotek systemowych), wykrywane w runtime:
+//! The backends are **subprocesses** (no linking of system libraries), detected at runtime:
 //!
-//! | Sesja | Schowek | Wpisanie / wklejenie |
+//! | Session | Clipboard | Typing / pasting |
 //! |---|---|---|
-//! | Wayland | `wl-copy` | `wtype`, potem `ydotool` |
-//! | X11 | `xclip`, potem `xsel` | `xdotool`, potem `ydotool` |
-//! | nieznana | wszystkie powyższe | `wtype`, `xdotool`, `ydotool` |
+//! | Wayland | `wl-copy` | `wtype`, then `ydotool` |
+//! | X11 | `xclip`, then `xsel` | `xdotool`, then `ydotool` |
+//! | unknown | all of the above | `wtype`, `xdotool`, `ydotool` |
 //!
-//! Tekst jest przekazywany przez **stdin** (schowek, `ydotool type`, `xdotool type`) albo
-//! jako pojedynczy argument `argv` po `--` (`wtype`, `busctl ... sendText` do Konsole — argv jest
-//! widoczny w `/proc/<pid>/cmdline` dla innych użytkowników maszyny, więc te dwie ścieżki zakładają
-//! urządzenie jednoosobowe, jak Steam Deck; wyłączysz je `DIKTILO_DBUS_SEND=`). Nigdy przez
-//! powłokę (`sh -c`).
-//! tokio nie ma feature'u `process`, więc podprocesy idą przez `std::process`
-//! w `spawn_blocking`.
+//! The text is passed via **stdin** (clipboard, `ydotool type`, `xdotool type`) or
+//! as a single `argv` argument after `--` (`wtype`, `busctl ... sendText` to Konsole — argv is
+//! visible in `/proc/<pid>/cmdline` to other users of the machine, so these two paths assume a
+//! single-user device, like the Steam Deck; disable them with `DIKTILO_DBUS_SEND=`). Never through
+//! the shell (`sh -c`).
+//! tokio does not have the `process` feature, so subprocesses go through `std::process`
+//! in `spawn_blocking`.
 
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -34,46 +34,46 @@ use crate::config::Config;
 use crate::error::{Error, Result};
 use crate::focus::{CommandRunner, MissingAtom};
 
-/// Zmienna nadpisująca (zamiast `PATH`) listę katalogów, w których szukamy narzędzi.
+/// Variable overriding (instead of `PATH`) the list of directories where we look for tools.
 pub const TOOL_PATH_ENV: &str = "DIKTILO_PASTE_TOOL_PATH";
 
-/// Maks. rozmiar jednego argumentu `wtype` (limit jądra to 128 KiB na argument).
+/// Max size of a single `wtype` argument (the kernel limit is 128 KiB per argument).
 const WTYPE_CHUNK_BYTES: usize = 64 * 1024;
 
-/// Jak dostarczyć tekst do aktywnego okna (po zapisaniu go w schowku).
+/// How to deliver the text to the active window (after saving it to the clipboard).
 ///
-/// Domyślnie [`PasteMode::Type`]: działa tak samo w terminalach, edytorach i przeglądarce,
-/// nie zależy od skrótu wklejania danej aplikacji i nie wymaga, by schowek już „dojechał”
-/// do aplikacji. Wada: znaki nowej linii są wpisywane jako Enter (w komunikatorach wyśle
-/// wiadomość) — wtedy wybierz `ctrl_v`.
+/// Default [`PasteMode::Type`]: works the same in terminals, editors and the browser,
+/// does not depend on the given application's paste shortcut and does not require the clipboard to have
+/// "arrived" in the application yet. Downside: newline characters are typed as Enter (in messengers it will send
+/// the message) — then choose `ctrl_v`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PasteMode {
-    /// Symulacja pisania na klawiaturze (`wtype -- tekst`, `xdotool type`, `ydotool type`).
+    /// Simulating keyboard typing (`wtype -- text`, `xdotool type`, `ydotool type`).
     #[default]
     Type,
-    /// Symulacja skrótu wklejania ([`PasteShortcut`]) — tekst bierze się ze schowka.
+    /// Simulating the paste shortcut ([`PasteShortcut`]) — the text is taken from the clipboard.
     CtrlV,
-    /// Tylko schowek, bez symulowania klawiszy.
+    /// Clipboard only, no simulated keys.
     ClipboardOnly,
-    /// Steam Deck w trybie Gaming (TASK-50): brak Waylandowych narzędzi, tekst idzie przez
-    /// `xdotool type` do Xwaylanda gamescope wybranego wg `GAMESCOPE_FOCUSED_APP`
-    /// ([`select_gamescope_display`]). Schowek nadal pierwszy.
+    /// Steam Deck in Gaming mode (TASK-50): no Wayland tools, the text goes through
+    /// `xdotool type` to gamescope's Xwayland chosen by `GAMESCOPE_FOCUSED_APP`
+    /// ([`select_gamescope_display`]). Clipboard still first.
     XdotoolGamescope,
 }
 
-/// Skrót wklejania używany w trybie [`PasteMode::CtrlV`].
+/// Paste shortcut used in [`PasteMode::CtrlV`] mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PasteShortcut {
-    /// Ctrl+V (większość aplikacji).
+    /// Ctrl+V (most applications).
     #[default]
     CtrlV,
-    /// Ctrl+Shift+V (terminale, np. Konsole, gdzie Ctrl+V nie wkleja).
+    /// Ctrl+Shift+V (terminals, e.g. Konsole, where Ctrl+V does not paste).
     CtrlShiftV,
 }
 
-/// Typ sesji graficznej.
+/// Graphical session type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Session {
     Wayland,
@@ -81,7 +81,7 @@ pub enum Session {
     Unknown,
 }
 
-/// Znane narzędzia zewnętrzne.
+/// Known external tools.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Tool {
     WlCopy,
@@ -93,7 +93,7 @@ pub enum Tool {
 }
 
 impl Tool {
-    /// Nazwa pliku wykonywalnego.
+    /// Executable file name.
     pub fn name(self) -> &'static str {
         match self {
             Tool::WlCopy => "wl-copy",
@@ -106,42 +106,42 @@ impl Tool {
     }
 }
 
-/// Który krok wklejania.
+/// Which paste step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PasteStep {
     Clipboard,
     Paste,
 }
 
-/// Porażka jednego kroku (lub jednego narzędzia w kroku).
+/// A failure of one step (or of one tool within a step).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PasteFailure {
     pub step: PasteStep,
-    /// `None` = żadne narzędzie nie było dostępne.
+    /// `None` = no tool was available.
     pub tool: Option<&'static str>,
     pub error: String,
 }
 
-/// Wynik wklejania — co się udało, a co nie (dla powiadomień w TASK-43).
+/// Paste result — what succeeded and what did not (for notifications in TASK-43).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PasteOutcome {
-    /// Tekst trafił do schowka.
+    /// The text reached the clipboard.
     pub clipboard: bool,
-    /// Narzędzie schowka, które zadziałało.
+    /// The clipboard tool that worked.
     pub clipboard_tool: Option<&'static str>,
-    /// Narzędzie, którym wpisano/wklejono tekst (`None` = nie wpisano).
+    /// The tool that typed/pasted the text (`None` = not typed).
     pub pasted_with: Option<&'static str>,
-    /// Wszystkie nieudane próby, w kolejności.
+    /// All failed attempts, in order.
     pub failures: Vec<PasteFailure>,
 }
 
 impl PasteOutcome {
-    /// Tekst jest w schowku, ale nie został wpisany (użytkownik musi wkleić ręcznie).
+    /// The text is in the clipboard but was not typed (the user must paste manually).
     pub fn clipboard_only(&self) -> bool {
         self.clipboard && self.pasted_with.is_none()
     }
 
-    /// Czytelne podsumowanie porażek (puste, gdy ich nie było).
+    /// Readable summary of the failures (empty when there were none).
     pub fn failure_summary(&self) -> String {
         self.failures
             .iter()
@@ -158,16 +158,16 @@ impl PasteOutcome {
 }
 
 // ---------------------------------------------------------------------------
-// Wykrywanie środowiska (czyste funkcje)
+// Environment detection (pure functions)
 // ---------------------------------------------------------------------------
 
 fn env_set(env: &HashMap<String, String>, key: &str) -> bool {
     env.get(key).is_some_and(|v| !v.is_empty())
 }
 
-/// Rozpoznaje sesję z `XDG_SESSION_TYPE`, `WAYLAND_DISPLAY`, `DISPLAY`.
-/// `XDG_SESSION_TYPE` ma pierwszeństwo; potem `WAYLAND_DISPLAY` (bo pod Waylandem
-/// `DISPLAY` też bywa ustawiony przez XWayland), na końcu `DISPLAY`.
+/// Recognizes the session from `XDG_SESSION_TYPE`, `WAYLAND_DISPLAY`, `DISPLAY`.
+/// `XDG_SESSION_TYPE` takes precedence; then `WAYLAND_DISPLAY` (because under Wayland
+/// `DISPLAY` is often set too, by XWayland), and finally `DISPLAY`.
 pub fn detect_session(env: &HashMap<String, String>) -> Session {
     match env.get("XDG_SESSION_TYPE").map(|s| s.to_ascii_lowercase()) {
         Some(t) if t == "wayland" => return Session::Wayland,
@@ -183,7 +183,7 @@ pub fn detect_session(env: &HashMap<String, String>) -> Session {
     }
 }
 
-/// Kolejność narzędzi schowka dla sesji (tylko dostępne).
+/// Order of clipboard tools for the session (available ones only).
 pub fn clipboard_candidates(session: Session, available: &[Tool]) -> Vec<Tool> {
     let order: &[Tool] = match session {
         Session::Wayland => &[Tool::WlCopy],
@@ -197,7 +197,7 @@ pub fn clipboard_candidates(session: Session, available: &[Tool]) -> Vec<Tool> {
         .collect()
 }
 
-/// Kolejność narzędzi wklejania dla sesji (tylko dostępne).
+/// Order of paste tools for the session (available ones only).
 pub fn paste_candidates(session: Session, available: &[Tool]) -> Vec<Tool> {
     let order: &[Tool] = match session {
         Session::Wayland => &[Tool::Wtype, Tool::Ydotool],
@@ -220,7 +220,7 @@ const ALL_TOOLS: [Tool; 6] = [
     Tool::Xdotool,
 ];
 
-/// Szuka pliku wykonywalnego `name` w katalogach `dirs`.
+/// Looks for the executable `name` in the directories `dirs`.
 pub fn find_in_dirs(name: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
     dirs.iter().map(|d| d.join(name)).find(|p| {
@@ -231,10 +231,10 @@ pub fn find_in_dirs(name: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
 }
 
 // ---------------------------------------------------------------------------
-// Wywołania narzędzi
+// Tool invocations
 // ---------------------------------------------------------------------------
 
-/// Jedno uruchomienie podprocesu.
+/// A single subprocess run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Invocation {
     args: Vec<OsString>,
@@ -249,7 +249,7 @@ fn clipboard_invocation(tool: Tool, text: &str) -> Invocation {
     let a = match tool {
         Tool::Xclip => args(&["-selection", "clipboard"]),
         Tool::Xsel => args(&["-ib"]),
-        _ => Vec::new(), // wl-copy czyta stdin
+        _ => Vec::new(), // wl-copy reads stdin
     };
     Invocation {
         args: a,
@@ -257,7 +257,7 @@ fn clipboard_invocation(tool: Tool, text: &str) -> Invocation {
     }
 }
 
-/// Dzieli tekst na kawałki ≤ `max` bajtów na granicach znaków.
+/// Splits the text into chunks ≤ `max` bytes at character boundaries.
 fn chunk_str(text: &str, max: usize) -> Vec<&str> {
     let mut out = Vec::new();
     let mut rest = text;
@@ -285,7 +285,7 @@ fn paste_invocations(
     let shift = shortcut == PasteShortcut::CtrlShiftV;
     match (tool, mode) {
         (_, PasteMode::ClipboardOnly) => Vec::new(),
-        // gamescope: osobna ścieżka (`paste_gamescope`), bo wymaga DISPLAY i sprawdzenia okna.
+        // gamescope: a separate path (`paste_gamescope`), because it needs DISPLAY and a window check.
         (_, PasteMode::XdotoolGamescope) => Vec::new(),
         (Tool::Wtype, PasteMode::Type) => chunk_str(text, WTYPE_CHUNK_BYTES)
             .into_iter()
@@ -316,7 +316,7 @@ fn paste_invocations(
             stdin: Some(text.as_bytes().to_vec()),
         }],
         (Tool::Ydotool, PasteMode::CtrlV) => {
-            // Kody klawiszy linuksowych: ctrl=29, shift=42, v=47.
+            // Linux key codes: ctrl=29, shift=42, v=47.
             let a = if shift {
                 args(&["key", "29:1", "42:1", "47:1", "47:0", "42:0", "29:0"])
             } else {
@@ -342,15 +342,15 @@ fn paste_invocations(
     }
 }
 
-/// Domyślny limit czasu jednego podprocesu wklejania (B6).
+/// Default time limit of a single paste subprocess (B6).
 pub const DEFAULT_TOOL_TIMEOUT: Duration = Duration::from_secs(20);
 
 use crate::spawn_util::spawn_retry;
 
-/// Uruchamia narzędzie, przekazuje stdin, czeka na zakończenie najwyżej `timeout`.
-/// Po przekroczeniu limitu proces jest zabijany, a wynik to błąd zawierający „timeout”.
-/// `quiet` — stdout/stderr do `/dev/null` (narzędzia schowka forkują demona, który
-/// trzyma te deskryptory, więc czekanie na ich EOF zawiesiłoby wywołanie).
+/// Runs the tool, passes stdin, waits for completion for at most `timeout`.
+/// After the limit is exceeded the process is killed, and the result is an error containing "timeout".
+/// `quiet` — stdout/stderr to `/dev/null` (clipboard tools fork a daemon that
+/// holds these descriptors, so waiting for their EOF would hang the call).
 fn run(
     exe: &Path,
     inv: &Invocation,
@@ -360,7 +360,7 @@ fn run(
     run_env(exe, inv, quiet, timeout, &[])
 }
 
-/// [`run`] z dodatkowymi zmiennymi środowiska podprocesu (np. `DISPLAY`).
+/// [`run`] with additional subprocess environment variables (e.g. `DISPLAY`).
 fn run_env(
     exe: &Path,
     inv: &Invocation,
@@ -381,8 +381,8 @@ fn run_env(
     let mut child = spawn_retry(&mut cmd).map_err(|e| format!("uruchomienie: {e}"))?;
     let deadline = Instant::now() + timeout;
 
-    // stdin w osobnym wątku: narzędzie, które nie czyta, nie może zablokować nas
-    // na pełnym potoku (po kill() zapis kończy się BrokenPipe).
+    // stdin in a separate thread: a tool that does not read cannot block us
+    // on a full pipe (after kill() the write ends with BrokenPipe).
     let writer = match (&inv.stdin, child.stdin.take()) {
         (Some(data), Some(mut si)) => {
             let data = data.clone();
@@ -390,7 +390,7 @@ fn run_env(
         }
         _ => None,
     };
-    // stderr też w wątku (żeby pełny potok nie blokował narzędzia).
+    // stderr in a thread too (so a full pipe does not block the tool).
     let (err_tx, err_rx) = std::sync::mpsc::channel::<Vec<u8>>();
     if let Some(mut se) = child.stderr.take() {
         std::thread::spawn(move || {
@@ -418,7 +418,7 @@ fn run_env(
     };
 
     if let Some(w) = writer {
-        // BrokenPipe = narzędzie zamknęło wejście wcześniej; o wyniku decyduje status.
+        // BrokenPipe = the tool closed its input early; the status decides the result.
         if let Ok(Err(e)) = w.join() {
             if e.kind() != std::io::ErrorKind::BrokenPipe && status.success() {
                 return Err(format!("zapis na stdin: {e}"));
@@ -428,7 +428,7 @@ fn run_env(
     if status.success() {
         Ok(())
     } else {
-        // Demon potomny mógłby trzymać stderr — czekamy krótko, nie do EOF.
+        // A child daemon could hold stderr — we wait briefly, not until EOF.
         let raw = err_rx
             .recv_timeout(Duration::from_millis(200))
             .unwrap_or_default();
@@ -443,28 +443,28 @@ fn run_env(
 }
 
 // ---------------------------------------------------------------------------
-// Gamescope (TASK-50): wybór wyświetlacza i klasy okna
+// Gamescope (TASK-50): choosing the display and the window class
 // ---------------------------------------------------------------------------
 
 pub use crate::focus::STEAM_APPID;
-/// Domyślna lista klas okien, w których NIE wpisujemy tekstu (litery to tam skróty);
-/// nadpisywana zmienną `DIKTILO_NO_TYPE` (lista po przecinku), jak w kliencie Pythona.
+/// Default list of window classes in which we do NOT type text (letters are shortcuts there);
+/// overridden by the `DIKTILO_NO_TYPE` variable (comma-separated list), as in the Python client.
 pub const DEFAULT_NO_TYPE: &str = "mpv";
-/// Limit czasu zapytań pomocniczych (`xprop`, `xdotool getwindowfocus`).
+/// Time limit of auxiliary queries (`xprop`, `xdotool getwindowfocus`).
 const PROBE_TIMEOUT: Duration = crate::focus::COMMAND_TIMEOUT;
 
-/// Wybiera Xwaylanda z wyjścia `xprop -root GAMESCOPE_FOCUSED_APP` (czysta funkcja) —
-/// [`crate::focus::display_from_xprop`] z semantyką [`MissingAtom::SteamDisplay`]:
-/// `:0`, gdy fokus ma Steam (AppID 769), gdy zapytanie się nie powiodło (`None`) albo
-/// wartość nie jest liczbą (np. `not found.`); inaczej `:1` (okno gry/aplikacji).
+/// Chooses the Xwayland from the output of `xprop -root GAMESCOPE_FOCUSED_APP` (pure function) —
+/// [`crate::focus::display_from_xprop`] with the semantics of [`MissingAtom::SteamDisplay`]:
+/// `:0` when Steam has focus (AppID 769), when the query failed (`None`) or the
+/// value is not a number (e.g. `not found.`); otherwise `:1` (the game/application window).
 pub fn select_gamescope_display(xprop_output: Option<&str>) -> &'static str {
     crate::focus::display_from_xprop(xprop_output, MissingAtom::SteamDisplay)
         .unwrap_or(crate::focus::STEAM_DISPLAY)
 }
 
-/// Wykonawca [`CommandRunner`] dla `focus.rs`, szukający narzędzi w katalogach `Paster`
-/// (`DIKTILO_PASTE_TOOL_PATH`/`PATH`, testy: fałszywe skrypty) zamiast w `PATH` procesu.
-/// Uruchamia z ponawianiem przy ETXTBSY i limitem [`PROBE_TIMEOUT`].
+/// A [`CommandRunner`] executor for `focus.rs`, looking for tools in the `Paster`'s directories
+/// (`DIKTILO_PASTE_TOOL_PATH`/`PATH`, tests: fake scripts) instead of in the process `PATH`.
+/// Runs with retries on ETXTBSY and the [`PROBE_TIMEOUT`] limit.
 struct ToolDirsRunner<'a> {
     dirs: &'a [PathBuf],
 }
@@ -476,7 +476,7 @@ impl CommandRunner for ToolDirsRunner<'_> {
     }
 }
 
-/// Uruchamia narzędzie i zwraca stdout (None = brak narzędzia, błąd, kod != 0 albo timeout).
+/// Runs the tool and returns stdout (None = no tool, error, exit code != 0 or timeout).
 fn capture(exe: &Path, args: &[&str], display: Option<&str>, timeout: Duration) -> Option<String> {
     let mut cmd = Command::new(exe);
     cmd.args(args)
@@ -515,39 +515,39 @@ fn capture(exe: &Path, args: &[&str], display: Option<&str>, timeout: Duration) 
     Some(String::from_utf8_lossy(&raw).into_owned())
 }
 
-/// Wyświetlacz z fokusem dla `xdotool_gamescope` ([`crate::focus::gamescope_display_with`]:
-/// `xprop` na `:0`; brak `xprop`/atomu = `:0`, jak w Pythonie), narzędzia z `tool_dirs`.
+/// The focused display for `xdotool_gamescope` ([`crate::focus::gamescope_display_with`]:
+/// `xprop` on `:0`; no `xprop`/atom = `:0`, as in Python), tools from `tool_dirs`.
 pub fn gamescope_display(tool_dirs: &[PathBuf]) -> &'static str {
     crate::focus::gamescope_display_with(&ToolDirsRunner { dirs: tool_dirs })
 }
 
-/// Klasa okna z fokusem na danym wyświetlaczu (małe litery; pusta = nieznana) —
-/// [`crate::focus::focused_class_with`], narzędzia z `tool_dirs`.
+/// Class of the focused window on the given display (lowercase; empty = unknown) —
+/// [`crate::focus::focused_class_with`], tools from `tool_dirs`.
 pub fn gamescope_focused_class(tool_dirs: &[PathBuf], display: &str) -> String {
     crate::focus::focused_class_with(&ToolDirsRunner { dirs: tool_dirs }, Some(display))
         .unwrap_or_default()
 }
 
-/// Czy klasa okna jest na liście po przecinku (bez względu na wielkość liter).
+/// Whether the window class is on the comma-separated list (case-insensitive).
 pub fn class_in_list(class: &str, list: &str) -> bool {
     !class.is_empty() && list.split(',').any(|c| c.trim().to_lowercase() == class)
 }
 
-/// Czy klasa okna jest na liście „nie wpisuj” (`no_type` = lista po przecinku).
+/// Whether the window class is on the "do not type" list (`no_type` = comma-separated list).
 pub fn is_no_type_class(class: &str, no_type: &str) -> bool {
     class_in_list(class, no_type)
 }
 
-/// Klasy okien, do których tekst trafia **naraz** przez D-Bus, zamiast być wstukiwany znak po
-/// znaku (8 ms na znak: 500 znaków to 4 s). Nadpisywana zmienną `DIKTILO_DBUS_SEND` (lista po
-/// przecinku; pusta = zawsze `xdotool type`).
+/// Window classes to which the text goes **all at once** via D-Bus, instead of being typed character by
+/// character (8 ms per character: 500 characters is 4 s). Overridden by the `DIKTILO_DBUS_SEND` variable (comma-separated
+/// list; empty = always `xdotool type`).
 pub const DEFAULT_DBUS_SEND: &str = "konsole";
 
-/// Dłuższy tekst nie mieści się bezpiecznie w jednym argumencie `busctl`; takie idzie `xdotool`em.
+/// Longer text does not safely fit in a single `busctl` argument; that goes through `xdotool`.
 const DBUS_SEND_MAX_BYTES: usize = 60 * 1024;
 
-/// Usługa D-Bus i ścieżka bieżącej sesji Konsole z fokusem na `display`
-/// (`org.kde.konsole-<pid>`, `/Sessions/<n>`). Używa tego też nakładka, żeby spytać o profil.
+/// D-Bus service and path of the current Konsole session with focus on `display`
+/// (`org.kde.konsole-<pid>`, `/Sessions/<n>`). The overlay uses this too, to ask about the profile.
 pub(crate) fn konsole_session(runner: &dyn CommandRunner, display: &str) -> std::result::Result<(String, String), String> {
     let pid: u32 = runner
         .run("xdotool", &["getwindowfocus", "getwindowpid"], Some(display))
@@ -560,22 +560,22 @@ pub(crate) fn konsole_session(runner: &dyn CommandRunner, display: &str) -> std:
             &["--user", "--", "call", &service, "/Windows/1", "org.kde.konsole.Window", "currentSession"],
             None,
         )
-        // odpowiedź: `i 1`
+        // reply: `i 1`
         .and_then(|o| o.split_whitespace().nth(1)?.parse().ok())
         .ok_or("Konsole nie podała bieżącej sesji (D-Bus niedostępny albo wyłączony)")?;
     Ok((service, format!("/Sessions/{session}")))
 }
 
-/// Wstawia cały `text` do sesji Konsole z fokusem na `display` (`Session.sendText` po D-Bus).
-/// Konsole domyślnie odmawia („Security sensitive DBus API is disabled”) — trzeba włączyć
-/// `EnableSecuritySensitiveDBusAPI=true` w grupie `[KonsoleWindow]` w `konsolerc` i uruchomić ją
-/// od nowa. `Err` = nic nie wstawiono, wołający wraca do wpisywania znak po znaku.
+/// Inserts the whole `text` into the Konsole session with focus on `display` (`Session.sendText` over D-Bus).
+/// Konsole refuses by default ("Security sensitive DBus API is disabled") — you have to enable
+/// `EnableSecuritySensitiveDBusAPI=true` in the `[KonsoleWindow]` group in `konsolerc` and restart it.
+/// `Err` = nothing was inserted, the caller falls back to typing character by character.
 fn konsole_send_text(runner: &dyn CommandRunner, display: &str, text: &str) -> std::result::Result<(), String> {
     if text.len() > DBUS_SEND_MAX_BYTES {
         return Err("tekst za długi na jeden argument".into());
     }
     let (service, path) = konsole_session(runner, display)?;
-    // `--` po `--user`: tekst zaczynający się od `-` nie może zostać opcją busctl
+    // `--` after `--user`: text starting with `-` must not be taken as a busctl option
     runner
         .run(
             "busctl",
@@ -586,8 +586,8 @@ fn konsole_send_text(runner: &dyn CommandRunner, display: &str, text: &str) -> s
         .ok_or_else(|| "Konsole odmówiła sendText (włącz EnableSecuritySensitiveDBusAPI w konsolerc)".into())
 }
 
-/// Wywołanie `xdotool type` dla gamescope: tekst WYŁĄCZNIE przez stdin (`--file -`),
-/// więc nie jest ani interpretowany jako opcja, ani przez powłokę, ani nie ma limitu argv.
+/// The `xdotool type` call for gamescope: the text ONLY via stdin (`--file -`),
+/// so it is neither interpreted as an option, nor by the shell, nor subject to an argv limit.
 fn gamescope_type_invocation(text: &str) -> Invocation {
     Invocation {
         args: args(&["type", "--delay", "8", "--file", "-"]),
@@ -599,21 +599,21 @@ fn gamescope_type_invocation(text: &str) -> Invocation {
 // Paster
 // ---------------------------------------------------------------------------
 
-/// Wkleja tekst do aktywnego okna (schowek najpierw, potem wpisanie/wklejenie).
+/// Pastes the text into the active window (clipboard first, then typing/pasting).
 #[derive(Debug, Clone)]
 pub struct Paster {
     mode: PasteMode,
     shortcut: PasteShortcut,
     env: HashMap<String, String>,
-    /// Katalogi przeszukiwane w poszukiwaniu narzędzi.
+    /// Directories searched for tools.
     tool_dirs: Vec<PathBuf>,
-    /// Limit czasu jednego podprocesu (B6).
+    /// Time limit of a single subprocess (B6).
     timeout: Duration,
 }
 
 impl Paster {
-    /// Z configu i prawdziwego środowiska procesu. `DIKTILO_PASTE_TOOL_PATH` (jeśli
-    /// ustawione) zastępuje `PATH` przy wyszukiwaniu narzędzi.
+    /// From the config and the real process environment. `DIKTILO_PASTE_TOOL_PATH` (if
+    /// set) replaces `PATH` when looking for tools.
     pub fn from_config(config: &Config) -> Self {
         let env: HashMap<String, String> = std::env::vars().collect();
         let raw = env
@@ -632,7 +632,7 @@ impl Paster {
         }
     }
 
-    /// Z jawnym środowiskiem i katalogami narzędzi (testy, bez dotykania procesu).
+    /// With an explicit environment and tool directories (tests, without touching the process).
     pub fn new(
         mode: PasteMode,
         shortcut: PasteShortcut,
@@ -648,7 +648,7 @@ impl Paster {
         }
     }
 
-    /// Zmienia limit czasu pojedynczego podprocesu (domyślnie 20 s).
+    /// Changes the time limit of a single subprocess (default 20 s).
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
         self
@@ -665,8 +665,8 @@ impl Paster {
             .collect()
     }
 
-    /// Schowek → wpisanie/wklejenie. `Err` tylko wtedy, gdy nic się nie udało
-    /// (ani schowek, ani wklejenie); w przeciwnym razie szczegóły są w [`PasteOutcome`].
+    /// Clipboard → typing/pasting. `Err` only when nothing succeeded
+    /// (neither clipboard nor paste); otherwise the details are in [`PasteOutcome`].
     pub async fn paste(&self, text: &str) -> Result<PasteOutcome> {
         let paster = self.clone();
         let text = text.to_owned();
@@ -675,7 +675,7 @@ impl Paster {
             .map_err(|e| Error::Io(std::io::Error::other(format!("paste: {e}"))))?
     }
 
-    /// Wpisywanie w trybie gamescope: sprawdza klasę okna, potem `xdotool type` z `DISPLAY`.
+    /// Typing in gamescope mode: checks the window class, then `xdotool type` with `DISPLAY`.
     fn paste_gamescope(
         &self,
         tools: &[(Tool, PathBuf)],
@@ -735,14 +735,14 @@ impl Paster {
         let session = self.session();
         let mut out = PasteOutcome::default();
         let gamescope = self.mode == PasteMode::XdotoolGamescope;
-        // Gamescope: wyświetlacz wybieramy raz, przed schowkiem (samo zapytanie `xprop`
-        // niczego nie zmienia); xclip/xsel dostają go jako DISPLAY.
+        // Gamescope: we choose the display once, before the clipboard (the `xprop` query itself
+        // changes nothing); xclip/xsel get it as DISPLAY.
         let gs_display: Option<&'static str> =
             gamescope.then(|| gamescope_display(&self.tool_dirs));
 
-        // 1. Schowek — zawsze pierwszy.
+        // 1. Clipboard — always first.
         let cands = if gamescope {
-            // Na Decku w trybie Gaming nie ma sesji Wayland użytkownika: najpierw X11.
+            // On the Deck in Gaming mode there is no user Wayland session: X11 first.
             [Tool::Xclip, Tool::Xsel, Tool::WlCopy]
                 .into_iter()
                 .filter(|t| names.contains(t))
@@ -783,12 +783,12 @@ impl Paster {
             }
         }
 
-        // 2a. Gamescope: osobna ścieżka (xdotool na wybranym wyświetlaczu).
+        // 2a. Gamescope: a separate path (xdotool on the chosen display).
         if let Some(display) = gs_display {
             self.paste_gamescope(&tools, display, text, &mut out);
         }
 
-        // 2. Wpisanie / wklejenie (pomijane w ClipboardOnly i w gamescope).
+        // 2. Typing / pasting (skipped in ClipboardOnly and in gamescope).
         if self.mode != PasteMode::ClipboardOnly && !gamescope {
             let cands = paste_candidates(session, &names);
             if cands.is_empty() {
@@ -841,7 +841,7 @@ mod tests {
             .collect()
     }
 
-    /// Podstawiony wykonawca: odpowiada wg programu, zapamiętuje wywołania `busctl`.
+    /// A stubbed executor: responds according to the program, records `busctl` calls.
     struct FakeRunner {
         pid: Option<&'static str>,
         session: Option<&'static str>,
@@ -873,7 +873,7 @@ mod tests {
         let send = calls.last().unwrap();
         assert_eq!(send[0], "busctl");
         assert!(send.contains(&"org.kde.konsole-3551".to_string()) && send.contains(&"/Sessions/2".to_string()));
-        // tekst jest ostatnim argumentem i stoi za `--`, więc początkowy myślnik niczego nie psuje
+        // the text is the last argument and sits after `--`, so a leading hyphen breaks nothing
         assert_eq!(send.last().unwrap(), "-pierwsze zdanie.\ndrugie");
         assert!(send.iter().position(|a| a == "--") < send.iter().position(|a| a == "sendText"));
     }
@@ -881,9 +881,9 @@ mod tests {
     #[test]
     fn konsole_send_fails_cleanly_so_the_caller_can_type_instead() {
         for r in [
-            fake(None, Some("i 1"), true),              // nie wiadomo, które to okno
-            fake(Some("3551"), None, true),             // D-Bus Konsole niedostępny
-            fake(Some("3551"), Some("i 1"), false),     // „Security sensitive DBus API is disabled”
+            fake(None, Some("i 1"), true),              // unknown which window it is
+            fake(Some("3551"), None, true),             // Konsole D-Bus unavailable
+            fake(Some("3551"), Some("i 1"), false),     // "Security sensitive DBus API is disabled"
             fake(Some("3551"), Some("brak liczby"), true),
         ] {
             assert!(konsole_send_text(&r, ":1", "tekst").is_err());
@@ -911,13 +911,13 @@ mod tests {
             detect_session(&env(&[("XDG_SESSION_TYPE", "X11")])),
             Session::X11
         );
-        // XWayland: oba ustawione, wygrywa Wayland
+        // XWayland: both set, Wayland wins
         assert_eq!(
             detect_session(&env(&[("WAYLAND_DISPLAY", "wayland-0"), ("DISPLAY", ":0")])),
             Session::Wayland
         );
         assert_eq!(detect_session(&env(&[("DISPLAY", ":0")])), Session::X11);
-        // XDG „tty” nie przesądza — decydują zmienne display
+        // XDG "tty" does not decide — the display variables do
         assert_eq!(
             detect_session(&env(&[("XDG_SESSION_TYPE", "tty"), ("DISPLAY", ":1")])),
             Session::X11
@@ -1000,12 +1000,12 @@ mod tests {
             select_gamescope_display(Some("GAMESCOPE_FOCUSED_APP(CARDINAL) = 769\n")),
             ":0"
         );
-        // inna aplikacja => :1
+        // another application => :1
         assert_eq!(
             select_gamescope_display(Some("GAMESCOPE_FOCUSED_APP(CARDINAL) = 1245620\n")),
             ":1"
         );
-        // atom nieustawiony / brak odpowiedzi / śmieci => :0
+        // atom unset / no reply / garbage => :0
         assert_eq!(
             select_gamescope_display(Some("GAMESCOPE_FOCUSED_APP:  not found.\n")),
             ":0"

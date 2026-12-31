@@ -1,45 +1,54 @@
-// Okno diktilo (TASK-55): cienka powłoka Tauri v2 nad `diktilo-tauri-glue`.
+// diktilo window (TASK-55): a thin Tauri v2 shell over `diktilo-tauri-glue`.
 //
-// - każde `invoke` z WebView → `GuiCore::dispatch` (nazwy z `COMMANDS`; ACL z build.rs),
-// - zdarzenia rdzenia → `events::pump` → `emit(nazwa, payload)` do obu okien + pokaż/schowaj
-//   panel nagrywania (`recorder`) wg stanu,
-// - demon push-to-talk (`daemon::run_backend` → `run_daemon_locked`) w runtime Tauri, razem z przyciskami
-//   okna — albo, w trybie tylko-interfejs (`DIKTILO_INTERFACE_ONLY=1`) lub przy zajętej blokadzie demona,
-//   okno jako interfejs usługi `diktilo.service` (TASK-65.1: stan, „Uruchom usługę” przez D-Bus systemd,
-//   nagrywanie przez `ctl` mostu, restart po zmianie ustawień — TASK-65.4),
-// - tray (StatusNotifierItem) z menu Start/Stop, Otwórz, Wyjdź — tylko gdy jest biblioteka
-//   appindicator i nie jesteśmy pod gamescope; bez traya zamknięcie okna kończy aplikację,
-// - jedna instancja (`single_instance`): drugie uruchomienie pokazuje okno i kończy się,
-// - tryb Deck (TASK-65.5, `window::ui_mode`): pod gamescope albo z `DIKTILO_UI=deck` okno main
-//   jest pełnoekranowe i bez dekoracji, UI dostaje `window.__DIKTILO_UI__ = "deck"` (skrypt
-//   startowy przed skryptami strony), a panelu `recorder` nie pokazujemy (nakładka jest w usłudze),
-// - aplikacja Tikety (TASK-86, PC-013; `--tikety` albo `DIKTILO_TIKETY=1`, skrót Steam „Tikety”): ta sama binarka jako
-//   osobny proces — własna blokada jednej instancji, zawsze tylko-interfejs (bez demona), bez traya i bez obserwatora
-//   fidbeku, strona `tikety.html`. Wyjście: prośba UI (B), strażnik pulsu UI / bezczynności i przytrzymanie B czytane
-//   z pada w Rust (`tikety::spawn_b_hold_watch`) — działa nawet wtedy, gdy WebView stoi.
-// - fidbek z oknem jako popup (TASK-90): na Decku okno i tak jest pełnoekranowe (gamescope), a karta formularza leży
-//   na przyciemnionym zrzucie aplikacji; na pulpicie okno main na czas formularza zmniejsza się do `FIDBEK_POPUP_SIZE`,
-//   staje na środku i na wierzchu, potem wraca do poprzedniego rozmiaru. Wyjście z formularza zawsze: B/Escape w UI,
-//   przytrzymanie B czytane z pada w Rust (`tikety::spawn_b_hold_watch_repeat`) i `Watch` (zniknięcie uwagi).
+// - every `invoke` from the WebView → `GuiCore::dispatch` (names from `COMMANDS`; ACL from build.rs),
+// - core events → `events::pump` → `emit(name, payload)` to both windows + show/hide the
+//   recording panel (`recorder`) according to state,
+// - the push-to-talk daemon (`daemon::run_backend` → `run_daemon_locked`) in the Tauri runtime, together with the window
+//   buttons — or, in interface-only mode (`DIKTILO_INTERFACE_ONLY=1`) or when the daemon lock is taken,
+//   the window as an interface to the `diktilo.service` service (TASK-65.1: state, "Uruchom usługę" (start the service) via systemd D-Bus,
+//   recording through the bridge `ctl`, restart after a settings change — TASK-65.4),
+// - tray (StatusNotifierItem) with a Start/Stop, Open, Quit menu — only when the appindicator
+//   library is present and we are not under gamescope; without the tray, closing the window quits the app,
+// - a single instance (`single_instance`): a second launch shows the window and exits,
+// - Deck mode (TASK-65.5, `window::ui_mode`): under gamescope or with `DIKTILO_UI=deck` the main window
+//   is fullscreen and undecorated, the UI gets `window.__DIKTILO_UI__ = "deck"` (a startup
+//   script before the page scripts), and we do not show the `recorder` panel (the overlay is in the service),
+// - the Tikety app (TASK-86, PC-013; `--tikety` or `DIKTILO_TIKETY=1`, the Steam shortcut "Tikety"): the same binary as a
+//   separate process — its own single-instance lock, always interface-only (no daemon), no tray and no feedback
+//   observer, page `tikety.html`. Exit: a UI request (B), the UI heartbeat / idleness guard and a B hold read
+//   from the gamepad in Rust (`tikety::spawn_b_hold_watch`) — works even when the WebView is stuck.
+// - the tiketilo window (TASK-13, PC-7; `--tiketilo`, `DIKTILO_TIKETILO=1` or a start without flags with a fresh handoff, when
+//   `tiketilo_okno = true`): like Tikety (own lock, interface-only, no tray and no feedback), but instead of `tikety.html` the window
+//   loads the tiketilo service page over the tailnet (address from the config), injects into it the window class/title and the text from the handoff file,
+//   dictates with a View tap (Rust reads the gamepad, the result goes to the page via `dopiszTekst`) and exits on a B hold.
+//   The remote page has IPC only to `tiketilo_wyjdz` (capability `tiketilo-remote`), and navigation is restricted to
+//   the app's pages and the address from the config (`tiketilo::navigation`). No service = the local `tiketilo.html` page with retries.
+// - feedback with a window as a popup (TASK-90): on the Deck the window is fullscreen anyway (gamescope), and the form card sits
+//   on a dimmed screenshot of the app; on the desktop the main window shrinks to `FIDBEK_POPUP_SIZE` for the duration of the form,
+//   centres itself and goes on top, then returns to its previous size. Leaving the form always: B/Escape in the UI,
+//   a B hold read from the gamepad in Rust (`tikety::spawn_b_hold_watch_repeat`) and `Watch` (the note disappearing).
 
 use std::ffi::CString;
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use diktilo_core::api::Core;
+use diktilo_core::api::{Core, RecordingState};
+use diktilo_core::tiketilo as tk_core;
 use diktilo_tauri_glue::daemon::BackendOptions;
 use diktilo_tauri_glue::events::{pump, recorder_visible};
 use diktilo_tauri_glue::fidbek_window::{self, Action as FidbekAction, Watch as FidbekWatch};
 use diktilo_tauri_glue::service::{interface_only_from_env, SystemdUser};
 use diktilo_tauri_glue::single_instance::{self, Instance};
 use diktilo_tauri_glue::tikety;
+use diktilo_tauri_glue::tiketilo::{self, Nav};
 use diktilo_tauri_glue::window::{
     is_gamescope, recorder_position, ui_mode_from_env, UiMode, MAIN_LABEL, RECORDER_BOTTOM_MARGIN,
     RECORDER_LABEL, RECORDER_SIZE,
 };
-use diktilo_tauri_glue::{daemon, GuiCore, GuiEvent, COMMANDS};
+use diktilo_tauri_glue::{daemon, GuiCore, GuiEvent, COMMANDS, REMOTE_COMMANDS};
 use tauri::async_runtime::JoinHandle;
 use tauri::ipc::{Invoke, InvokeBody, InvokeError};
 use tauri::menu::{Menu, MenuItem};
@@ -47,45 +56,67 @@ use tauri::tray::TrayIconBuilder;
 use tauri::{AppHandle, Emitter, Manager, RunEvent, Runtime, WebviewWindow, WindowEvent};
 use tracing::{error, info, warn};
 
-/// Ile czekać na dokończenie kolejki demona przy wyjściu (demon sam ma 30 s grace).
+/// How long to wait for the daemon queue to finish on exit (the daemon itself has a 30 s grace).
 const QUIT_GRACE: Duration = Duration::from_secs(35);
 
-/// Jak często okno zagląda do pliku oczekującego fidbeku (plik ma kilkaset bajtów).
+/// How often the window peeks at the pending-feedback file (the file is a few hundred bytes).
 const FIDBEK_POLL: Duration = Duration::from_millis(300);
 
-/// Po prośbie o wyjście z aplikacji Tikety proces kończy się najpóźniej po tym czasie, nawet gdy pętla zdarzeń
-/// Tauri/WebKit stoi (B ma ZAWSZE wychodzić).
+/// After a request to exit the Tikety app the process ends after this time at the latest, even when the Tauri/WebKit
+/// event loop is stuck (B must ALWAYS exit).
 const TIKETY_EXIT_DEADLINE: Duration = Duration::from_secs(3);
 
-/// Rozmiar okna popupu fidbeku na pulpicie (px logiczne). Na Decku okno zostaje pełnoekranowe.
+/// Size of the feedback popup window on the desktop (logical px). On the Deck the window stays fullscreen.
 const FIDBEK_POPUP_SIZE: (f64, f64) = (900.0, 640.0);
 
-/// Formularz fidbeku jest pokazany (ustawia obserwator, czyta wątek przytrzymania B z pada).
+/// The feedback form is shown (set by the observer, read by the B-hold thread from the gamepad).
 static FIDBEK_FORM_SHOWN: AtomicBool = AtomicBool::new(false);
 
-/// Rozmiar i pozycja okna main sprzed popupu fidbeku (pulpit) — przywracane po formularzu.
+/// Size and position of the main window from before the feedback popup (desktop) — restored after the form.
 type Restore = (tauri::PhysicalSize<u32>, tauri::PhysicalPosition<i32>, bool);
 static FIDBEK_RESTORE: Mutex<Option<Restore>> = Mutex::new(None);
 
-/// Strona okna głównego załadowana (`on_page_load`): przełączenie na formularz fidbeku przed tym
-/// momentem trafiłoby w pustą stronę.
+/// The main window page has loaded (`on_page_load`): switching to the feedback form before this
+/// moment would land on an empty page.
 static MAIN_LOADED: AtomicBool = AtomicBool::new(false);
 
-/// Stan powłoki (zarządzany przez Tauri).
+/// Tiketilo window settings: the page address and the state directory with the handoff file. Set once before Tauri starts,
+/// because callbacks (`on_page_load`) may run ahead of `setup` and have no access to managed state.
+struct TiketiloCfg {
+    url: String,
+    dir: Option<PathBuf>,
+}
+static TIKETILO: OnceLock<TiketiloCfg> = OnceLock::new();
+
+/// The remote tiketilo page has finished loading (`Finished` on the address from the config): only then does dictation work
+/// and does the window accept further handoffs.
+static TIKETILO_REMOTE_LOADED: AtomicBool = AtomicBool::new(false);
+
+/// The recording was commissioned by this window (View tap): only its live text and result go to the page — an old result
+/// from `stato.json`, which the service may replay on connection, will not enter the field.
+static TIKETILO_MY_REC: AtomicBool = AtomicBool::new(false);
+
+fn now_secs() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
+}
+
+/// Shell state (managed by Tauri).
 struct Shell {
     gui: Arc<GuiCore>,
     shutdown: Arc<tokio::sync::Notify>,
     daemon: Mutex<Option<JoinHandle<()>>>,
     tray: AtomicBool,
     quitting: AtomicBool,
-    /// Tryb układu okna (TASK-65.5); w trybie Deck panel nagrywania się nie pokazuje.
+    /// Window layout mode (TASK-65.5); in Deck mode the recording panel is not shown.
     ui: UiMode,
-    /// Proces jest aplikacją Tikety (TASK-86): bez panelu nagrywania, traya i fidbeku.
+    /// The process is the Tikety app (TASK-86): no recording panel, tray or feedback.
     tikety: bool,
+    /// The process is the tiketilo window (TASK-13): like Tikety, but with the remote tiketilo service page.
+    tiketilo: bool,
 }
 
-/// Biblioteki, które `tray-icon` (libappindicator-sys) ładuje przez dlopen. Bez nich
-/// budowa traya panikuje — sprawdzamy wcześniej i działamy bez traya.
+/// Libraries that `tray-icon` (libappindicator-sys) loads via dlopen. Without them
+/// building the tray panics — we check beforehand and run without a tray.
 const APPINDICATOR_LIBS: &[&str] = &["libayatana-appindicator3.so.1", "libappindicator3.so.1"];
 
 fn appindicator_available() -> bool {
@@ -93,7 +124,7 @@ fn appindicator_available() -> bool {
         let Ok(c) = CString::new(*name) else {
             return false;
         };
-        // SAFETY: dlopen/dlclose z poprawnym C-stringiem; uchwyt zamykany od razu.
+        // SAFETY: dlopen/dlclose with a valid C string; the handle is closed right away.
         unsafe {
             let h = libc::dlopen(c.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL);
             if h.is_null() {
@@ -106,8 +137,8 @@ fn appindicator_available() -> bool {
     })
 }
 
-/// Tray ma sens tylko z hostem StatusNotifierItem (Plasma w trybie Desktop). Pod gamescope
-/// (Gaming Mode) nie ma gdzie go pokazać — zamknięcie okna musi wtedy kończyć aplikację.
+/// The tray makes sense only with a StatusNotifierItem host (Plasma in Desktop mode). Under gamescope
+/// (Gaming Mode) there is nowhere to show it — closing the window must then quit the app.
 fn tray_wanted() -> bool {
     if std::env::var_os("DIKTILO_NO_TRAY").is_some() {
         return false;
@@ -118,10 +149,21 @@ fn tray_wanted() -> bool {
 fn handle_invoke<R: Runtime>(gui: &Arc<GuiCore>, invoke: Invoke<R>) -> bool {
     let cmd = invoke.message.command().to_string();
     if !COMMANDS.contains(&cmd.as_str()) {
-        return false; // „command not found” (ACL i tak odrzuca nieznane)
+        return false; // "command not found" (the ACL rejects unknown ones anyway)
     }
-    // argumentów nie logujemy (config niesie klucze API)
+    // we do not log arguments (the config carries API keys)
     tracing::debug!(cmd = %cmd, "komenda okna");
+    // exit for the remote page: outside the ACL (the capability knows only the default host) we check that the call came from the address
+    // from the config, and that it is the tiketilo window at all
+    if REMOTE_COMMANDS.contains(&cmd.as_str()) {
+        let caller = invoke.message.webview_ref().url().map(|u| u.to_string()).unwrap_or_default();
+        let allowed = TIKETILO.get().is_some_and(|t| tiketilo::remote_caller_allowed(&caller, &t.url));
+        if !allowed {
+            warn!(cmd = %cmd, "komenda zdalna odrzucona: wywołanie spoza adresu tiketilo");
+            invoke.resolver.reject("komenda dostępna tylko dla strony tiketilo");
+            return true;
+        }
+    }
     let args = match invoke.message.payload() {
         InvokeBody::Json(v) => v.clone(),
         InvokeBody::Raw(_) => serde_json::Value::Null,
@@ -141,13 +183,13 @@ fn show_main<R: Runtime>(app: &AppHandle<R>) {
     }
 }
 
-/// Fidbek z oknem: przełącza okno główne na formularz (`fidbek.html`) i daje mu fokus. Okno główne
-/// jest to samo, które Steam już ustawił na wierzchu (skrót „Diktilo”), więc fokus pod gamescope
-/// nie zależy od nowego okna.
+/// Feedback with a window: switches the main window to the form (`fidbek.html`) and gives it focus. The main window
+/// is the same one Steam has already put on top (the "Diktilo" shortcut), so focus under gamescope
+/// does not depend on a new window.
 ///
-/// Popup (TASK-90): na pulpicie (`popup = true`) okno na czas formularza zmniejsza się, staje na środku ekranu
-/// i na wierzchu; na Decku zostaje pełnoekranowe (gamescope i tak pokazuje aplikację z fokusem na całym ekranie),
-/// a wrażenie popupu daje karta na przyciemnionym zrzucie (`ui/css/fidbek.css`).
+/// Popup (TASK-90): on the desktop (`popup = true`) the window shrinks for the duration of the form, centres on the screen
+/// and goes on top; on the Deck it stays fullscreen (gamescope shows the focused app across the whole screen anyway),
+/// and the popup impression is given by a card on a dimmed screenshot (`ui/css/fidbek.css`).
 fn show_fidbek_form<R: Runtime>(app: &AppHandle<R>, popup: bool) {
     if let Some(w) = app.get_webview_window(MAIN_LABEL) {
         let _ = w.eval("window.location.replace('fidbek.html')");
@@ -168,8 +210,8 @@ fn show_fidbek_form<R: Runtime>(app: &AppHandle<R>, popup: bool) {
     }
 }
 
-/// Po formularzu wracamy do zwykłego widoku okna (na pulpicie także do rozmiaru i pozycji sprzed popupu;
-/// okno, które było schowane w trayu, chowa się z powrotem).
+/// After the form we return to the normal window view (on the desktop also to the size and position from before the popup;
+/// a window that was hidden in the tray hides again).
 fn leave_fidbek_form<R: Runtime>(app: &AppHandle<R>) {
     if let Some(w) = app.get_webview_window(MAIN_LABEL) {
         let _ = w.eval("window.location.replace('index.html')");
@@ -181,6 +223,129 @@ fn leave_fidbek_form<R: Runtime>(app: &AppHandle<R>) {
                 let _ = w.hide();
             }
         }
+    }
+}
+
+/// Runs a script in the main window (an error = the window is already closed, nothing to do).
+fn eval_main<R: Runtime>(app: &AppHandle<R>, js: &str) {
+    if let Some(w) = app.get_webview_window(MAIN_LABEL) {
+        let _ = w.eval(js);
+    }
+}
+
+/// The tiketilo window: dictation with a View tap. Recording in progress → stop; transcribing → nothing; otherwise start (`start plik`,
+/// because `ui = Deck`: nothing is pasted, the result comes back as a `result` event). The same path as Tikety, only triggered from the gamepad in Rust,
+/// because the remote page has no IPC beyond exit.
+async fn tiketilo_toggle_dictation(gui: Arc<GuiCore>) {
+    let cmd = match gui.state() {
+        RecordingState::Recording => "stop_recording",
+        RecordingState::Processing => return,
+        _ => {
+            TIKETILO_MY_REC.store(true, Ordering::SeqCst);
+            "start_recording"
+        }
+    };
+    if let Err(e) = gui.dispatch(cmd, serde_json::Value::Null).await {
+        warn!(cmd, "tiketilo: dyktowanie: {e}");
+        if cmd == "start_recording" {
+            TIKETILO_MY_REC.store(false, Ordering::SeqCst);
+        }
+    }
+}
+
+/// Core events → the tiketilo page: live text as a preview (`dopiszTekst(text, true)`), the result as the final text.
+/// Only for a recording commissioned by this window ([`TIKETILO_MY_REC`]). The dictation content does not go to the log.
+fn tiketilo_forward<R: Runtime>(app: &AppHandle<R>, ev: &GuiEvent) {
+    if !TIKETILO_MY_REC.load(Ordering::SeqCst) || !TIKETILO_REMOTE_LOADED.load(Ordering::SeqCst) {
+        return;
+    }
+    let text = |key: &str| ev.payload.get(key).and_then(|v| v.as_str()).unwrap_or("").to_owned();
+    let js = match ev.name {
+        "live_text" => tiketilo::dictation_script(&text("text"), true),
+        "result" => {
+            TIKETILO_MY_REC.store(false, Ordering::SeqCst);
+            tiketilo::dictation_script(&text("final"), false)
+        }
+        "error" => {
+            // transcription error: remove the preview of the utterance in progress
+            TIKETILO_MY_REC.store(false, Ordering::SeqCst);
+            tiketilo::dictation_script("", false)
+        }
+        _ => return,
+    };
+    eval_main(app, &js);
+}
+
+/// Remote page loaded: hands it the window class and title and the dictated text from the handoff file (the file disappears).
+fn tiketilo_deliver_handoff<R: Runtime>(w: &tauri::Webview<R>, cfg: &TiketiloCfg) {
+    let Some(dir) = cfg.dir.as_deref() else { return };
+    if let Some(h) = tk_core::take_handoff(dir, now_secs()) {
+        info!(?h, "tiketilo: przekazuję stronie okno z fokusem i tekst");
+        if let Err(e) = w.eval(tiketilo::handoff_script(&h)) {
+            warn!("tiketilo: nie udało się przekazać danych stronie: {e}");
+        }
+    }
+}
+
+/// Connecting to the tiketilo page and retrying. First a service probe (the local `tiketilo.html` page shows "Łączę…" (Connecting…) or an
+/// error with the attempt number), then navigation to the remote page and waiting for it to load; when it does not load, we return
+/// to the local page and keep trying (instead of a blank screen). After loading the window watches for new handoffs:
+/// another note from a different app, while this window hangs in the background, reloads the page.
+async fn tiketilo_connect<R: Runtime>(app: AppHandle<R>, url: String, dir: Option<PathBuf>) {
+    let host = tiketilo::host_of(&url);
+    let Ok(remote) = url.parse::<tauri::Url>() else {
+        error!("tiketilo: zły adres strony w configu");
+        eval_main(&app, &tiketilo::status_script("blad", 1, "zły adres strony tiketilo w configu", &host));
+        return;
+    };
+    let local = app
+        .get_webview_window(MAIN_LABEL)
+        .and_then(|w| w.url().ok())
+        .and_then(|u| u.join(tiketilo::PAGE).ok())
+        .or_else(|| "tauri://localhost/tiketilo.html".parse().ok());
+    let navigate = |to: Option<&tauri::Url>| {
+        if let (Some(w), Some(to)) = (app.get_webview_window(MAIN_LABEL), to) {
+            if let Err(e) = w.navigate(to.clone()) {
+                warn!("tiketilo: nawigacja: {e}");
+            }
+        }
+    };
+    let mut attempt = 0u32;
+    loop {
+        if TIKETILO_REMOTE_LOADED.load(Ordering::SeqCst) {
+            tokio::time::sleep(tiketilo::HANDOFF_POLL).await;
+            let pending = dir.as_deref().is_some_and(|d| tk_core::handoff_pending(d, now_secs()));
+            if !pending {
+                continue;
+            }
+            info!("tiketilo: nowe przekazanie — ładuję stronę od nowa");
+            attempt = 0;
+        }
+        attempt += 1;
+        eval_main(&app, &tiketilo::status_script("laczenie", attempt, "", &host));
+        match tk_core::probe(&url).await {
+            Ok(()) => {
+                TIKETILO_REMOTE_LOADED.store(false, Ordering::SeqCst);
+                navigate(Some(&remote));
+                let deadline = Instant::now() + tiketilo::REMOTE_LOAD_TIMEOUT;
+                while Instant::now() < deadline && !TIKETILO_REMOTE_LOADED.load(Ordering::SeqCst) {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                if TIKETILO_REMOTE_LOADED.load(Ordering::SeqCst) {
+                    info!(proba = attempt, "tiketilo: strona załadowana");
+                    continue;
+                }
+                warn!("tiketilo: strona nie załadowała się w {:?} — wracam na ekran błędu", tiketilo::REMOTE_LOAD_TIMEOUT);
+                navigate(local.as_ref());
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                eval_main(&app, &tiketilo::status_script("blad", attempt, "strona tiketilo nie załadowała się", &host));
+            }
+            Err(why) => {
+                info!(proba = attempt, "tiketilo: usługa nie odpowiada: {why}");
+                eval_main(&app, &tiketilo::status_script("blad", attempt, &why, &host));
+            }
+        }
+        tokio::time::sleep(tiketilo::RETRY_EVERY).await;
     }
 }
 
@@ -198,7 +363,7 @@ fn place_recorder<R: Runtime>(w: &WebviewWindow<R>) {
             RECORDER_SIZE,
             RECORDER_BOTTOM_MARGIN,
         );
-        // Wayland może zignorować pozycję (kompozytor decyduje) — panel jest wtedy zwykłym oknem.
+        // Wayland may ignore the position (the compositor decides) — the panel is then an ordinary window.
         let _ = w.set_position(tauri::PhysicalPosition::new(x, y));
     }
 }
@@ -207,10 +372,13 @@ fn on_gui_event<R: Runtime>(app: &AppHandle<R>, ev: GuiEvent) {
     if let Err(e) = app.emit(ev.name, &ev.payload) {
         warn!("emit {}: {e}", ev.name);
     }
-    let Some(state) = ev.state() else { return };
     let shell = app.state::<Arc<Shell>>();
-    if shell.ui == UiMode::Deck || shell.tikety {
-        return; // Deck / Tikety: nakładkę nagrywania pokazuje usługa systemd — nie dublujemy jej
+    if shell.tiketilo {
+        tiketilo_forward(app, &ev); // live text and the result of our dictation go to the tiketilo page (events other than `state`)
+    }
+    let Some(state) = ev.state() else { return };
+    if shell.ui == UiMode::Deck || shell.tikety || shell.tiketilo {
+        return; // Deck / Tikety / tiketilo: the recording overlay is shown by the systemd service — we do not duplicate it
     }
     let Some(w) = app.get_webview_window(RECORDER_LABEL) else {
         return;
@@ -225,15 +393,15 @@ fn on_gui_event<R: Runtime>(app: &AppHandle<R>, ev: GuiEvent) {
     }
 }
 
-/// Wyjście: zatrzymaj demona (dokończy kolejkę), potem zakończ aplikację.
+/// Exit: stop the daemon (it finishes the queue), then quit the app.
 fn quit<R: Runtime>(app: &AppHandle<R>) {
     let shell = app.state::<Arc<Shell>>().inner().clone();
     if shell.quitting.swap(true, Ordering::SeqCst) {
         return;
     }
     info!("okno: wyjście");
-    if shell.tikety {
-        // B ma zawsze wychodzić: gdyby `app.exit` utknął (WebKit, demon), proces kończy się sam
+    if shell.tikety || shell.tiketilo {
+        // B must always exit: should `app.exit` get stuck (WebKit, daemon), the process ends on its own
         std::thread::spawn(|| {
             std::thread::sleep(TIKETY_EXIT_DEADLINE);
             warn!("tikety: wyjście nie zakończyło się w {TIKETY_EXIT_DEADLINE:?} — kończę proces");
@@ -298,17 +466,37 @@ fn main() -> ExitCode {
         )
         .init();
 
-    // Pod gamescope (Gaming Mode na Decku) WebKitGTK z rendererem DMABUF pokazuje czarne
-    // okno — ustawiamy tylko, jeśli użytkownik nie zdecydował inaczej.
+    // Under gamescope (Gaming Mode on the Deck) WebKitGTK with the DMABUF renderer shows a black
+    // window — we set this only if the user has not decided otherwise.
     if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
         std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
     }
 
-    let tikety_mode = tikety::mode_from(std::env::args().skip(1), |k| std::env::var(k).ok());
-    let instance_dir = single_instance::default_dir().map(|d| if tikety_mode { d.join(tikety::INSTANCE_DIR) } else { d });
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let tikety_mode = tikety::mode_from(args.iter().cloned(), |k| std::env::var(k).ok());
+    // the tiketilo window (TASK-13): flag/env or — with `tiketilo_okno = true` — a start without flags with a fresh handoff from the daemon
+    // (the Steam shortcut "Diktilo" opened via `fidbek_okno_cmd` carries no arguments). Tikety takes precedence.
+    let boot_cfg = diktilo_core::config::Config::load().unwrap_or_default();
+    let state_dir = diktilo_core::paths::state_dir();
+    let handoff_pending = state_dir.as_deref().is_some_and(|d| tk_core::handoff_pending(d, now_secs()));
+    let tiketilo_mode = !tikety_mode
+        && tk_core::mode_from(args.iter().cloned(), |k| std::env::var(k).ok(), boot_cfg.tiketilo_okno, handoff_pending);
+    let tiketilo_url = boot_cfg.tiketilo_url_or_default();
+    if tiketilo_mode {
+        let _ = TIKETILO.set(TiketiloCfg { url: tiketilo_url.clone(), dir: state_dir.clone() });
+    }
+    let instance_dir = single_instance::default_dir().map(|d| {
+        if tikety_mode {
+            d.join(tikety::INSTANCE_DIR)
+        } else if tiketilo_mode {
+            d.join(tk_core::INSTANCE_DIR)
+        } else {
+            d
+        }
+    });
     let primary = match instance_dir.map(|d| single_instance::acquire(&d)) {
         Some(Ok(Instance::Secondary)) => {
-            info!(tikety = tikety_mode, "diktilo-okno już działa — pokazuję istniejące okno");
+            info!(tikety = tikety_mode, tiketilo = tiketilo_mode, "diktilo-okno już działa — pokazuję istniejące okno");
             return ExitCode::SUCCESS;
         }
         Some(Ok(Instance::Primary(p))) => Some(p),
@@ -338,23 +526,45 @@ fn main() -> ExitCode {
         quitting: AtomicBool::new(false),
         ui: ui_mode_from_env(),
         tikety: tikety_mode,
+        tiketilo: tiketilo_mode,
     });
     let ui = shell.ui;
-    info!(ui = ui.as_str(), tikety = tikety_mode, "tryb układu okna");
+    info!(ui = ui.as_str(), tikety = tikety_mode, tiketilo = tiketilo_mode, "tryb układu okna");
 
     let gui_invoke = gui.clone();
     let shell_setup = shell.clone();
     let mut builder = tauri::Builder::default();
     if tikety_mode {
-        // tryb układu + przejście na tikety.html przed skryptami index.html
+        // layout mode + switch to tikety.html before the index.html scripts
         builder = builder.plugin(
             tauri::plugin::Builder::<tauri::Wry>::new("diktilo-ui")
                 .js_init_script(tikety::init_script(ui.as_str()))
                 .build(),
         );
+    } else if tiketilo_mode {
+        // startup script (locally: switch to tiketilo.html; remotely: window.tiketilo.wyjdz) and the navigation allow-list:
+        // the window will not go anywhere beyond the app's pages and the address from the config
+        let allowed = tiketilo_url.clone();
+        builder = builder.plugin(
+            tauri::plugin::Builder::<tauri::Wry>::new("diktilo-ui")
+                .js_init_script(tiketilo::init_script(ui.as_str()))
+                .on_navigation(move |webview, url| match tiketilo::navigation(url.as_str(), &allowed) {
+                    Nav::Allow => true,
+                    Nav::Exit => {
+                        info!("tiketilo: strona poprosiła o wyjście (nawigacja zapasowa)");
+                        quit(webview.app_handle());
+                        false
+                    }
+                    Nav::Block => {
+                        warn!(scheme = url.scheme(), host = url.host_str().unwrap_or(""), "tiketilo: zablokowano nawigację poza dozwolony adres");
+                        false
+                    }
+                })
+                .build(),
+        );
     } else if ui == UiMode::Deck {
-        // Skrypt startowy (WebKit user script) działa przed skryptami strony i nie podlega CSP;
-        // plugin bez komend, więc nie potrzebuje uprawnień w capability.
+        // The startup script (a WebKit user script) runs before the page scripts and is not subject to CSP;
+        // the plugin has no commands, so it needs no permissions in the capability.
         builder = builder.plugin(
             tauri::plugin::Builder::<tauri::Wry>::new("diktilo-ui")
                 .js_init_script(ui.init_script())
@@ -366,6 +576,13 @@ fn main() -> ExitCode {
         .on_page_load(|w, payload| {
             if w.label() == MAIN_LABEL && matches!(payload.event(), tauri::webview::PageLoadEvent::Finished) {
                 MAIN_LOADED.store(true, Ordering::SeqCst);
+                if let Some(cfg) = TIKETILO.get() {
+                    if tk_core::same_origin(&cfg.url, payload.url().as_str()) {
+                        // remote tiketilo page ready: hand it the window class/title and the text, then unblock dictation
+                        tiketilo_deliver_handoff(w, cfg);
+                        TIKETILO_REMOTE_LOADED.store(true, Ordering::SeqCst);
+                    }
+                }
             }
         })
         .on_window_event(|w, ev| {
@@ -375,9 +592,9 @@ fn main() -> ExitCode {
                 if w.label() == MAIN_LABEL {
                     api.prevent_close();
                     if has_tray {
-                        let _ = w.hide(); // chowa do traya
+                        let _ = w.hide(); // hides to the tray
                     } else {
-                        quit(app); // bez traya nie byłoby jak wrócić
+                        quit(app); // without the tray there would be no way back
                     }
                 } else if w.label() == RECORDER_LABEL {
                     api.prevent_close();
@@ -390,25 +607,27 @@ fn main() -> ExitCode {
             app.manage(shell.clone());
             let handle = app.handle().clone();
 
-            if shell.ui == UiMode::Deck || shell.tikety {
+            if shell.ui == UiMode::Deck || shell.tikety || shell.tiketilo {
                 if let Some(w) = app.get_webview_window(MAIN_LABEL) {
                     if shell.tikety {
                         let _ = w.set_title("Tikety");
+                    } else if shell.tiketilo {
+                        let _ = w.set_title("Tiketilo");
                     }
                     if shell.ui == UiMode::Deck {
-                        // gamescope i tak daje okno na cały ekran; bez dekoracji nie ma paska tytułu
+                        // gamescope gives a fullscreen window anyway; without decorations there is no title bar
                         let _ = w.set_decorations(false);
                         if let Err(e) = w.set_fullscreen(true) {
                             warn!("tryb Deck: pełny ekran niedostępny: {e}");
                         }
                     } else {
-                        // Tikety na pulpicie: rozmiar ekranu Decka, żeby układ był ten sam co na Decku
+                        // Tikety / tiketilo on the desktop: the Deck's screen size, so the layout is the same as on the Deck
                         let _ = w.set_size(tauri::LogicalSize::new(1280.0, 800.0));
                     }
                 }
             }
 
-            // zdarzenia: subskrypcja PRZED startem demona (błędy startu też dochodzą)
+            // events: subscription BEFORE the daemon starts (start errors arrive too)
             let rx = core.subscribe();
             let h = handle.clone();
             tauri::async_runtime::spawn(pump(shell.gui.clone(), rx, move |ev| {
@@ -419,11 +638,11 @@ fn main() -> ExitCode {
             let g = shell.gui.clone();
             let h = handle.clone();
             let opts = BackendOptions {
-                // Tikety nigdy nie uruchamiają demona: dyktuje usługa, okno zleca przez `ctl`
-                interface_only: shell.tikety || interface_only_from_env(),
+                // Tikety and tiketilo never start the daemon: the service dictates, the window commissions it via `ctl`
+                interface_only: shell.tikety || shell.tiketilo || interface_only_from_env(),
                 manager: Arc::new(SystemdUser),
-                // Tikety: dyktowanie zawsze do pliku (`start plik`), wynik wraca zdarzeniem `result`, nic się nie wkleja
-                ui: if shell.tikety { UiMode::Deck } else { shell.ui },
+                // Tikety: dictation always to a file (`start plik`), the result comes back as a `result` event, nothing is pasted
+                ui: if shell.tikety || shell.tiketilo { UiMode::Deck } else { shell.ui },
                 lock_dir: None,
             };
             info!(interface_only = opts.interface_only, "rola okna");
@@ -435,8 +654,8 @@ fn main() -> ExitCode {
             });
             *shell.daemon.lock().unwrap_or_else(|e| e.into_inner()) = Some(d);
 
-            if shell.tikety {
-                info!("tikety: bez traya — B albo zamknięcie okna kończy aplikację");
+            if shell.tikety || shell.tiketilo {
+                info!("tikety/tiketilo: bez traya — B albo zamknięcie okna kończy aplikację");
             } else if !tray_wanted() {
                 info!("tray wyłączony (gamescope albo DIKTILO_NO_TRAY) — zamknięcie okna kończy aplikację");
             } else if !appindicator_available() {
@@ -457,13 +676,17 @@ fn main() -> ExitCode {
                     warn!("nasłuch drugiej instancji: {e}");
                 }
             }
-            if shell.tikety {
-                // strażnik: prośba UI (B / Wyjdź), brak pulsu UI, bezczynność → wyjście
+            if shell.tikety || shell.tiketilo {
+                // guard: UI request (B / Quit), no UI heartbeat, idleness → exit
                 let h = handle.clone();
                 let tk = shell.gui.tikety().clone();
+                let own_pulse = shell.tiketilo; // the remote page sends no heartbeats: the shell itself confirms it is alive
                 tauri::async_runtime::spawn(async move {
                     loop {
                         tokio::time::sleep(tikety::GUARD_EVERY).await;
+                        if own_pulse {
+                            tk.pulse(false);
+                        }
                         if let Some(reason) = tk.should_exit() {
                             info!(?reason, "tikety: wyjście");
                             quit(&h);
@@ -471,15 +694,31 @@ fn main() -> ExitCode {
                         }
                     }
                 });
-                // ostatnia deska ratunku: przytrzymanie B czytane z pada, niezależnie od WebView i pętli zdarzeń
-                if let Err(e) = tikety::spawn_b_hold_watch(|| std::process::exit(0)) {
+                // last resort: a B hold read from the gamepad, independent of the WebView and the event loop
+                if shell.tiketilo {
+                    // tiketilo: the same gamepad reader also handles dictation (View tap) and confirms user activity
+                    let gui = shell.gui.clone();
+                    let tk = shell.gui.tikety().clone();
+                    let dictate = move || {
+                        if !TIKETILO_REMOTE_LOADED.load(Ordering::SeqCst) {
+                            return; // the page has not loaded yet: nowhere to put the text
+                        }
+                        tauri::async_runtime::spawn(tiketilo_toggle_dictation(gui.clone()));
+                    };
+                    if let Err(e) = tiketilo::spawn_pad_watch(|| std::process::exit(0), dictate, move || tk.pulse(true)) {
+                        warn!("tiketilo: bez czytnika pada (wyjście B, dyktowanie View): {e}");
+                    }
+                    if let Some(cfg) = TIKETILO.get() {
+                        tauri::async_runtime::spawn(tiketilo_connect(handle.clone(), cfg.url.clone(), cfg.dir.clone()));
+                    }
+                } else if let Err(e) = tikety::spawn_b_hold_watch(|| std::process::exit(0)) {
                     warn!("tikety: bez awaryjnego wyjścia przez przytrzymanie B: {e}");
                 }
             }
-            // fidbek z oknem: demon zostawia plik oczekujący w katalogu stanu, a my pokazujemy formularz.
-            // Proces uruchomiony dla fidbeku (plik już leży przy starcie) po formularzu się kończy,
-            // żeby Steam wrócił do poprzedniej aplikacji. Aplikacja Tikety formularza nie pokazuje.
-            if let Some(dir) = diktilo_core::paths::state_dir().filter(|_| !shell.tikety) {
+            // feedback with a window: the daemon leaves a pending file in the state directory, and we show the form.
+            // A process started for feedback (the file already there at startup) ends after the form,
+            // so that Steam returns to the previous app. The Tikety app does not show the form.
+            if let Some(dir) = diktilo_core::paths::state_dir().filter(|_| !shell.tikety && !shell.tiketilo) {
                 let h = handle.clone();
                 let gate = shell.gui.fidbek_gate().clone();
                 let started_for_fidbek = fidbek_window::pending_id(&dir).is_some();
@@ -500,8 +739,8 @@ fn main() -> ExitCode {
                             FidbekAction::ShowForm => {
                                 info!("okno: formularz fidbeku");
                                 show_fidbek_form(&h, popup);
-                                // wyjście, które nie zależy od WebView ani od Gamepad API: przytrzymanie B czytane z pada
-                                // (czytniki startują dopiero przy pierwszym formularzu, nie w każdym oknie Diktilo)
+                                // an exit that depends neither on the WebView nor on the Gamepad API: a B hold read from the gamepad
+                                // (the readers start only at the first form, not in every Diktilo window)
                                 if !b_watch {
                                     b_watch = true;
                                     let (d2, g2) = (dir.clone(), gate.clone());
@@ -512,7 +751,7 @@ fn main() -> ExitCode {
                                         info!("fidbek: przytrzymano B — zamykam formularz");
                                         fidbek_window::close(&d2, &g2);
                                         if started_for_fidbek && !popup {
-                                            // Deck, proces tylko dla fidbeku (tylko-interfejs, bez demona): gdyby pętla Tauri stała, i tak wychodzimy
+                                            // Deck, a process only for feedback (interface-only, no daemon): should the Tauri loop be stuck, we exit anyway
                                             std::thread::spawn(|| {
                                                 std::thread::sleep(TIKETY_EXIT_DEADLINE);
                                                 std::process::exit(0);
@@ -548,7 +787,7 @@ fn main() -> ExitCode {
         if let RunEvent::ExitRequested { api, code, .. } = ev {
             let quitting = app.state::<Arc<Shell>>().quitting.load(Ordering::SeqCst);
             if code.is_none() && !quitting {
-                // np. zamknięto wszystkie okna inną drogą — najpierw zatrzymaj demona
+                // e.g. all windows closed by another route — first stop the daemon
                 api.prevent_exit();
                 quit(app);
             }

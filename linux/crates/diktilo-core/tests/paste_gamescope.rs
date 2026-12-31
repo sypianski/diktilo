@@ -1,6 +1,6 @@
-//! TASK-50: backend `xdotool_gamescope` na fałszywych narzędziach (xprop, xdotool, xclip):
-//! wybór wyświetlacza wg `GAMESCOPE_FOCUSED_APP`, dokładny tekst przez stdin, kolejność
-//! schowek → wpisanie, pomijanie okien z listy „nie wpisuj”.
+//! TASK-50: the `xdotool_gamescope` backend on fake tools (xprop, xdotool, xclip):
+//! display selection by `GAMESCOPE_FOCUSED_APP`, exact text via stdin, order
+//! clipboard → typing, skipping windows from the "do not type" list.
 
 use std::collections::HashMap;
 use std::os::unix::fs::PermissionsExt;
@@ -23,7 +23,7 @@ struct Call {
 }
 
 impl Fake {
-    /// `xprop_out` = to, co wypisze `xprop -root GAMESCOPE_FOCUSED_APP`; `class` = klasa okna.
+    /// `xprop_out` = what `xprop -root GAMESCOPE_FOCUSED_APP` prints; `class` = window class.
     fn new(tag: &str, xprop_out: &str, class: &str) -> Self {
         let dir = std::env::temp_dir().join(format!("diktilo-gs-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -131,7 +131,7 @@ async fn game_focus_types_on_display_1_clipboard_first_exact_text() {
         "tekst nie może trafić do argv"
     );
     assert_eq!(c[1].stdin, NASTY);
-    // xprop pytany zawsze na :0, klasa okna na wybranym wyświetlaczu
+    // xprop is always queried on :0, the window class on the chosen display
     assert_eq!(
         std::fs::read_to_string(f.dir.join("xprop.display")).unwrap(),
         ":0"
@@ -176,7 +176,7 @@ async fn no_type_class_is_skipped_but_clipboard_kept() {
     );
     assert!(f.calls().iter().all(|c| c.tool != "xdotool"));
 
-    // nadpisanie listy zmienną DIKTILO_NO_TYPE
+    // overriding the list with the DIKTILO_NO_TYPE variable
     let f = Fake::new("mpv2", "GAMESCOPE_FOCUSED_APP(CARDINAL) = 42\n", "mpv\n");
     let o = f
         .paster(&[("DIKTILO_NO_TYPE", "inne")])

@@ -1,15 +1,15 @@
-//! Aplikacja „Tikety” (TASK-86, decyzja PC-013): pełnoekranowy przegląd i poprawianie tiketów z fidbeku.
+//! The "Tikety" (Tickets) app (TASK-86, decision PC-013): a fullscreen review and editing of tickets from feedback.
 //!
-//! To osobny proces tej samej binarki (`diktilo-okno --tikety`, skrót Steam „Tikety”): bez demona, bez obserwatora
-//! `fidbek_okno`, strona `tikety.html`. Ten moduł nie zna Tauri — powłoka (`src-tauri/src/main.rs`) tylko:
-//! - woła komendy `tikety_*` przez [`crate::GuiCore::dispatch`],
-//! - co [`GUARD_EVERY`] pyta [`Shell::should_exit`] (prośba UI o wyjście albo [`Guard`]: brak pulsu UI / bezczynność),
-//! - uruchamia [`spawn_b_hold_watch`] — przytrzymanie B czytane z pada (hidraw/evdev) kończy proces nawet wtedy,
-//!   gdy WebView stoi (lekcja z okna fidbeku, które zasłoniło ekran i nie dało się z niego wyjść).
+//! A separate process of the same binary (`diktilo-okno --tikety`, Steam shortcut "Tikety"): no daemon, no `fidbek_okno`
+//! observer, page `tikety.html`. This module does not know Tauri — the shell (`src-tauri/src/main.rs`) only:
+//! - calls the `tikety_*` commands through [`crate::GuiCore::dispatch`],
+//! - every [`GUARD_EVERY`] asks [`Shell::should_exit`] (a UI request to exit or a [`Guard`]: no UI heartbeat / inactivity),
+//! - starts [`spawn_b_hold_watch`] — a B hold read from the gamepad (hidraw/evdev) ends the process even when
+//!   the WebView is stuck (a lesson from the feedback window, which covered the screen and could not be exited).
 //!
-//! Dane: lista lokalna z `<root>/.spektilo/respondoj/` (od razu, także offline) i odświeżenie z serwera prośbą
-//! `fidbek_lista` (bieżące tytuły, opisy i statusy tiketów). Zmiany: `fidbek_zatwierdz` z `zmiany` (propozycje przed
-//! założeniem) i `fidbek_popraw` (tiket już założony). Protokół: `~/utensili/yt/docs/prosby.md`.
+//! Data: the local list from `<root>/.spektilo/respondoj/` (immediately, also offline) and a refresh from the server with a
+//! `fidbek_lista` request (current ticket titles, descriptions and statuses). Changes: `fidbek_zatwierdz` with `zmiany` (proposals before
+//! creation) and `fidbek_popraw` (ticket already created). Protocol: `~/utensili/yt/docs/prosby.md`.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -27,16 +27,16 @@ use serde_json::{json, Value};
 
 use crate::fidbek_window::{base64, Gate};
 
-/// Ile uwag pokazuje lista lokalna i o ile prosi serwer.
+/// How many notes the local list shows and how many the server is asked for.
 pub const LIST_LIMIT: usize = 30;
-/// Najdłuższy tytuł i opis poprawki (jak serwer: `TYTUL_MAX`, `OPIS_MAX`).
+/// Longest title and description of an edit (as on the server: `TYTUL_MAX`, `OPIS_MAX`).
 pub const TITLE_MAX: usize = 100;
 pub const DESCRIPTION_MAX: usize = 1500;
-/// Plik odpowiedzi większy niż to jest pomijany (odpowiedzi fidbeku mają kilka KB, lista ~20 KB).
+/// A response file larger than this is skipped (feedback responses are a few KB, the list ~20 KB).
 const MAX_REPLY_BYTES: u64 = 512 * 1024;
-/// Najwięcej plików `respondoj/` czytanych przy budowie listy lokalnej (najnowsze po nazwie).
+/// Maximum number of `respondoj/` files read when building the local list (the newest by name).
 const MAX_REPLY_FILES: usize = 600;
-/// Największy zrzut pokazywany w podglądzie.
+/// Largest screenshot shown in the preview.
 const MAX_SHOT_BYTES: u64 = 4 * 1024 * 1024;
 
 fn now_secs() -> u64 {
@@ -59,7 +59,7 @@ fn read_json(path: &Path) -> Option<Value> {
     serde_json::from_slice(&std::fs::read(path).ok()?).ok()
 }
 
-/// Sekundy epoki z id prośby (`<sekundy>-<urządzenie>-<hex>`); 0 = nie da się odczytać.
+/// Epoch seconds from the request id (`<seconds>-<device>-<hex>`); 0 = cannot be read.
 fn id_secs(id: &str) -> u64 {
     id.split('-').next().and_then(|s| s.parse().ok()).unwrap_or(0)
 }
@@ -68,9 +68,9 @@ fn str_of<'a>(v: &'a Value, k: &str) -> &'a str {
     v.get(k).and_then(Value::as_str).unwrap_or("")
 }
 
-// ── lista lokalna ──────────────────────────────────────────────────────────────────
+// ── local list ──
 
-/// Wpis tiketu w kształcie odpowiedzi serwera (`tiket`, `tytul`, `opis`, `rodzaj`, `plik`).
+/// Ticket entry in the shape of the server response (`tiket`, `tytul`, `opis`, `rodzaj`, `plik`).
 fn ticket_entry(t: &Value) -> Option<Value> {
     let tiket = str_of(t, "tiket");
     if tiket.is_empty() {
@@ -85,9 +85,9 @@ fn ticket_entry(t: &Value) -> Option<Value> {
     Some(Value::Object(out))
 }
 
-/// `tikety_lista`: ostatnie uwagi z plików odpowiedzi serwera w folderze Syncthinga — od razu, bez sieci.
-/// Kształt jak `wynik.fidbeki` prośby `fidbek_lista` (bez transkrypcji i bieżącego statusu tiketów; `lokalne: true`).
-/// Zatwierdzenia (`<id>-zatw`) dokładają tikety do swojej uwagi, a poprawki (`fidbek_popraw`) nadpisują tytuł i opis.
+/// `tikety_lista`: the latest notes from the server response files in the Syncthing folder — immediately, without a network.
+/// Shape like `wynik.fidbeki` of the `fidbek_lista` request (without transcription and the current ticket status; `lokalne: true`).
+/// Approvals (`<id>-zatw`) add tickets to their note, and edits (`fidbek_popraw`) overwrite the title and description.
 pub fn list_local(root: &Path) -> Value {
     let mut names: Vec<String> = std::fs::read_dir(respondoj(root))
         .map(|rd| {
@@ -97,11 +97,11 @@ pub fn list_local(root: &Path) -> Value {
                 .collect()
         })
         .unwrap_or_default();
-    // odpowiedzi na prośby wysłane przez HTTPS (TASK-86.6) leżą w lustrze poza Syncthingiem — dochodzą do listy tak samo
+    // responses to requests sent over HTTPS (TASK-86.6) lie in a mirror outside Syncthing — they reach the list the same way
     names.extend(
         fidbek_http::mirror_files().iter().filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())),
     );
-    // nazwy zaczynają się od sekund epoki: najnowsze na końcu po sortowaniu (ta sama liczba cyfr do 2286 r.)
+    // names start with epoch seconds: the newest at the end after sorting (the same number of digits until 2286)
     names.sort();
     names.dedup();
     let skip = names.len().saturating_sub(MAX_REPLY_FILES);
@@ -180,20 +180,20 @@ pub fn list_local(root: &Path) -> Value {
     json!({ "fidbeki": out, "lokalne": true })
 }
 
-// ── prośby do serwera ──────────────────────────────────────────────────────────────
+// ── requests to the server ──
 
 fn write(root: &Path, id: &str, body: &Value) -> Result<Value, CommandError> {
     fidbek::write_request(root, id, body).map(|id| json!({ "id": id })).map_err(CommandError::Failed)
 }
 
-/// `tikety_odswiez`: prośba `fidbek_lista` (serwer odpowiada od razu po podjęciu). Zwraca `{"id"}`.
+/// `tikety_odswiez`: a `fidbek_lista` request (the server answers right after picking it up). Returns `{"id"}`.
 pub fn request_list(root: &Path) -> Result<Value, CommandError> {
     let id = fidbek::new_id(SystemTime::now());
     write(root, &id, &json!({ "typ": "fidbek_lista", "od": fidbek::DEVICE, "t": now_secs(), "limit": LIST_LIMIT }))
 }
 
-/// `tikety_odpowiedz`: stan odpowiedzi na dowolną prośbę aplikacji — `waiting` (pliku jeszcze nie ma albo jest
-/// niepełny), `pending`, `done` (z `opis`, `wynik`) albo `failed` (z `opis`, `kod`).
+/// `tikety_odpowiedz`: state of the response to any app request — `waiting` (the file is not there yet or is
+/// incomplete), `pending`, `done` (with `opis`, `wynik`) or `failed` (with `opis`, `kod`).
 pub fn reply(root: &Path, id: &str) -> Result<Value, CommandError> {
     if !fidbek_okno::valid_id(id) {
         return Err(invalid("id", "złe id prośby"));
@@ -209,7 +209,7 @@ pub fn reply(root: &Path, id: &str) -> Result<Value, CommandError> {
     })
 }
 
-/// Tytuł od usera: jedna linia, bez wiodących `-#*` i kropki na końcu (jak tytuły od modelu).
+/// Title from the user: a single line, without leading `-#*` and a trailing full stop (like titles from the model).
 fn clean_title(s: &str) -> String {
     let one: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
     one.trim_start_matches(['-', '#', '*', ' ']).trim_end_matches('.').trim().to_owned()
@@ -244,7 +244,7 @@ fn checked(field: &str, v: Option<&str>, max: usize, title: bool) -> Result<Opti
     Ok(Some(s))
 }
 
-/// Poprawka propozycji przed założeniem (`tikety_zatwierdz` → `zmiany`).
+/// Edit of a proposal before creation (`tikety_zatwierdz` → `zmiany`).
 #[derive(Debug, Deserialize)]
 pub struct Edit {
     pub nr: usize,
@@ -254,18 +254,18 @@ pub struct Edit {
     pub description: Option<String>,
 }
 
-/// Argumenty `tikety_zatwierdz`.
+/// Arguments of `tikety_zatwierdz`.
 #[derive(Debug, Deserialize)]
 pub struct ApproveArgs {
-    /// Id uwagi (prośby `fidbek` z propozycjami).
+    /// Note id (a `fidbek` request with proposals).
     pub id: String,
-    /// Numery wybranych propozycji (od 0).
+    /// Numbers of the chosen proposals (from 0).
     pub chosen: Vec<usize>,
     #[serde(default)]
     pub edits: Vec<Edit>,
 }
 
-/// `tikety_zatwierdz`: `fidbek_zatwierdz` z poprawionymi tytułami/opisami. Zwraca `{"id"}` (= `<id>-zatw`).
+/// `tikety_zatwierdz`: `fidbek_zatwierdz` with corrected titles/descriptions. Returns `{"id"}` (= `<id>-zatw`).
 pub fn approve(root: &Path, a: &ApproveArgs) -> Result<Value, CommandError> {
     let mut body = fidbek::build_approval(&a.id, &a.chosen, now_secs()).map_err(|e| invalid("chosen", e))?;
     let mut seen = Vec::new();
@@ -294,7 +294,7 @@ pub fn approve(root: &Path, a: &ApproveArgs) -> Result<Value, CommandError> {
     write(root, &fidbek::approval_id(&a.id), &body)
 }
 
-/// Argumenty `tikety_popraw`.
+/// Arguments of `tikety_popraw`.
 #[derive(Debug, Deserialize)]
 pub struct FixArgs {
     pub app: String,
@@ -303,7 +303,7 @@ pub struct FixArgs {
     pub title: Option<String>,
     #[serde(default)]
     pub description: Option<String>,
-    /// Id uwagi, z której powstał tiket (informacyjnie, dla dziennika serwera).
+    /// Id of the note the ticket came from (informational, for the server log).
     #[serde(default)]
     pub source: Option<String>,
 }
@@ -316,7 +316,7 @@ fn valid_slug(s: &str) -> bool {
         && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'_' || *c == b'-')
 }
 
-/// `TASK-12`, `TASK-12.3` (prefiks z liter).
+/// `TASK-12`, `TASK-12.3` (a prefix of letters).
 fn valid_ticket(s: &str) -> bool {
     let Some((prefix, num)) = s.split_once('-') else { return false };
     !prefix.is_empty()
@@ -326,7 +326,7 @@ fn valid_ticket(s: &str) -> bool {
         && num.split('.').all(|p| !p.is_empty() && p.len() <= 6 && p.bytes().all(|c| c.is_ascii_digit()))
 }
 
-/// `tikety_popraw`: prośba `fidbek_popraw` (nowy tytuł i/lub opis założonego tiketu). Zwraca `{"id"}`.
+/// `tikety_popraw`: a `fidbek_popraw` request (new title and/or description of a created ticket). Returns `{"id"}`.
 pub fn fix(root: &Path, a: &FixArgs) -> Result<Value, CommandError> {
     if !valid_slug(&a.app) {
         return Err(invalid("app", "zły slug aplikacji"));
@@ -353,18 +353,18 @@ pub fn fix(root: &Path, a: &FixArgs) -> Result<Value, CommandError> {
     write(root, &fidbek::new_id(SystemTime::now()), &body)
 }
 
-/// Argumenty `tikety_anuluj`.
+/// Arguments of `tikety_anuluj`.
 #[derive(Debug, Deserialize)]
 pub struct CancelArgs {
     pub app: String,
     pub ticket: String,
-    /// Id uwagi, z której powstał tiket (informacyjnie, dla dziennika serwera).
+    /// Id of the note the ticket came from (informational, for the server log).
     #[serde(default)]
     pub source: Option<String>,
 }
 
-/// `tikety_anuluj`: prośba `fidbek_anuluj` — serwer archiwizuje założony tiket w backlogu aplikacji (odwracalne).
-/// Jedna prośba na tiket. Zwraca `{"id"}`; wynik (`stan` gotowe/blad) czyta się przez `tikety_odpowiedz`.
+/// `tikety_anuluj`: a `fidbek_anuluj` request — the server archives the created ticket in the app's backlog (reversible).
+/// One request per ticket. Returns `{"id"}`; the result (`stan` gotowe/blad — state done/error) is read through `tikety_odpowiedz`.
 pub fn cancel(root: &Path, a: &CancelArgs) -> Result<Value, CommandError> {
     if !valid_slug(&a.app) {
         return Err(invalid("app", "zły slug aplikacji"));
@@ -380,8 +380,8 @@ pub fn cancel(root: &Path, a: &CancelArgs) -> Result<Value, CommandError> {
     write(root, &fidbek::new_id(SystemTime::now()), &body)
 }
 
-/// `tikety_odrzuc`: uwaga znika z listy tego Decka — trwały znacznik `odrzucone-<id>` w katalogu stanu (ten sam co przegląd
-/// w nakładce). Nic nie jest kasowane ani wysyłane do serwera; tikety już założone z uwagi archiwizuje osobno `tikety_anuluj`.
+/// `tikety_odrzuc`: the note disappears from this Deck's list — a persistent `odrzucone-<id>` marker in the state directory (the same as the review
+/// in the overlay). Nothing is deleted or sent to the server; tickets already created from the note are archived separately by `tikety_anuluj`.
 pub fn dismiss(state_dir: &Path, id: &str) -> Result<Value, CommandError> {
     if !fidbek_okno::valid_id(id) {
         return Err(invalid("id", "złe id uwagi"));
@@ -390,7 +390,7 @@ pub fn dismiss(state_dir: &Path, id: &str) -> Result<Value, CommandError> {
     Ok(json!({ "id": id, "odrzucone": true }))
 }
 
-/// Usuwa z listy (`fidbeki`) odrzucone uwagi i dopisuje `odrzucone` (id) — UI filtruje po nich także listę z serwera.
+/// Removes rejected notes from the list (`fidbeki`) and appends `odrzucone` (ids) — the UI filters by them the server list too.
 pub fn hide_dismissed(mut list: Value, state_dir: &Path) -> Value {
     let hidden = fidbek_okno::dismissed_ids(state_dir);
     if let Some(items) = list.get_mut("fidbeki").and_then(Value::as_array_mut) {
@@ -400,9 +400,9 @@ pub fn hide_dismissed(mut list: Value, state_dir: &Path) -> Value {
     list
 }
 
-/// `tikety_zrzut`: podgląd zrzutu uwagi `id` — archiwum katalogu stanu (`zrzuty/<id>.png`), zrzut jeszcze w katalogu
-/// stanu albo kopia czekająca w folderze Syncthinga. Serwer po założeniu tiketu zabiera kopię z Syncthinga, więc
-/// starszych zrzutów może już nie być: `{"available": false}`.
+/// `tikety_zrzut`: preview of the screenshot of note `id` — the state-directory archive (`zrzuty/<id>.png`), a screenshot still in the state
+/// directory or a copy waiting in the Syncthing folder. After creating a ticket the server takes the copy from Syncthing, so
+/// older screenshots may be gone: `{"available": false}`.
 pub fn shot(state_dir: &Path, root: &Path, id: &str) -> Result<Value, CommandError> {
     if !fidbek_okno::valid_id(id) {
         return Err(invalid("id", "złe id uwagi"));
@@ -421,23 +421,23 @@ pub fn shot(state_dir: &Path, root: &Path, id: &str) -> Result<Value, CommandErr
     Ok(json!({ "available": false }))
 }
 
-// ── tryb procesu (powłoka) ─────────────────────────────────────────────────────────
+// ── process mode (shell) ──
 
-/// Flaga wiersza poleceń trybu Tikety (skrót Steam: `diktilo-okno --tikety`).
+/// Command-line flag of the Tikety mode (Steam shortcut: `diktilo-okno --tikety`).
 pub const FLAG: &str = "--tikety";
-/// Strona aplikacji w `ui/`.
+/// The app's page in `ui/`.
 pub const PAGE: &str = "tikety.html";
-/// Podkatalog blokady jednej instancji (osobny od okna diktilo, więc obie aplikacje mogą działać naraz).
+/// Subdirectory of the single-instance lock (separate from the diktilo window, so both apps can run at once).
 pub const INSTANCE_DIR: &str = "diktilo-tikety";
 
-/// Czy proces ma być aplikacją Tikety: flaga [`FLAG`] albo `DIKTILO_TIKETY=1|true|yes|tak`.
+/// Whether the process should be the Tikety app: the [`FLAG`] flag or `DIKTILO_TIKETY=1|true|yes|tak`.
 pub fn mode_from(args: impl IntoIterator<Item = String>, env: impl Fn(&str) -> Option<String>) -> bool {
     args.into_iter().any(|a| a == FLAG)
         || env("DIKTILO_TIKETY").is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "tak"))
 }
 
-/// Skrypt startowy WebView w trybie Tikety (przed skryptami strony, poza CSP): tryb układu, znacznik aplikacji
-/// i przejście z `index.html` (okno `main` z `tauri.conf.json`) na [`PAGE`] — zanim załaduje się UI okna diktilo.
+/// WebView startup script in Tikety mode (before the page scripts, outside the CSP): layout mode, app marker
+/// and the switch from `index.html` (the `main` window from `tauri.conf.json`) to [`PAGE`] — before the diktilo window UI loads.
 pub fn init_script(ui: &str) -> String {
     format!(
         "window.__DIKTILO_UI__ = {ui:?}; window.__DIKTILO_APP__ = \"tikety\"; \
@@ -446,35 +446,35 @@ pub fn init_script(ui: &str) -> String {
     )
 }
 
-// ── wyjście: prośba UI, strażnik, przytrzymanie B ────────────────────────────────
+// ── exit: UI request, guard, B hold ──
 
-/// Jak często powłoka sprawdza [`Shell::should_exit`].
+/// How often the shell checks [`Shell::should_exit`].
 pub const GUARD_EVERY: Duration = Duration::from_millis(200);
-/// Bez żadnej akcji usera tak długo → koniec aplikacji (zapomniana na ekranie).
+/// No user action for this long → the app ends (forgotten on the screen).
 pub const IDLE_LIMIT: Duration = Duration::from_secs(15 * 60);
-/// UI przestało wysyłać puls (WebView stoi / skrypt padł) → koniec.
+/// The UI stopped sending a heartbeat (WebView stuck / script died) → end.
 pub const PULSE_TIMEOUT: Duration = Duration::from_secs(60);
-/// Pierwszy puls nie przyszedł (strona się nie załadowała, czarny ekran) → koniec.
+/// The first heartbeat did not arrive (the page did not load, black screen) → end.
 pub const FIRST_PULSE_TIMEOUT: Duration = Duration::from_secs(90);
-/// Przytrzymanie B tak długo = ostatnia deska ratunku (czytane z pada, niezależnie od WebView).
+/// Holding B this long = the last resort (read from the gamepad, independent of the WebView).
 pub const B_HOLD: Duration = Duration::from_millis(1500);
-/// Kod evdev przycisku B (`BTN_EAST`; hidraw Decka mapuje go na ten sam kod).
+/// evdev code of button B (`BTN_EAST`; the Deck's hidraw maps it to the same code).
 pub const BTN_EAST: u16 = 305;
 
-/// Dlaczego strażnik kończy aplikację.
+/// Why the guard ends the app.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExitReason {
-    /// UI poprosiło (B, przycisk Wyjdź).
+    /// The UI asked (B, the Exit button).
     Requested,
-    /// Brak akcji usera przez [`IDLE_LIMIT`].
+    /// No user action for [`IDLE_LIMIT`].
     Idle,
-    /// UI przestało wysyłać puls.
+    /// The UI stopped sending a heartbeat.
     NoPulse,
-    /// Strona nie odezwała się wcale.
+    /// The page did not respond at all.
     NeverLoaded,
 }
 
-/// Czysta maszyna strażnika (bez zegara systemowego — czas przychodzi z zewnątrz).
+/// Pure guard machine (without the system clock — time comes from outside).
 #[derive(Debug)]
 pub struct Guard {
     start: Instant,
@@ -487,7 +487,7 @@ impl Guard {
         Self { start: now, last_pulse: None, last_input: now }
     }
 
-    /// Puls UI (co kilka sekund); `input` = od poprzedniego pulsu user coś nacisnął.
+    /// UI heartbeat (every few seconds); `input` = the user pressed something since the previous heartbeat.
     pub fn pulse(&mut self, now: Instant, input: bool) {
         self.last_pulse = Some(now);
         if input {
@@ -505,7 +505,7 @@ impl Guard {
     }
 }
 
-/// Stan aplikacji Tikety współdzielony przez komendy i powłokę.
+/// Tikety app state shared by the commands and the shell.
 #[derive(Debug)]
 pub struct Shell {
     gate: Gate,
@@ -519,17 +519,17 @@ impl Default for Shell {
 }
 
 impl Shell {
-    /// `tikety_wyjdz`.
+    /// `tikety_wyjdz` (exit).
     pub fn request_exit(&self) {
         self.gate.request_close();
     }
 
-    /// `tikety_puls`.
+    /// `tikety_puls` (heartbeat).
     pub fn pulse(&self, input: bool) {
         self.guard.lock().unwrap_or_else(|e| e.into_inner()).pulse(Instant::now(), input);
     }
 
-    /// Powłoka co [`GUARD_EVERY`]: czy kończyć aplikację.
+    /// The shell every [`GUARD_EVERY`]: whether to end the app.
     pub fn should_exit(&self) -> Option<ExitReason> {
         if self.gate.take_close() {
             return Some(ExitReason::Requested);
@@ -538,11 +538,11 @@ impl Shell {
     }
 }
 
-/// Czysta maszyna przytrzymania B (wejście: zmiany przycisków z dowolnego pada).
+/// Pure B-hold machine (input: button changes from any gamepad).
 #[derive(Debug, Default)]
 pub struct HoldB {
     since: Option<Instant>,
-    /// Pady, na których B jest wciśnięte (B na dwóch padach naraz liczy się jak jedno).
+    /// Gamepads on which B is pressed (B on two gamepads at once counts as one).
     down: Vec<PathBuf>,
 }
 
@@ -569,8 +569,8 @@ impl HoldB {
     }
 }
 
-/// Wątek z własnymi czytnikami pada (jak `fidbek::spawn_pad_watch`, bez `EVIOCGRAB`): po przytrzymaniu B przez
-/// [`B_HOLD`] woła `on_hold` (powłoka: natychmiastowe wyjście z procesu) i kończy się.
+/// A thread with its own gamepad readers (like `fidbek::spawn_pad_watch`, without `EVIOCGRAB`): after holding B for
+/// [`B_HOLD`] it calls `on_hold` (the shell: immediate process exit) and ends.
 pub fn spawn_b_hold_watch(on_hold: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
     let mut once = Some(on_hold);
     std::thread::Builder::new()
@@ -586,8 +586,8 @@ pub fn spawn_b_hold_watch(on_hold: impl FnOnce() + Send + 'static) -> std::io::R
         .map(|_| ())
 }
 
-/// Jak [`spawn_b_hold_watch`], ale czuwa dalej po każdym przytrzymaniu: `on_hold` woła się przy każdym
-/// przytrzymaniu B przez [`B_HOLD`] (okno fidbeku, TASK-90: przytrzymanie zamyka formularz, gdy jest otwarty).
+/// Like [`spawn_b_hold_watch`], but keeps watching after every hold: `on_hold` is called at every
+/// hold of B for [`B_HOLD`] (feedback window, TASK-90: holding closes the form when it is open).
 pub fn spawn_b_hold_watch_repeat(on_hold: impl FnMut() + Send + 'static) -> std::io::Result<()> {
     let mut f = on_hold;
     std::thread::Builder::new()
@@ -601,12 +601,32 @@ pub fn spawn_b_hold_watch_repeat(on_hold: impl FnMut() + Send + 'static) -> std:
         .map(|_| ())
 }
 
-/// Pętla czytania pada; `on_hold` zwraca `true` = koniec czuwania (czytniki się zatrzymują).
+/// Gamepad read loop; `on_hold` returns `true` = end of watching (the readers stop).
 fn b_hold_watch(mut on_hold: impl FnMut() -> bool) {
+    let mut hold = HoldB::default();
+    pad_loop(move |press, now| {
+        if let Some(p) = press {
+            hold.feed(&p.device, p.code, p.pressed, now);
+        }
+        if hold.due(now) {
+            tracing::info!("przytrzymano B — wyjście awaryjne");
+            if on_hold() {
+                return true;
+            }
+            hold = HoldB::default();
+        }
+        false
+    })
+}
+
+/// Shared loop of gamepad readers (hidraw/evdev, without `EVIOCGRAB`) for windows that must react to buttons independently
+/// of the WebView: scans devices every [`pad::RESCAN_INTERVAL`] and calls `on_event(Some(change), now)` at every change of
+/// a button and `on_event(None, now)` at most every 50 ms (for timing). `true` = end (the readers
+/// stop, the loop returns). Used by the B hold ([`spawn_b_hold_watch`]) and the tiketilo window (`crate::tiketilo`).
+pub fn pad_loop(mut on_event: impl FnMut(Option<&PadPress>, Instant) -> bool) {
     let (tx, rx) = std_mpsc::channel::<PadPress>();
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let active: Arc<Mutex<Vec<PathBuf>>> = Arc::new(Mutex::new(Vec::new()));
-    let mut hold = HoldB::default();
     let mut next_scan = Instant::now();
     loop {
         let now = Instant::now();
@@ -628,18 +648,14 @@ fn b_hold_watch(mut on_hold: impl FnMut() -> bool) {
                 }
             }
         }
-        match rx.recv_timeout(Duration::from_millis(50)) {
-            Ok(p) => hold.feed(&p.device, p.code, p.pressed, Instant::now()),
-            Err(std_mpsc::RecvTimeoutError::Timeout) => {}
-            Err(std_mpsc::RecvTimeoutError::Disconnected) => {} // brak czytników — czekamy na skan
-        }
-        if hold.due(Instant::now()) {
-            tracing::info!("przytrzymano B — wyjście awaryjne");
-            if on_hold() {
-                stop.store(true, std::sync::atomic::Ordering::Relaxed);
-                return;
-            }
-            hold = HoldB::default();
+        let done = match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(p) => on_event(Some(&p), Instant::now()),
+            Err(std_mpsc::RecvTimeoutError::Timeout) => on_event(None, Instant::now()),
+            Err(std_mpsc::RecvTimeoutError::Disconnected) => on_event(None, Instant::now()), // no readers — waiting for a scan
+        };
+        if done {
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            return;
         }
     }
 }
@@ -691,7 +707,7 @@ mod tests {
         assert_eq!(f[2]["tikety"][0]["opis"], "Nowy opis.");
         assert_eq!(f[2]["t"], 100);
         assert_eq!(v["lokalne"], true);
-        // brak katalogu = pusta lista
+        // no directory = empty list
         assert_eq!(list_local(Path::new("/nie/ma/takiego"))["fidbeki"], json!([]));
     }
 
@@ -765,7 +781,7 @@ mod tests {
         ] {
             assert!(approve(&r, &bad).is_err(), "{bad:?}");
         }
-        // poprawka bez zmian treści = samo zatwierdzenie
+        // an edit without content changes = just an approval
         let a = ApproveArgs { id: "6-deck-aa".into(), chosen: vec![0], edits: vec![Edit { nr: 0, title: None, description: None }] };
         approve(&r, &a).unwrap();
         assert!(petoj(&r, "6-deck-aa-zatw").get("zmiany").is_none());
@@ -784,7 +800,7 @@ mod tests {
         ] {
             assert!(fix(&r, &bad).is_err(), "{bad:?}");
         }
-        // brak folderu biblioteki = błąd, nie panika
+        // no library folder = an error, not a panic
         assert!(request_list(Path::new("/nie/ma")).is_err());
     }
 
@@ -811,7 +827,7 @@ mod tests {
         g.pulse(t0 + Duration::from_secs(1), true);
         assert_eq!(g.check(t0 + Duration::from_secs(30)), None);
         assert_eq!(g.check(t0 + Duration::from_secs(1) + PULSE_TIMEOUT), Some(ExitReason::NoPulse));
-        // pulsy bez akcji usera: po IDLE_LIMIT koniec
+        // heartbeats without user action: after IDLE_LIMIT the end
         let mut t = t0 + Duration::from_secs(1);
         while t < t0 + IDLE_LIMIT {
             t += Duration::from_secs(5);
@@ -836,14 +852,14 @@ mod tests {
     fn hold_b_needs_continuous_press() {
         let (t0, d1, d2) = (Instant::now(), Path::new("/dev/hidraw2"), Path::new("/dev/input/event9"));
         let mut h = HoldB::default();
-        h.feed(d1, 304, true, t0); // A nie liczy się
+        h.feed(d1, 304, true, t0); // A does not count
         assert!(!h.due(t0 + B_HOLD));
         h.feed(d1, BTN_EAST, true, t0);
         assert!(!h.due(t0 + B_HOLD - Duration::from_millis(1)));
         assert!(h.due(t0 + B_HOLD));
         h.feed(d1, BTN_EAST, false, t0 + Duration::from_millis(500));
         assert!(!h.due(t0 + B_HOLD * 2), "puszczenie zeruje");
-        // ten sam B widziany przez dwa urządzenia (hidraw + wirtualny pad Steama): puszczenie na jednym nie zeruje
+        // the same B seen through two devices (hidraw + Steam's virtual gamepad): releasing on one does not reset
         h.feed(d1, BTN_EAST, true, t0);
         h.feed(d2, BTN_EAST, true, t0 + Duration::from_millis(5));
         h.feed(d2, BTN_EAST, false, t0 + Duration::from_millis(100));

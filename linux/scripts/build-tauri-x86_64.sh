@@ -1,20 +1,20 @@
 #!/usr/bin/env bash
-# build-tauri-x86_64.sh — okno Tauri v2 (src-tauri/) dla Steam Decka (x86_64)
-# budowane na aarch64 VPS BEZ emulacji: kontener Debian bookworm arm64
-# (natywny) z multiarch amd64 (libwebkit2gtk-4.1-dev:amd64 + gcc-x86-64-linux-gnu).
-# rustc działa natywnie (aarch64), linkuje cross-gcc do x86_64-unknown-linux-gnu.
-# Dlaczego nie `docker --platform linux/amd64`: qemu-x86_64 8.2 na VPS
-# segfaultuje na rustc (docs/budowanie-tauri.md, ścieżka 1).
+# build-tauri-x86_64.sh — Tauri v2 window (src-tauri/) for the Steam Deck (x86_64)
+# built on the aarch64 VPS WITHOUT emulation: a Debian bookworm arm64 container
+# (native) with multiarch amd64 (libwebkit2gtk-4.1-dev:amd64 + gcc-x86-64-linux-gnu).
+# rustc runs natively (aarch64), links with cross-gcc to x86_64-unknown-linux-gnu.
+# Why not `docker --platform linux/amd64`: qemu-x86_64 8.2 on the VPS
+# segfaults on rustc (docs/budowanie-tauri.md, path 1).
 #
-# Toolchain Rusta i rejestr crate'ów są z $HOME hosta (montowane), więc obraz
-# ma tylko apt (~1 GB). Kontener chodzi z UID hosta — pliki w target/ są twoje.
-# Cały linux/ jest montowany tylko do odczytu (src-tauri zależy od ../crates/* przez path,
-# a build.rs czyta ../crates/diktilo-tauri-glue/src/command_names.rs); zapis tylko w src-tauri/.
+# The Rust toolchain and the crate registry come from the host's $HOME (mounted), so the image
+# only has apt (~1 GB). The container runs with the host UID — files in target/ are yours.
+# The whole linux/ is mounted read-only (src-tauri depends on ../crates/* via path,
+# and build.rs reads ../crates/diktilo-tauri-glue/src/command_names.rs); write only in src-tauri/.
 #
-# Użycie:  scripts/build-tauri-x86_64.sh            # binarek release x86_64
-#          scripts/build-tauri-x86_64.sh --clean-image   # usuń obraz buildera
-# Wynik:   src-tauri/target/x86_64-unknown-linux-gnu/release/diktilo-okno
-# Wymaga:  docker, rustup target add x86_64-unknown-linux-gnu (bez roota).
+# Usage:   scripts/build-tauri-x86_64.sh            # release x86_64 binary
+#          scripts/build-tauri-x86_64.sh --clean-image   # remove the builder image
+# Result:  src-tauri/target/x86_64-unknown-linux-gnu/release/diktilo-okno
+# Requires: docker, rustup target add x86_64-unknown-linux-gnu (no root).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -33,9 +33,9 @@ if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
     docker build -t "$IMAGE" - <<'DOCKERFILE'
 FROM debian:bookworm-slim
 ENV DEBIAN_FRONTEND=noninteractive
-# gobject-introspection:amd64 (ciągnięte przez *-dev GTK/WebKit) zależy od
-# python3:amd64 — nie do pogodzenia w multiarch bookworm. Do linkowania nie
-# jest potrzebne (to narzędzie g-ir-*), więc instalujemy pustą atrapę.
+# gobject-introspection:amd64 (pulled in by the GTK/WebKit *-dev) depends on
+# python3:amd64 — impossible to reconcile in multiarch bookworm. It is not needed
+# for linking (it is a g-ir-* tool), so we install an empty stub.
 RUN dpkg --add-architecture amd64 \
  && apt-get update \
  && GIV=$(apt-cache show gobject-introspection:amd64 | sed -n 's/^Version: //p' | head -1) \
@@ -51,12 +51,15 @@ RUN dpkg --add-architecture amd64 \
 DOCKERFILE
 fi
 
+# defaults of the private builds (absent in the public source tree)
+if [ -f "$ROOT/scripts/private-env.sh" ] && [ "${DIKTILO_PUBLIC:-0}" != 1 ]; then . "$ROOT/scripts/private-env.sh"; fi
+
 mkdir -p "$ROOT/src-tauri/target" "$CARGO_HOME_HOST/registry" "$CARGO_HOME_HOST/git"
 
 TC="/rustup/toolchains/$TOOLCHAIN/bin"
 start=$(date +%s)
-# --memory/--cpus: kontener nie podlega limitom `systemd-run` z hosta; na tej maszynie (wspólne usługi,
-# 30 GB RAM) nieograniczony build + LTO już raz wyczerpał RAM i swap. Dopasuj do `-j` w argumentach.
+# --memory/--cpus: the container is not subject to the host's `systemd-run` limits; on this machine (shared services,
+# 30 GB RAM) an unbounded build + LTO has already exhausted RAM and swap once. Match it to `-j` in the arguments.
 nice -n 15 docker run --rm \
     --memory="${BUILD_MEMORY:-8g}" --cpus="${BUILD_CPUS:-4}" \
     --user "$(id -u):$(id -g)" \
@@ -66,6 +69,7 @@ nice -n 15 docker run --rm \
     -v "$ROOT":/work:ro \
     -v "$ROOT/src-tauri":/work/src-tauri \
     -w /work/src-tauri \
+    -e DIKTILO_DEFAULT_SPEACHES_URL -e DIKTILO_DEFAULT_TIKETILO_URL \
     -e HOME=/tmp -e CARGO_HOME=/cargo -e RUSTUP_HOME=/rustup \
     -e PATH="$TC:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
     -e CARGO_INCREMENTAL=0 -e CARGO_PROFILE_DEV_DEBUG=0 \

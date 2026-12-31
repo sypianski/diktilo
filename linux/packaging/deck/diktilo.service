@@ -1,0 +1,19 @@
+# Diktilo — dictation service of the user (installed by install.sh of the public package).
+[Unit]
+Description=Diktilo — dictation
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+ExecStart=%h/.local/bin/diktilo run
+Restart=on-failure
+RestartSec=3
+# 78 = no settings yet (`diktilo setup`): restarting would not help
+RestartPreventExitStatus=78
+# after SIGTERM the service finishes the queue for up to 30 s
+TimeoutStopSec=45
+
+[Install]
+# not default.target: PartOf stops the service with every graphical session (Steam restart, change between Gaming
+# and Desktop mode), and only this target starts it again
+WantedBy=graphical-session.target

@@ -1,9 +1,9 @@
-// Ekran Historia (TASK-54): lista z grupowaniem po dacie, szukanie (bez wielkosci liter i diakrytykow), podglad surowy/koncowy,
-// kopiuj / wklej ponownie / usun. Wirtualizacja: w DOM tylko okno widoczne (+ zapas), strony po PAGE wpisow doczytywane przy przewijaniu.
-// Uklad master-detail (lista | podglad) zamiast rozwijanych kart macOS: stala wysokosc wiersza = prosta, szybka wirtualizacja.
+// History screen (TASK-54): a list grouped by date, search (case- and diacritic-insensitive), raw/final preview,
+// copy / paste again / delete. Virtualisation: only the visible window (+ margin) is in the DOM, pages of PAGE entries loaded on scrolling.
+// Master-detail layout (list | preview) instead of macOS expandable cards: fixed row height = simple, fast virtualisation.
 (function () {
   var h = UI.h, t = I18n.t;
-  // Deck (TASK-65.5): wieksze wiersze i lista dzielona na strony (bez przewijania) zamiast wirtualnego przewijania
+  // Deck (TASK-65.5): larger rows and the list split into pages (no scrolling) instead of virtual scrolling
   var DECK = !!(window.Deck && Deck.on);
   var PAGE = 200, HEAD_H = DECK ? 44 : 38, ROW_H = DECK ? 100 : 84, OVER = 8;
   var DAYS = ['niedziela', 'poniedziałek', 'wtorek', 'środa', 'czwartek', 'piątek', 'sobota'];
@@ -43,12 +43,12 @@
     var listPane = h('div', { class: 'hist-pane' }, list, emptyEl, foot, pager ? pager.el : null);
     var title = h('h1', { class: 'screen-title', id: 'hist-h', text: t('history.title') });
     var searchWrap = h('div', { class: 'input-wrap' + (DECK ? ' hist-search-wrap' : '') }, UI.icon('search'), search);
-    // Deck (TASK-66.3): naglowek w jednym wierszu - tytul + licznik po lewej, pole szukania (460 px) po prawej; desktop: pole pod naglowkiem
+    // Deck (TASK-66.3): header in one row - title + counter on the left, search field (460 px) on the right; desktop: the field under the header
     var header = DECK ? h('div', { class: 'screen-header hist-header' }, h('div', { class: 'header-left' }, title, count), searchWrap)
       : h('div', { class: 'screen-header' }, title, count);
     root.append.apply(root, [header, DECK ? null : searchWrap, status, h('div', { class: 'hist-grid' }, listPane, detail)].filter(Boolean));
 
-    // ---------- model plaski: naglowki dat + wiersze ----------
+    // ---------- flat model: date headers + rows ----------
     function addFlat(r, ri) {
       var d = r._d || (r._d = new Date(r.time)), key = dayKey(d);
       if (key !== lastDay) { lastDay = key; flat.push({ k: 'h', key: 'h' + key, label: dayLabel(d), y: totalH, h: HEAD_H }); totalH += HEAD_H; }
@@ -61,8 +61,8 @@
     function sizeSpacer() { spacer.style.height = totalH + 'px'; }
     function modeOf(r) { return r.mode ? (modes[r.mode] || { name: r.mode, icon: '' }) : { name: t('history.mode.none'), icon: '' }; }
 
-    // ---------- wirtualizacja ----------
-    function firstAt(y) {   // binarnie: pierwszy element, ktorego dol jest ponizej y
+    // ---------- virtualisation ----------
+    function firstAt(y) {   // binary search: the first element whose bottom is below y
       var lo = 0, hi = flat.length - 1, ans = flat.length;
       while (lo <= hi) { var mid = (lo + hi) >> 1; if (flat[mid].y + flat[mid].h > y) { ans = mid; hi = mid - 1; } else lo = mid + 1; }
       return ans;
@@ -75,7 +75,7 @@
         var r = it.rec, m = modeOf(r), d = r._d;
         n = h('div', { class: 'hrow', role: 'option', tabindex: '-1', id: 'hr-' + r.id, 'aria-selected': 'false', 'aria-posinset': String(it.ri + 1), 'aria-setsize': String(total),
           'aria-label': fullDate(d) + '. ' + r.final_text.slice(0, 160) },
-          // Deck: trzy linie tekstu bez podpisu i bez godziny (tryb/czas/jezyk sa w podgladzie; etykieta dla czytnika ma pelna date)
+          // Deck: three lines of text without a caption and without the time (mode/time/language are in the preview; the label for the screen reader has the full date)
           DECK ? null : h('span', { class: 'hrow-time mono', 'aria-hidden': 'true', text: p2(d.getHours()) + ':' + p2(d.getMinutes()) }),
           h('div', { class: 'hrow-main', 'aria-hidden': 'true' }, h('div', { class: 'hrow-text', text: r.final_text }),
             DECK ? null : h('div', { class: 'hrow-meta row-meta' }, (m.icon ? m.icon + ' ' : '') + m.name + ' · ' + secs(r.duration_secs) + (r.language ? ' · ' + r.language : ''))));
@@ -84,14 +84,14 @@
       n.style.transform = 'translateY(' + it.y + 'px)'; n.style.height = it.h + 'px';
       return n;
     }
-    // ---------- Deck: strony z calych wierszy (naglowek dnia powtarzany u gory strony) ----------
+    // ---------- Deck: pages made of whole rows (day header repeated at the top of the page) ----------
     function paginate() {
       var vh = list.clientHeight; dpages = [0]; dheads = [null];
       if (!vh) return;
       var start = 0, used = 0, head = null;
       for (var i = 0; i < flat.length; i++) {
         if (used + flat[i].h > vh && i > start) {
-          var s = (flat[i - 1].k === 'h' && i - 1 > start) ? i - 1 : i;   // naglowek dnia nie zostaje sam na dole strony
+          var s = (flat[i - 1].k === 'h' && i - 1 > start) ? i - 1 : i;   // a day header does not stay alone at the bottom of a page
           var hd = flat[s].k === 'r' ? head : null;
           dpages.push(s); dheads.push(hd); start = s; used = hd != null ? HEAD_H : 0;
           for (var j = s; j < i; j++) used += flat[j].h;
@@ -149,7 +149,7 @@
     }
     function schedule() { if (!raf) raf = requestAnimationFrame(render); }
     function hasMore() { return recs.length < total; }
-    function applyTabStop() {   // roving tabindex: tylko wybrany (albo pierwszy) wiersz jest w kolejnosci Tab
+    function applyTabStop() {   // roving tabindex: only the selected (or first) row is in the Tab order
       var tabbed = false;
       Object.keys(nodes).forEach(function (k) {
         var n = nodes[k]; if (n.getAttribute('role') !== 'option') return;
@@ -160,12 +160,12 @@
     list.addEventListener('scroll', schedule, { passive: true });
     if (window.ResizeObserver) new ResizeObserver(schedule).observe(list);
 
-    // ---------- wybor i klawiatura ----------
+    // ---------- selection and keyboard ----------
     function ensureVisible(ri) {
       var it = flat[recFlat[ri]]; if (!it) return;
       if (DECK) { paginate(); dpage = pageOfFlat(recFlat[ri]); return; }
       var top = it.y, st = list.scrollTop, vh = list.clientHeight;
-      // wiersz tuz pod naglowkiem: pokaz tez naglowek
+      // row right under the header: show the header too
       var prev = flat[recFlat[ri] - 1]; if (prev && prev.k === 'h') top = prev.y;
       if (top < st) list.scrollTop = top; else if (it.y + it.h > st + vh) list.scrollTop = it.y + it.h - vh;
     }
@@ -182,27 +182,27 @@
       var n = nodes[recs[ri].id]; if (n) n.focus();
     }
     list.addEventListener('keydown', function (e) {
-      // punkt wyjscia = wiersz z fokusem (po ruchu przestrzennym z podgladu fokus moze byc na innym wierszu niz zaznaczony)
+      // starting point = the focused row (after spatial movement from the preview the focus may be on a different row than the selected one)
       var fr = e.target.closest && e.target.closest('.hrow'), fi = fr ? parseInt(fr.getAttribute('aria-posinset'), 10) - 1 : NaN;
       var cur = fi >= 0 && fi < recs.length ? fi : (selIdx < 0 ? 0 : selIdx), page = Math.max(1, Math.floor(list.clientHeight / ROW_H) - 1);
       var map = { ArrowDown: cur + 1, ArrowUp: cur - 1, PageDown: cur + page, PageUp: cur - page, Home: 0, End: recs.length - 1 };
       if (DECK && (e.key === 'PageDown' || e.key === 'PageUp')) { e.preventDefault(); pageStep(e.key === 'PageDown' ? 1 : -1, true); return; }
-      if (DECK && e.key === 'ArrowUp' && cur === 0) return;   // Deck: z pierwszego wiersza w gore = fokus przestrzenny (wyszukiwarka)
+      if (DECK && e.key === 'ArrowUp' && cur === 0) return;   // Deck: from the first row up = spatial focus (search)
       if (e.key in map) { e.preventDefault(); goto(map[e.key]); if (map[e.key] >= recs.length - 1 && hasMore()) loadMore(); }
       else if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); select(cur, true); var b = Array.prototype.filter.call(detail.querySelectorAll('button'), function (x) { return x.offsetParent !== null; })[0]; if (b) b.focus(); }
       else if (e.key === 'Delete') { e.preventDefault(); var d = detail.querySelector('[data-del]'); if (d) d.focus(); }
     });
 
-    // ---------- podglad ----------
+    // ---------- preview ----------
     function renderDetail() {
       var r = recs[selIdx];
       if (!r) { detail.replaceChildren(h('p', { class: 'muted empty', text: t('history.detail.none') })); return; }
       var m = modeOf(r), d = r._d, same = r.raw_text === r.final_text;
-      // Deck: przelacznik Koncowy/Surowy tylko gdy teksty sie roznia (wpis z identycznymi tekstami zawsze pokazuje koncowy)
+      // Deck: the Final/Raw toggle only when the texts differ (an entry with identical texts always shows the final one)
       var showRaw = tab === 'raw' && !(DECK && same), txt = showRaw ? r.raw_text : r.final_text;
       var tabs = DECK && same ? null : UI.segmented([{ value: 'final', label: t('history.tab.final') }, { value: 'raw', label: t('history.tab.raw') }], tab, t('history.tab'), function (v) { tab = v; renderDetail(); });
       var delArmed = false, timer, del;
-      if (DECK) {   // ikona kosza po prawej; nazwa przez aria-label i title, po pierwszym naciśnięciu widać też napis potwierdzenia
+      if (DECK) {   // Deck: trash icon on the right; name via aria-label and title, after the first press the confirmation caption is visible too
         del = h('button', { type: 'button', class: 'btn btn-danger hist-del', 'aria-label': t('history.delete'), title: t('history.delete') },
           UI.icon('trash'), h('span', { class: 'hist-del-label', text: t('history.delete.confirm') }));
       } else del = UI.button(t('history.delete'), { kind: 'danger', icon: 'trash' });
@@ -241,7 +241,7 @@
       }, function (e) { UI.toast(String(e && (e.detail || e.message) || e)); });
     }
 
-    // ---------- ladowanie ----------
+    // ---------- loading ----------
     function updateCount() {
       count.textContent = query ? plural(total, 'history.found') : plural(total, 'history.count');
       foot.textContent = hasMore() ? t('history.loaded', { n: recs.length.toLocaleString('pl-PL'), total: total.toLocaleString('pl-PL') }) : '';
@@ -276,16 +276,16 @@
     search.addEventListener('input', function () { clearTimeout(searchTimer); searchTimer = setTimeout(function () { query = search.value; reset(); }, 150); });
     search.addEventListener('keydown', function (e) {
       if (e.key === 'ArrowDown' && recs.length) { e.preventDefault(); goto(Math.max(0, selIdx)); }
-      else if (e.key === 'Escape' && search.value && !DECK) {   // Deck: B = wyjscie z pola bez utraty wartosci (padnav.js)
+      else if (e.key === 'Escape' && search.value && !DECK) {   // Deck: B = leave the field without losing the value (padnav.js)
         search.value = ''; clearTimeout(searchTimer); query = ''; reset(); }
     });
-    // wydajnosc: znaczniki do pomiaru z testow (performance.now przy pierwszym renderze)
+    // performance: markers for measurement from tests (performance.now at the first render)
     var t0 = performance.now();
     Bridge.listModes().then(function (f) { f.modes.forEach(function (m) { modes[m.id] = m; }); return reset(); }).then(function () {
       root.dataset.firstRenderMs = String(Math.round(performance.now() - t0));
     });
-    // nowy wpis (z demona okna albo z uslugi diktilo run przez most, TASK-65.2): odswiez liste bez restartu okna.
-    // Nie wyrywa uzytkownika, ktory przewinal liste albo wybral starszy wpis - wtedy nowy wpis pojawi sie po ponownym wejsciu na ekran.
+    // new entry (from the window daemon or from the `diktilo run` service via the bridge, TASK-65.2): refresh the list without restarting the window.
+    // Does not yank the user who scrolled the list or chose an older entry - then the new entry appears after re-entering the screen.
     var offResult = Bridge.on('result', function () {
       if (!ready || loading || list.scrollTop > 0 || selIdx > 0) return;
       reset();

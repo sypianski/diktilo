@@ -1,6 +1,6 @@
-//! Okno jako interfejs usługi `diktilo` (TASK-65.1) i stosowanie zmian ustawień (TASK-65.4) —
-//! bez okna, bez prawdziwego systemd: atrapa [`ServiceManager`] „uruchamia” usługę biorąc
-//! `daemon.lock` w katalogu testu (jak `diktilo run`) i zapamiętuje config wczytany przy starcie.
+//! The window as the interface of the `diktilo` service (TASK-65.1) and applying settings changes (TASK-65.4) —
+//! without a window, without real systemd: a [`ServiceManager`] stub "starts" the service by taking
+//! `daemon.lock` in the test directory (like `diktilo run`) and remembers the config read at startup.
 
 use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
@@ -33,7 +33,7 @@ struct Inner {
     starts: AtomicUsize,
     restarts: AtomicUsize,
     held: Mutex<Option<DaemonLock>>,
-    /// `hotkey` z configu wczytanego przy każdym (re)starcie „usługi”.
+    /// `hotkey` from the config read on every (re)start of the "service".
     seen: Mutex<Vec<String>>,
 }
 
@@ -81,8 +81,8 @@ impl ServiceManager for FakeSystemd {
     fn restart(&self) -> BoxFut<'_, Result<(), String>> {
         Box::pin(async move {
             self.0.restarts.fetch_add(1, Ordering::SeqCst);
-            *self.0.held.lock().unwrap() = None; // usługa kończy się…
-            self.boot_later(); // …i wstaje, czytając config od nowa
+            *self.0.held.lock().unwrap() = None; // the service exits…
+            self.boot_later(); // …and comes up, reading the config anew
             Ok(())
         })
     }
@@ -175,7 +175,7 @@ async fn until(mut f: impl FnMut() -> bool, ms: u64) -> bool {
     f()
 }
 
-/// TASK-65.1 AC1: tryb tylko-interfejs nie startuje demona i nie bierze `daemon.lock`.
+/// TASK-65.1 AC1: interface-only mode does not start the daemon and does not take `daemon.lock`.
 #[tokio::test]
 async fn interface_only_never_starts_daemon_nor_takes_lock() {
     let e = env("only");
@@ -187,12 +187,12 @@ async fn interface_only_never_starts_daemon_nor_takes_lock() {
     assert_eq!(st["forced"], true);
     assert_eq!(st["running"], false);
     assert_eq!(st["activity"], "stopped");
-    // żadnej blokady: plik nie powstał, a „usługa” może ją wziąć
+    // no lock: the file was not created, and the "service" can take it
     assert!(!e.lock_dir.join(DAEMON_LOCK_FILE).exists());
     assert!(e.core.control_sender().is_none(), "okno podpięło demona");
     let lock = DaemonLock::acquire_in(&e.lock_dir).expect("okno trzyma blokadę");
     drop(lock);
-    // przyciski: usługa nie działa → NotRunning (nie własny demon)
+    // buttons: the service is not running → NotRunning (not its own daemon)
     assert!(matches!(
         e.gui.dispatch("start_recording", json!(null)).await,
         Err(CommandError::NotRunning)
@@ -207,8 +207,8 @@ async fn interface_only_never_starts_daemon_nor_takes_lock() {
     let _ = std::fs::remove_dir_all(&e.dir);
 }
 
-/// TASK-65.1 AC2: desktop, blokada zajęta → okno jest interfejsem tamtego demona: stan usługi
-/// zgodny z `stato.json` (na żywo), bez jednorazowego błędu „już działa” i bez fałszywego „Gotowy”.
+/// TASK-65.1 AC2: desktop, lock held → the window is the interface of that daemon: the service state
+/// matches `stato.json` (live), with no one-off "already running" error and no false „Gotowy” ("Ready").
 #[tokio::test]
 async fn busy_lock_in_desktop_mode_follows_the_running_daemon() {
     let e = env("busy");
@@ -230,7 +230,7 @@ async fn busy_lock_in_desktop_mode_follows_the_running_daemon() {
     assert_eq!(st["control"], false, "bez FIFO ctl przyciski nie działają");
     let svc = e.gui.dispatch("get_service", json!(null)).await.unwrap();
     assert_eq!(svc["running"], true);
-    // nagranie w usłudze → `state: recording` i podgląd na żywo w kanale okna
+    // recording in the service → `state: recording` and a live preview in the window channel
     write_stato(&e.bridge, "nagrywam", 2, json!({ "podglad": "ala ma" }));
     assert!(
         until(
@@ -260,7 +260,7 @@ async fn busy_lock_in_desktop_mode_follows_the_running_daemon() {
         "jednorazowy błąd „już działa” zamiast stanu: {seen:?}"
     );
     assert_eq!(e.core.current_state(), RecordingState::Recording);
-    // demon zniknął → „nie działa”
+    // the daemon is gone → "not running"
     drop(held);
     assert!(
         until(
@@ -274,8 +274,8 @@ async fn busy_lock_in_desktop_mode_follows_the_running_daemon() {
     let _ = std::fs::remove_dir_all(&e.dir);
 }
 
-/// TASK-65.1 AC3: „Uruchom usługę” idzie przez warstwę menedżera usługi (w powłoce: D-Bus
-/// systemd `StartUnit diktilo.service`), a okno widzi, że usługa wstała.
+/// TASK-65.1 AC3: „Uruchom usługę” ("Start the service") goes through the service manager layer (in the shell: D-Bus
+/// systemd `StartUnit diktilo.service`), and the window sees that the service came up.
 #[tokio::test]
 async fn start_service_goes_through_the_service_manager() {
     let e = env("start");
@@ -305,7 +305,7 @@ async fn start_service_goes_through_the_service_manager() {
     let _ = std::fs::remove_dir_all(&e.dir);
 }
 
-/// Bez interfejsu (własny demon) `start_service` jest odrzucane, `get_service` mówi „własny demon”.
+/// Without an interface (its own daemon) `start_service` is rejected, `get_service` says "own daemon".
 #[tokio::test]
 async fn own_daemon_window_has_no_service_bar() {
     let e = env("own");
@@ -318,7 +318,7 @@ async fn own_daemon_window_has_no_service_bar() {
     let _ = std::fs::remove_dir_all(&e.dir);
 }
 
-/// TASK-65.1 (d): Nagrywaj / Zakończ / Anuluj w trybie interfejsu → FIFO `ctl` mostu.
+/// TASK-65.1 (d): Record / Finish / Cancel (Nagrywaj / Zakończ / Anuluj) in interface mode → the bridge's `ctl` FIFO.
 #[tokio::test]
 async fn record_buttons_write_to_bridge_fifo() {
     let e = env("ctl");
@@ -349,14 +349,17 @@ async fn record_buttons_write_to_bridge_fifo() {
     }
     let mut buf = String::new();
     let _ = reader.read_to_string(&mut buf);
-    assert_eq!(buf, "start wpisz\nstop\ncancel\n");
-    // nikt nie czyta kolejki → NotRunning, okno nie wisi
+    // every line ends with the source tag (`z=…`, for the service's journal) — compare the commands alone
+    let commands: Vec<&str> = buf.lines().map(|l| l.split(" z=").next().unwrap()).collect();
+    assert_eq!(commands, ["start wpisz", "stop", "cancel"]);
+    assert!(buf.lines().all(|l| l.contains(" z=")), "{buf}");
+    // nobody reads the queue → NotRunning, the window does not hang
     drop(reader);
     assert!(matches!(
         e.gui.dispatch("start_recording", json!(null)).await,
         Err(CommandError::NotRunning)
     ));
-    // zwykły plik zamiast FIFO nie jest nadpisywany
+    // a regular file instead of a FIFO is not overwritten
     std::fs::remove_file(&fifo).unwrap();
     std::fs::write(&fifo, "x").unwrap();
     assert!(e
@@ -378,7 +381,7 @@ struct Applied {
     h: tokio::task::JoinHandle<()>,
 }
 
-/// Usługa „działa” (atrapa wzięła blokadę), okno w trybie tylko-interfejs z krótkimi czasami.
+/// The service "runs" (the stub took the lock), the window in interface-only mode with short times.
 fn applied_env(tag: &str, stan: &str) -> Applied {
     let e = env(tag);
     let fake = FakeSystemd::new(&e.lock_dir, &e.core.paths().config);
@@ -427,7 +430,7 @@ fn apply(got: &Sink) -> String {
         .unwrap_or_default()
 }
 
-/// TASK-65.4 AC1: zapis w oknie → usługa (restart przez menedżera) ma nową wartość, bez ręcznej akcji.
+/// TASK-65.4 AC1: a write in the window → the service (restarted via the manager) has the new value, with no manual action.
 #[tokio::test]
 async fn saved_setting_reaches_the_service() {
     let a = applied_env("apply", "bezczynny");
@@ -441,7 +444,7 @@ async fn saved_setting_reaches_the_service() {
     assert_eq!(a.fake.0.restarts.load(Ordering::SeqCst), 1);
     assert_eq!(a.fake.0.seen.lock().unwrap().last().unwrap(), "F8");
     assert_eq!(a.e.gui.service_status().apply, ApplyStatus::Applied);
-    // seria zapisów (pole po polu) = jeden restart
+    // a series of writes (field by field) = one restart
     save_hotkey(&a.e.gui, "F7").await;
     save_hotkey(&a.e.gui, "F6").await;
     assert!(
@@ -459,8 +462,8 @@ async fn saved_setting_reaches_the_service() {
     let _ = std::fs::remove_dir_all(&a.e.dir);
 }
 
-/// TASK-65.4 AC2+AC3: zapis w trakcie nagrania nie restartuje usługi (dyktowanie trwa), okno
-/// pokazuje „czeka”; po powrocie do bezczynności zmiana jest stosowana.
+/// TASK-65.4 AC2+AC3: a write during recording does not restart the service (dictation continues), the window
+/// shows „czeka” ("waiting"); after returning to idle the change is applied.
 #[tokio::test]
 async fn save_during_recording_waits_for_idle() {
     let a = applied_env("rec", "nagrywam");
@@ -495,7 +498,7 @@ async fn save_during_recording_waits_for_idle() {
     let _ = std::fs::remove_dir_all(&a.e.dir);
 }
 
-/// Sonda blokady: wolna po zwolnieniu (stary plik z pid nie udaje działającej usługi).
+/// Lock probe: free after release (an old file with a pid does not pretend to be a running service).
 #[test]
 fn probe_lock_sees_flock_without_taking_it() {
     let dir = tmp("probe");
@@ -508,7 +511,7 @@ fn probe_lock_sees_flock_without_taking_it() {
             pid: Some(std::process::id())
         }
     );
-    // sonda nie przeszkadza: druga próba wzięcia dalej widzi właściciela
+    // the probe does not interfere: a second attempt to take it still sees the owner
     assert!(DaemonLock::acquire_in(&dir).is_err());
     drop(held);
     assert!(path.exists());

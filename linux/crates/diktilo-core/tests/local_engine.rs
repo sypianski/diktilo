@@ -1,5 +1,5 @@
-//! Silnik lokalny (TASK-48): atrapa `whisper-server` (skrypt sh) + atrapa HTTP na
-//! ręcznym `TcpListener`. Bez prawdziwego whisper.cpp; test na żywo: `local_live` (#[ignore]).
+//! Local engine (TASK-48): a `whisper-server` stub (sh script) + an HTTP stub on a
+//! hand-written `TcpListener`. No real whisper.cpp; live test: `local_live` (#[ignore]).
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -13,7 +13,7 @@ use diktilo_core::local_engine::{Engine, LocalConfig, LocalEngine, INFERENCE_PAT
 use diktilo_core::realtime::{RealtimeConfig, RealtimeSession, TranscriptSource, SAMPLE_RATE};
 
 // ---------------------------------------------------------------------------
-// Atrapa HTTP whisper-servera
+// Whisper-server HTTP stub
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
@@ -103,7 +103,7 @@ fn serve(mut conn: TcpStream, seen: &Mutex<Vec<Req>>, reply: &str) {
 }
 
 // ---------------------------------------------------------------------------
-// Fałszywy proces whisper-server
+// Fake whisper-server process
 // ---------------------------------------------------------------------------
 
 struct Fake {
@@ -113,7 +113,7 @@ struct Fake {
 }
 
 impl Fake {
-    /// Skrypt zapisuje argumenty i PID, a potem `body` (domyślnie: śpi jak serwer).
+    /// The script writes the arguments and PID, then `body` (default: sleeps like a server).
     fn new(tag: &str, body: &str) -> Self {
         let dir = std::env::temp_dir().join(format!("diktilo-local-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -150,7 +150,7 @@ impl Fake {
         };
         cfg.engine = Engine::Local;
         let mut c = LocalConfig::from_config(&cfg);
-        c.port_precheck = false; // atrapa HTTP już zajmuje port
+        c.port_precheck = false; // the HTTP stub already occupies the port
         c.start_timeout = Duration::from_secs(5);
         c
     }
@@ -178,7 +178,7 @@ impl Drop for Fake {
     }
 }
 
-/// Proces nie istnieje — ani żywy, ani jako zombie (wpis w /proc znika dopiero po `wait`).
+/// The process does not exist — neither alive nor as a zombie (the /proc entry disappears only after `wait`).
 fn gone(pid: u32) -> bool {
     !Path::new(&format!("/proc/{pid}")).exists()
 }
@@ -194,7 +194,7 @@ fn wait_gone(pid: u32) -> bool {
     false
 }
 
-/// „Mowa”: sinus 440 Hz o amplitudzie 8000.
+/// "Speech": a 440 Hz sine with amplitude 8000.
 fn speech(secs: f32) -> Vec<i16> {
     let n = (SAMPLE_RATE as f32 * secs) as usize;
     (0..n)
@@ -205,14 +205,14 @@ fn speech(secs: f32) -> Vec<i16> {
         .collect()
 }
 
-/// „Cisza”: szum tła o szczycie 100 (< `silence_peak` 600).
+/// "Silence": background noise with a peak of 100 (< `silence_peak` 600).
 fn silence(secs: f32) -> Vec<i16> {
     let n = (SAMPLE_RATE as f32 * secs) as usize;
     (0..n).map(|i| ((i % 201) as i16) - 100).collect()
 }
 
 // ---------------------------------------------------------------------------
-// Testy
+// Tests
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
@@ -252,7 +252,7 @@ async fn fake_server_start_health_transcribe_and_shutdown() {
     assert!(body.contains("name=\"response_format\"\r\n\r\njson"));
     assert!(body.contains("name=\"language\"\r\n\r\npl"));
 
-    // drugie nagranie — ten sam proces
+    // second recording — the same process
     engine.transcribe(&speech(1.0)).await.unwrap();
     assert_eq!(fake.pids().len(), 1);
 
@@ -276,7 +276,7 @@ async fn silence_never_reaches_model() {
     assert_eq!(engine.transcribe(&[]).await.unwrap(), "");
     assert!(mock.posts().is_empty(), "cisza nie trafiła do modelu");
 
-    // to samo przez sesję w trybie lokalnym
+    // the same through a session in local mode
     let mut rc = RealtimeConfig::new("http://127.0.0.1:1", "x");
     rc.local = Some(engine.clone());
     let mut s = RealtimeSession::start(rc).await;
@@ -305,7 +305,7 @@ async fn idle_shutdown_with_manual_clock_and_restart() {
     assert!(!engine.reap_idle(), "jeszcze nie minęło 300 s");
     assert!(engine.is_running());
 
-    // wygaszacz (zadanie w tle na tym samym zegarze) sam zamyka proces
+    // the idle reaper (a background task on the same clock) closes the process itself
     clock.advance(Duration::from_secs(80));
     tokio::time::sleep(Duration::from_millis(50)).await;
     clock.advance(Duration::from_secs(80));
@@ -316,7 +316,7 @@ async fn idle_shutdown_with_manual_clock_and_restart() {
     assert!(!engine.is_running(), "proces wygaszony po bezczynności");
     assert!(wait_gone(pid), "bez zombie");
 
-    // następne nagranie — nowy proces
+    // next recording — a new process
     assert_eq!(engine.transcribe(&speech(1.0)).await.unwrap(), "tekst");
     let pid2 = engine.pid().unwrap();
     assert_ne!(pid, pid2);
@@ -346,7 +346,7 @@ async fn crashing_server_reports_stderr_and_upgrade_hint() {
         "crash",
         "echo 'error: unknown argument: --inference-path' >&2\nexit 1",
     );
-    // port bez nasłuchu — inaczej atrapa odpowiedziałaby na /health
+    // a port with no listener — otherwise the stub would answer /health
     let port = TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
@@ -401,7 +401,7 @@ async fn missing_binary_and_model_give_polish_hints() {
         .ensure_started()
         .unwrap_err()
         .to_string();
-    // (o ile w PATH nie ma prawdziwego whisper-server)
+    // (unless there is a real whisper-server in PATH)
     if !e.contains("brak modelu") {
         assert!(e.contains("brew install whisper-cpp"), "{e}");
     }
@@ -420,13 +420,13 @@ async fn missing_binary_and_model_give_polish_hints() {
     assert!(fake.pids().is_empty(), "nic nie uruchomiono");
 }
 
-/// TASK-84 (PC-012): model domyślny bez pliku w cache HF i w starym miejscu → komunikat z
-/// poleceniem zapisującym do cache z przypiętym commitem; nic nie startuje.
+/// TASK-84 (PC-012): the default model with no file in the HF cache and in the old location → a message with
+/// a command that saves to the cache with a pinned commit; nothing starts.
 #[tokio::test]
 async fn missing_default_model_gives_hf_cache_hint() {
     let fake = Fake::sleeping("defmodel");
     let mut cfg = fake.config(1);
-    cfg.model = String::new(); // model domyślny
+    cfg.model = String::new(); // default model
     let env = diktilo_core::model_cache::CacheEnv {
         hf_hub_cache: Some(fake.dir.join("hf-hub")),
         home: Some(fake.dir.join("home")),
@@ -466,7 +466,7 @@ async fn local_session_live_preview_and_final() {
     let mock = HttpMock::spawn("podgląd i finał");
     let fake = Fake::sleeping("session");
     let engine = LocalEngine::new(fake.config(mock.port));
-    // speaches pod martwym adresem: w trybie lokalnym nikt się z nim nie łączy
+    // speaches at a dead address: in local mode nobody connects to it
     let mut rc = RealtimeConfig::new("http://127.0.0.1:1", "x");
     rc.local = Some(engine.clone());
     let mut s = RealtimeSession::start(rc).await;
@@ -492,6 +492,24 @@ async fn local_session_live_preview_and_final() {
     engine.shutdown();
 }
 
+/// `engine = "local"`: long recordings and `diktilo transcribe` (chunks, without a session) also go to
+/// the local model; the server address must never receive the recording.
+#[tokio::test]
+async fn local_engine_chunks_never_go_to_the_server() {
+    let mock = HttpMock::spawn("tekst lokalny");
+    let server = HttpMock::spawn("tekst z serwera");
+    let fake = Fake::sleeping("chunks");
+    let engine = LocalEngine::new(fake.config(mock.port));
+    let mut rc = RealtimeConfig::new(format!("http://127.0.0.1:{}", server.port), "x");
+    rc.local = Some(engine.clone());
+    let text = diktilo_core::app::retranscribe(&rc, &speech(1.0)).await.unwrap();
+    assert_eq!(text, "tekst lokalny");
+    let t = diktilo_core::realtime::transcribe_fallback(&rc, &speech(1.0)).await.unwrap();
+    assert_eq!((t.text.as_str(), t.source), ("tekst lokalny", TranscriptSource::Local));
+    assert!(server.posts().is_empty(), "nagranie nie idzie do serwera");
+    engine.shutdown();
+}
+
 #[test]
 fn app_realtime_config_selects_engine() {
     let cfg = Config::default();
@@ -506,7 +524,7 @@ fn app_realtime_config_selects_engine() {
     assert_eq!(local.config().port, 18080);
 }
 
-/// Na Decku z prawdziwym whisper-server (AC3 TASK-48):
+/// On the Deck with a real whisper-server (AC3 of TASK-48):
 /// `DIKTILO_LIVE_WAV=mowa-24k-mono.wav [DIKTILO_LOCAL_MODEL=…] [DIKTILO_LOCAL_SERVER=…]
 ///  cargo test --test local_engine local_live -- --ignored --nocapture`
 #[tokio::test]

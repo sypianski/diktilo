@@ -1,13 +1,13 @@
-// Walidacja i drobna logika po stronie UI. Odwzorowuje (po polsku, tymi samymi komunikatami) walidacje rdzenia Rust:
+// Validation and small logic on the UI side. Mirrors (in Polish, with the same messages) the validation of the Rust core:
 // Config::validate (config.rs), ModesFile::validate / validate_target (modes.rs), util::fold / util::slug.
-// Uzywana przez formularze (natychmiastowa informacja zwrotna) ORAZ przez MOCK (jako "backend"); autorytatywna
-// walidacja zawsze zostaje w Rust (set_config / add_mode ... zwracaja liste bledow pol).
+// Used by the forms (immediate feedback) AND by the MOCK (as the "backend"); authoritative
+// validation always stays in Rust (set_config / add_mode ... return a list of field errors).
 (function () {
   var MASK = '***';
   var TOKENS = ['{date}', '{time}', '{datetime}', '{slug}'];
   var LEGACY_STATE = '.local/state/diktilo';
 
-  // util::fold: wielkosc liter + diakrytyki PL/EO/zachodnie
+  // util::fold: letter case + PL/EO/western diacritics
   var FOLD = { 'ą': 'a', 'á': 'a', 'à': 'a', 'â': 'a', 'ä': 'a', 'ã': 'a', 'å': 'a', 'ć': 'c', 'ç': 'c', 'č': 'c', 'ĉ': 'c',
     'ę': 'e', 'é': 'e', 'è': 'e', 'ê': 'e', 'ë': 'e', 'ě': 'e', 'í': 'i', 'ì': 'i', 'î': 'i', 'ï': 'i', 'ł': 'l',
     'ń': 'n', 'ñ': 'n', 'ň': 'n', 'ó': 'o', 'ò': 'o', 'ô': 'o', 'ö': 'o', 'õ': 'o', 'ś': 's', 'š': 's', 'ŝ': 's',
@@ -37,7 +37,7 @@
     'NUMLOCK', 'SCROLLLOCK', 'RIGHTCTRL', 'SYSRQ', 'PRINT', 'PRINTSCREEN', 'RIGHTALT', 'ALTGR', 'HOME', 'UP', 'PAGEUP', 'PRIOR', 'LEFT',
     'RIGHT', 'END', 'DOWN', 'PAGEDOWN', 'NEXT', 'INSERT', 'DELETE', 'DEL', 'PAUSE', 'LEFTMETA', 'LEFTSUPER', 'RIGHTMETA', 'RIGHTSUPER', 'COMPOSE', 'MENU'];
   function normKey(s) { return s.trim().toUpperCase().replace(/[\s_-]/g, ''); }
-  // HotkeySpec::parse (przyblizenie): "Ctrl+Alt+Space", "F9", "KEY_F9"; zwraca komunikat bledu albo null
+  // HotkeySpec::parse (approximation): "Ctrl+Alt+Space", "F9", "KEY_F9"; returns an error message or null
   function hotkeyError(s) {
     var parts = String(s == null ? '' : s).split('+').map(function (p) { return p.trim(); });
     if (parts.some(function (p) { return !p; })) return 'niepoprawny skrót: pusty człon w „' + s + '” (przykład: "Ctrl+Alt+Space")';
@@ -46,7 +46,7 @@
     var ok = /^[A-Z0-9]$/.test(key) || /^F([1-9]|1[0-9]|2[0-4])$/.test(key) || HK_NAMES.indexOf(key) >= 0;
     return ok ? null : 'niepoprawny skrót: nieznany klawisz „' + parts[parts.length - 1] + '”';
   }
-  // Zdarzenie klawiatury -> napis skrótu ("Ctrl+Alt+Space"); null dla samego modyfikatora
+  // Keyboard event -> shortcut string ("Ctrl+Alt+Space"); null for a lone modifier
   function hotkeyFromEvent(e) {
     var k = e.key; if (['Control', 'Alt', 'Shift', 'Meta', 'AltGraph'].indexOf(k) >= 0) return null;
     var names = { ' ': 'Space', 'Enter': 'Enter', 'Escape': 'Esc', 'ArrowUp': 'Up', 'ArrowDown': 'Down', 'ArrowLeft': 'Left', 'ArrowRight': 'Right', 'Backspace': 'Backspace', 'Tab': 'Tab', 'PageUp': 'PageUp', 'PageDown': 'PageDown' };
@@ -67,12 +67,12 @@
   function E(field, message) { return { field: field, message: message }; }
   function clen(s) { return Array.from(String(s == null ? '' : s)).length; }
 
-  // Limity list slownika (config.rs: MAX_REPLACEMENTS / MAX_REPLACEMENT_ORIGINAL_CHARS / MAX_REPLACEMENT_CHARS / MAX_FILLER_WORDS / MAX_FILLER_WORD_CHARS,
-  // vocabulary.rs: MAX_VOCABULARY / MAX_VOCABULARY_TERM_CHARS); test UI porownuje je ze zrodlem Rust.
+  // Limits of the vocabulary lists (config.rs: MAX_REPLACEMENTS / MAX_REPLACEMENT_ORIGINAL_CHARS / MAX_REPLACEMENT_CHARS / MAX_FILLER_WORDS / MAX_FILLER_WORD_CHARS,
+  // vocabulary.rs: MAX_VOCABULARY / MAX_VOCABULARY_TERM_CHARS); the UI test compares them with the Rust source.
   var LIM = { replacements: 1000, replOrig: 500, replTo: 2000, filler: 1000, fillerWord: 100, vocabulary: 2000, term: 80 };
 
-  // config::is_safe_audio_device — SEMANTYCZNA lista dozwolonych (nie czarna lista znakow): ciag ALSA
-  // "tee:null,|polecenie,raw" / "file:/sciezka" w `arecord -D` uruchamia polecenie albo nadpisuje plik.
+  // config::is_safe_audio_device — a SEMANTIC allowlist (not a character blocklist): an ALSA string
+  // "tee:null,|command,raw" / "file:/path" in `arecord -D` runs a command or overwrites a file.
   var ALSA_DEVICE_PREFIXES = ['hw', 'plughw', 'default', 'sysdefault', 'front', 'rear', 'center_lfe', 'side', 'surround40',
     'surround51', 'surround71', 'iec958', 'dsnoop', 'pulse', 'pipewire', 'usbstream'];
   var AUDIO_DEVICE_MESSAGE = 'niedozwolona nazwa urządzenia audio — podaj nazwę węzła PipeWire/PulseAudio z `pw-cli ls Node` ' +
@@ -86,7 +86,7 @@
     return ALSA_DEVICE_PREFIXES.indexOf(d.slice(0, i).toLowerCase()) >= 0 && /^[A-Za-z0-9._=,:@+-]*$/.test(d.slice(i + 1));
   }
 
-  // Config::validate. Klucz rowny MASK ("***") znaczy "zachowaj zapisany" i jest poprawny po stronie UI (rdzen go odmaskowuje).
+  // Config::validate. A key equal to MASK ("***") means "keep the saved one" and is valid on the UI side (the core unmasks it).
   function validateConfig(c, opts) {
     var errs = [], strictMask = opts && opts.strictMask;
     if (!urlOk(c.speaches_url, ['http', 'https'])) errs.push(E('speaches_url', 'adres speaches musi zaczynać się od http:// lub https://'));
@@ -189,7 +189,7 @@
     return errs;
   }
 
-  // modes::render_filename: {date} 2026-10-07, {time} 14-05-09, {datetime} date_time, {slug} slug(text, 40) + rozszerzenie
+  // modes::render_filename: {date} 2026-10-07, {time} 14-05-09, {datetime} date_time, {slug} slug(text, 40) + extension
   function renderFilename(tpl, d, text, format) {
     var p = function (n) { return String(n).padStart(2, '0'); };
     var date = d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()), time = p(d.getHours()) + '-' + p(d.getMinutes()) + '-' + p(d.getSeconds());
@@ -197,10 +197,10 @@
     return name + '.' + (format === 'plain_text' ? 'txt' : 'md');
   }
 
-  // ---- Slownik i zamiany (ekran Slownik): walidacja JEDNEJ pozycji przy polu. Zwraca {field, message} albo null.
-  // `list` = dotychczasowa lista (zamiany: pary [oryginal, zamiennik]; terminy i wypelniacze: napisy), `skip` = indeks edytowanej pozycji.
-  // Reguly jak Config::validate (limity) i vocabulary::is_valid_term (niepusty, bez znakow sterujacych, <= 80 znakow);
-  // duplikaty (bez wielkosci liter i diakrytykow) to dodatkowa ochrona UI, rdzen je scala.
+  // ---- Vocabulary and replacements (the Slownik screen): validation of ONE item at the field. Returns {field, message} or null.
+  // `list` = the current list (replacements: pairs [original, replacement]; terms and filler words: strings), `skip` = index of the item being edited.
+  // Rules as in Config::validate (limits) and vocabulary::is_valid_term (non-empty, no control characters, <= 80 characters);
+  // duplicates (ignoring letter case and diacritics) are an extra UI safeguard, the core merges them.
   function dupIndex(list, key, skip, pick) {
     var k = fold(key);
     for (var i = 0; i < list.length; i++) if (i !== skip && fold(pick(list[i])) === k) return i;
@@ -240,7 +240,7 @@
     return null;
   }
 
-  // Pole bledu "modes[id].name" -> "name"; "targets[x].directory" -> "directory"; "speaches_url" -> "speaches_url"
+  // Error field "modes[id].name" -> "name"; "targets[x].directory" -> "directory"; "speaches_url" -> "speaches_url"
   function fieldKey(f) { var i = String(f).lastIndexOf('.'); return i >= 0 ? f.slice(i + 1) : f; }
 
   window.Validate = { MASK: MASK, TOKENS: TOKENS, fold: fold, slug: slug, slugId: slugId, hotkeyError: hotkeyError, hotkeyFromEvent: hotkeyFromEvent,

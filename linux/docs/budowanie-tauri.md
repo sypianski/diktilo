@@ -1,7 +1,7 @@
 # Budowanie okna Tauri v2 dla Steam Decka (TASK-46)
 
 Spike z 2026-10-07. Cel: binarek okna Tauri v2 (`src-tauri/`) na **x86_64 / SteamOS**,
-budowany z VPS my-vps (**aarch64**, Ubuntu 24.04, bez roota). Wszystkie tezy
+budowany z VPS serwer deweloperski (**aarch64**, Ubuntu 24.04, bez roota). Wszystkie tezy
 poniżej mają dowód — polecenie i jego wynik. Gdzie dowodu brak, jest to napisane.
 
 ## TL;DR
@@ -33,9 +33,9 @@ poniżej mają dowód — polecenie i jego wynik. Gdzie dowodu brak, jest to nap
 
 Uwaga do opisu taska: VPS nie jest „bez nagłówków webkit2gtk” — ma je, tylko dla
 aarch64. Dlatego Tauri buduje się tu natywnie dla aarch64 (tak powstał lokalny build
-Butiko w `~/aparati/steamdeck/app-store`), ale to nie uruchomi się na Decku.
+Butiko w `~/utensili/butiko`), ale to nie uruchomi się na Decku.
 
-Precedens: **Butiko** (`~/aparati/steamdeck/app-store`, Tauri 2 na Decku jako
+Precedens: **Butiko** (`~/utensili/butiko`, Tauri 2 na Decku jako
 AppImage). Jego `CLAUDE.md` dokumentuje (2026-10-02): Docker+qemu na VPS segfaultuje
 na rustc, AppImage x86_64 buduje GitHub Actions (`ubuntu-22.04`), a pod gamescope
 WebKitGTK potrzebuje `WEBKIT_DISABLE_DMABUF_RENDERER=1` („inaczej czarne okno”).
@@ -260,5 +260,5 @@ Potem test okna (Desktop Mode): skopiować `diktilo-okno` albo chudy AppImage do
    (`WEBKIT_DISABLE_DMABUF_RENDERER`, `WEBKIT_DISABLE_COMPOSITING_MODE`).
 6. Ampersand, issue #193 „AppImage launches with white screen … EGL_BAD_PARAMETER” —
    https://zff.dev/Ampersand/app/issues/193 ; WebKit Bugzilla — https://bugs.webkit.org/show_bug.cgi?id=238513
-7. Butiko (lokalnie): `~/aparati/steamdeck/app-store/CLAUDE.md`, `decyzje/PC-001-*.md`,
+7. Butiko (lokalnie): `~/utensili/butiko/CLAUDE.md`, `decyzje/PC-001-*.md`,
    `docker/Dockerfile`, `.github/workflows/build.yml`.

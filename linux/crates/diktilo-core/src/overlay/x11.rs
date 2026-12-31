@@ -1,9 +1,9 @@
-//! Okno nakładki w gamescope: pełnoekranowe, przezroczyste (ARGB 32), oznaczone jako
-//! `GAMESCOPE_EXTERNAL_OVERLAY`. Obraz pigułki trafia do niego przez `PutImage` (tylko
-//! prostokąt pigułki, nie cały ekran).
+//! The overlay window in gamescope: fullscreen, transparent (ARGB 32), marked as
+//! `GAMESCOPE_EXTERNAL_OVERLAY`. The pill image reaches it via `PutImage` (only
+//! the pill rectangle, not the whole screen).
 //!
-//! Okno nie przyjmuje dotyku ani klawiszy (pusty region wejścia z rozszerzenia SHAPE), więc
-//! nawet gdyby ktoś włączył nakładkę poza gamescope, nie zasłoni kliknięć.
+//! The window accepts neither touch nor keys (an empty input region from the SHAPE extension), so
+//! even if someone enabled the overlay outside gamescope, it would not block clicks.
 
 use x11rb::connection::{Connection, RequestConnection};
 use x11rb::protocol::shape::{ConnectionExt as _, SK, SO};
@@ -64,7 +64,7 @@ impl Window {
         conn.change_property32(PropMode::REPLACE, win, overlay, AtomEnum::CARDINAL, &[1])?;
         let opacity = conn.intern_atom(false, b"_NET_WM_WINDOW_OPACITY")?.reply()?.atom;
         conn.change_property32(PropMode::REPLACE, win, opacity, AtomEnum::CARDINAL, &[u32::MAX])?;
-        // brak SHAPE nie przeszkadza: gamescope i tak nie przekazuje wejścia do overlayu
+        // no SHAPE is no problem: gamescope does not pass input to the overlay anyway
         let _ = conn.shape_rectangles(SO::SET, SK::INPUT, ClipOrdering::UNSORTED, win, 0, 0, &[]);
         let gc = conn.generate_id()?;
         conn.create_gc(gc, win, &CreateGCAux::new())?;
@@ -82,8 +82,8 @@ impl Window {
         self.screen_w
     }
 
-    /// Pokazuje okno (jeśli ukryte) i wkleja klatkę. Wielkie obrazy idą kawałkami wierszy,
-    /// bo pojedyncze żądanie X ma limit długości.
+    /// Shows the window (if hidden) and pastes the frame. Large images go in row chunks,
+    /// because a single X request has a length limit.
     pub fn put(&mut self, frame: &Frame) -> Res<()> {
         if !self.mapped {
             self.conn.map_window(self.win)?;
@@ -113,8 +113,8 @@ impl Window {
         Ok(())
     }
 
-    /// Niszczy okno i zamyka połączenie. Samo `unmap` nie wystarcza: gamescope zostawiał na
-    /// ekranie ostatni obraz zdjętego okna `GAMESCOPE_EXTERNAL_OVERLAY`; zniszczone znika.
+    /// Destroys the window and closes the connection. `unmap` alone is not enough: gamescope left on
+    /// the screen the last image of the removed `GAMESCOPE_EXTERNAL_OVERLAY` window; a destroyed one disappears.
     pub fn close(self) {
         let _ = self.conn.destroy_window(self.win);
         let _ = self.conn.flush();

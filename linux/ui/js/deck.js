@@ -1,16 +1,16 @@
-// Tryb Deck (TASK-65.5): układ 1280x800 bez przewijania. Klasę .deck na <html> ustawia js/deck-init.js;
-// tu są klocki, których ekrany używają tylko w tym trybie (desktop ich nie dotyka):
-// - Deck.paged(content, opts): treść dzielona na strony przełączane przyciskami (Poprzednia/Następna, PageUp/PageDown).
-//   Strona kończy się zawsze między elementami (BREAK), nigdy w połowie wiersza; fokus na elemencie z innej strony
-//   (strzałki/pad, Tab) sam przełącza stronę. Widok ma overflow:hidden i przesuwa się tylko programowo (bez paska).
-// - Deck.tabs(sections, opts): zakładki sekcji (pionowe: Ustawienia; poziome: Tryby | Cele zapisu), każda sekcja w Deck.paged.
-// - Deck.textPager(el): długi tekst (podgląd Historii) dzielony na strony całych linii.
+// Deck mode (TASK-65.5): a 1280x800 layout without scrolling. The .deck class on <html> is set by js/deck-init.js;
+// here are the building blocks that screens use only in this mode (desktop does not touch them):
+// - Deck.paged(content, opts): content split into pages switched with buttons (Poprzednia/Następna (Previous/Next), PageUp/PageDown).
+//   A page always ends between elements (BREAK), never in the middle of a row; focus on an element from another page
+//   (arrows/gamepad, Tab) switches the page by itself. The view has overflow:hidden and moves only programmatically (no scrollbar).
+// - Deck.tabs(sections, opts): section tabs (vertical: Settings; horizontal: Modes | Write targets), each section in Deck.paged.
+// - Deck.textPager(el): long text (the History preview) split into pages of whole lines.
 (function () {
   var on = document.documentElement.classList.contains('deck');
   var h = UI.h, t = I18n.t;
-  // granice stron: tylko na górnej krawędzi tych elementów (liść = element bez takich potomków nie może być przecięty)
+  // page boundaries: only at the top edge of these elements (a leaf = an element without such descendants cannot be cut)
   var BREAK = '.screen-header, .section-title, .sub-title, .section-head, .setting-row, .mode-card, .list > li, .form-actions, .form-error, .lead, .feature-head, .feature-note, .card, p, .empty';
-  // elementy niepodzielne: strona nigdy nie tnie ich w środku (ich potomkowie nie są granicami)
+  // indivisible elements: a page never cuts them in the middle (their descendants are not boundaries)
   var ATOMIC = '.setting-row, .mode-card, .list > li, .form-actions, .screen-header, .sub-title, .section-head, .feature-head, .hrow';
   var remembered = {};
 
@@ -23,7 +23,7 @@
     return { el: bar, prev: prev, next: next, label: label };
   }
 
-  // ---------- strony ----------
+  // ---------- pages ----------
   function paged(content, opts) {
     opts = opts || {};
     var view = h('div', { class: 'deck-view' }, content);
@@ -55,8 +55,8 @@
         while (s + avail < H && guard++ < 200) {
           var best = -1;
           tops.forEach(function (y) { if (y > s && y <= s + avail && y > best && clean(y)) best = y; });
-          if (best < 0) best = s + avail;   // element wyższy niż strona: twarde cięcie
-          // podtytuł nie zostaje sam na dole strony: cięcie przed nim, gdy tuż pod nim zaczyna się następny element (Ustawienia: grupa "Zaawansowane")
+          if (best < 0) best = s + avail;   // an element taller than a page: a hard cut
+          // a subtitle does not stay alone at the bottom of a page: cut before it when the next element starts right below it (Settings: the "Zaawansowane" (Advanced) group)
           var sub = cands.filter(function (c) { return c.el.matches('.sub-title') && c.top > s && c.bottom <= best && best - c.bottom < 40; })[0];
           if (sub) best = sub.top;
           pages.push(best); s = best;
@@ -90,7 +90,7 @@
       }
     }
     function schedule() { if (!raf) raf = requestAnimationFrame(layout); }
-    // fokus na elemencie z innej strony (strzałki, Tab) przełącza stronę; przeglądarka przewija przy focus() — wracamy na granicę strony
+    // focus on an element from another page (arrows, Tab) switches the page; the browser scrolls on focus() — we return to the page boundary
     content.addEventListener('focusin', function (e) {
       var y = Math.round(e.target.getBoundingClientRect().top - content.getBoundingClientRect().top);
       var p = pageOf(y); if (p !== cur) apply(p); else view.scrollTop = pages[cur];
@@ -106,12 +106,12 @@
     return { el: host, view: view, go: go, refresh: schedule, get page() { return cur; }, get count() { return pages.length; } };
   }
 
-  // ---------- zakładki sekcji ----------
-  // Domyślnie pionowe (Ustawienia: lista po lewej). opts.horizontal = poziomy pasek (Tryby | Cele zapisu): pasek jest pierwszym wierszem
-  // fokusu, a ←/→ na zakładce przełączają zakładki (padnav: wybór zakładki podąża za fokusem). Dodanie kolejnej zakładki (np. Słownik) =
-  // dopisanie sekcji do `sections` i tytułu do opts.titles.
-  // opts.titles: tytuły zamiast .section-title sekcji; opts.external: pasek (`tabs.list`) wstawia wywołujący (np. do nagłówka ekranu),
-  // host zawiera wtedy tylko panele.
+  // ---------- section tabs ----------
+  // Vertical by default (Settings: a list on the left). opts.horizontal = a horizontal bar (Modes | Write targets): the bar is the first row
+  // of focus, and ←/→ on a tab switch tabs (padnav: the tab choice follows focus). Adding another tab (e.g. Vocabulary) =
+  // adding a section to `sections` and a title to opts.titles.
+  // opts.titles: titles instead of the section's .section-title; opts.external: the bar (`tabs.list`) is inserted by the caller (e.g. into the screen header),
+  // the host then contains only panels.
   function tabs(sections, opts) {
     opts = opts || {};
     var horiz = !!opts.horizontal;
@@ -137,7 +137,7 @@
     return { el: host, list: list, select: select, tabs: btns, pagers: items.map(function (x) { return x.pager; }), get selected() { return +host.dataset.tab; } };
   }
 
-  // ---------- tekst stronicowany całymi liniami ----------
+  // ---------- text paged by whole lines ----------
   function textPager(el) {
     var bar = pagerBar(function () { go(page - 1); }, function () { go(page + 1); });
     bar.el.classList.add('deck-pager-sm');
@@ -168,7 +168,7 @@
     });
     var sched = function () { if (!raf) raf = requestAnimationFrame(layout); };
     if (window.ResizeObserver) new ResizeObserver(sched).observe(wrap);
-    if (window.MutationObserver) new MutationObserver(sched).observe(el, { childList: true, characterData: true, subtree: true });   // nowy tekst = nowe strony
+    if (window.MutationObserver) new MutationObserver(sched).observe(el, { childList: true, characterData: true, subtree: true });   // new text = new pages
     requestAnimationFrame(layout);
     return wrap;
   }

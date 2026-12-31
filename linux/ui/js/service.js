@@ -1,12 +1,12 @@
-// Pasek stanu uslugi diktilo (TASK-65.1/65.4) w #status-slot paska bocznego.
-// Okno bez wlasnego demona (tryb tylko-interfejs albo dziala inny demon) jest interfejsem uslugi systemd:
-// pokazuje dziala/nie dziala/nagrywa/rozpoznaje, przycisk "Uruchom usluge" i stan stosowania zmian ustawien.
-// Z wlasnym demonem (desktop jak dotad) slot zostaje pusty.
+// diktilo service status bar (TASK-65.1/65.4) in the sidebar's #status-slot.
+// A window without its own daemon (interface-only mode, or another daemon is running) is an interface of the systemd service:
+// it shows running/not running/recording/recognising, a "Uruchom usluge" (Start the service) button and the state of applying settings changes.
+// With its own daemon (desktop as before) the slot stays empty.
 (function () {
   var h = UI.h, t = I18n.t;
   var status = null, subs = [];
 
-  // klucz etykiety stanu uslugi
+  // service state label key
   function key(s) {
     if (!s.running) return s.starting ? 'service.starting' : 'service.stopped';
     return 'service.activity.' + s.activity;
@@ -22,7 +22,7 @@
     }
   }
 
-  // Deck: pasek 96 px mieści tylko kropkę i jedno słowo; pełny komunikat i przycisk to baner nad treścią każdego ekranu (TASK-66, 7a).
+  // Deck: the 96 px bar fits only a dot and one word; the full message and the button are a banner above the content of every screen (TASK-66, 7a).
   var deck = !!(window.Deck && Deck.on), banner = null;
   function bannerEl() { if (!banner) { banner = h('div', { class: 'svc-banner', id: 'svc-banner', role: 'status', 'aria-live': 'polite', hidden: true }); } return banner; }
   function shortKey(s) {
@@ -75,15 +75,15 @@
   }
 
   Bridge.on('service', set);
-  Bridge.getService().then(set, function () { /* stary rdzen bez get_service: brak paska */ });
+  Bridge.getService().then(set, function () { /* old core without get_service: no bar */ });
 
   window.Service = {
     get: function () { return status; },
     render: render,
     bannerEl: bannerEl,
-    // subskrypcja zmian; zwraca funkcje wyrejestrowujaca
+    // change subscription; returns an unregistering function
     on: function (f) { subs.push(f); if (status) f(status); return function () { subs = subs.filter(function (x) { return x !== f; }); }; },
-    // etykieta stanu nagrywania w trybie interfejsu (bez falszywego "Gotowy", gdy usluga nie dziala)
+    // recording state label in interface mode (without a false "Gotowy" (Ready) when the service is not running)
     stateLabel: function (state) {
       var s = status;
       if (!s || !s.interface) return null;

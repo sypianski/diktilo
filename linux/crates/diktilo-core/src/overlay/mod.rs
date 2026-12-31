@@ -1,18 +1,18 @@
-//! Nakładka stanu dyktowania na ekranie Steam Decka w trybie Gaming (gamescope).
+//! State overlay of dictation on the Steam Deck screen in Gaming mode (gamescope).
 //!
-//! W trybie Gaming nie ma powiadomień pulpitu, a dźwięk bywa niesłyszalny (głośnik
-//! Bluetooth), więc u góry ekranu rysuje się pigułka jak panel „Notch” z klienta na Maka:
-//! kropka stanu z licznikiem, fala dźwięku reagująca na głos i — od razu w trakcie mówienia —
-//! tekst transkrypcji (do trzech linii), a po wyniku gotowy tekst jeszcze przez chwilę.
+//! In Gaming mode there are no desktop notifications, and sound can be inaudible (a Bluetooth
+//! speaker), so a pill is drawn at the top of the screen like the "Notch" panel from the Mac client:
+//! a state dot with a counter, a sound wave reacting to the voice and — right while speaking —
+//! the transcription text (up to three lines), and after the result the finished text for a moment longer.
 //!
-//! * [`model`] — zdarzenia rdzenia → stan (czysta logika),
-//! * [`render`] — stan → bufor pikseli (`tiny-skia` + `ab_glyph`, czcionka Alegreya Sans),
-//! * [`x11`] — okno z `GAMESCOPE_EXTERNAL_OVERLAY` i `PutImage`,
-//! * [`anchor`] + [`herdr`] — w Konsole z Herdrem pigułka siada dokładnie na polu tekstowym
-//!   Claude Code (siatka terminala + układ Herdra z VPS przez SSH).
+//! * [`model`] — core events → state (pure logic),
+//! * [`render`] — state → pixel buffer (`tiny-skia` + `ab_glyph`, Alegreya Sans font),
+//! * [`x11`] — a window with `GAMESCOPE_EXTERNAL_OVERLAY` and `PutImage`,
+//! * [`anchor`] + [`herdr`] — in Konsole with Herdr the pill sits exactly on the Claude Code
+//!   text field (terminal grid + the Herdr layout from the VPS over SSH).
 //!
-//! Wszystko w osobnym wątku, który czyta ten sam strumień zdarzeń co most `stato.json`.
-//! Brak wyświetlacza = ponowna próba co [`RECONNECT`], nigdy błąd.
+//! All in a separate thread that reads the same event stream as the `stato.json` bridge.
+//! No display = retry every [`RECONNECT`], never an error.
 
 pub mod anchor;
 pub mod herdr;
@@ -34,83 +34,83 @@ use model::{Model, Note};
 use render::Renderer;
 use theme::ThemeBook;
 
-/// Plik z własnymi barwami obok `config.toml` (patrz [`theme`]).
+/// File with custom colours next to `config.toml` (see [`theme`]).
 const THEME_FILE: &str = "kolory.toml";
 
-/// Wyświetlacz Steama w gamescope (osobno od `:1` aplikacji).
+/// Steam's display in gamescope (separate from the app's `:1`).
 pub const DEFAULT_DISPLAY: &str = ":0";
-/// Odstęp klatek przy widocznej pigułce (~20/s: tyle co zdarzenia `Level`).
+/// Frame interval while the pill is visible (~20/s: as many as `Level` events).
 const FRAME: Duration = Duration::from_millis(50);
-/// Odstęp sprawdzania zdarzeń, gdy nic nie widać.
+/// Event-check interval when nothing is visible.
 const IDLE: Duration = Duration::from_millis(100);
 const RECONNECT: Duration = Duration::from_secs(2);
-/// Po zmapowaniu okna gamescope potrzebuje chwili, zanim pokaże pierwszą klatkę
-/// (sprawdzone prototypem na Decku) — pierwsze klatki rysowane są i tak ponownie.
+/// After the window is mapped gamescope needs a moment before it shows the first frame
+/// (verified with a prototype on the Deck) — the first frames are drawn again anyway.
 const MAP_SETTLE: Duration = Duration::from_millis(300);
-/// Górna granica `overlay_map_settle_ms` (dłużej nie ma sensu — nakładka pojawiłaby się za późno).
+/// Upper bound of `overlay_map_settle_ms` (longer makes no sense — the overlay would appear too late).
 const MAP_SETTLE_MAX_MS: u64 = 1000;
-/// Odstęp między powtórzeniami pustej klatki przy chowaniu pigułki.
+/// Interval between repeats of the empty frame while hiding the pill.
 const CLEAR_SETTLE: Duration = Duration::from_millis(80);
-/// Odstęp między obrotami pętli, gdy czekamy na układ Herdra.
+/// Interval between loop turns while waiting for the Herdr layout.
 const POLL_WHILE_WAITING: Duration = Duration::from_millis(10);
-/// Jak długo w Konsole nic nie rysujemy, czekając na układ Herdra (SSH ~0,4 s, a ssh poddaje się
-/// po `ConnectTimeout` = 2 s, więc czekamy trochę dłużej niż on); po tym czasie zwykła pigułka.
-/// Bez tego u góry ekranu mignęłaby pigułka, zanim pojawi się pole.
+/// How long in Konsole we draw nothing while waiting for the Herdr layout (SSH ~0.4 s, and ssh gives up
+/// after `ConnectTimeout` = 2 s, so we wait slightly longer than it); after that time, a plain pill.
+/// Without this the pill would flash at the top of the screen before the field appears.
 const FIELD_WAIT: Duration = Duration::from_millis(2500);
 
-/// Odstęp między kontrolami pola w trakcie nagrania (liczony od końca poprzedniej kontroli;
-/// kontrola to xdotool + zapytanie do Herdra przez żywą sesję, ~0,1–0,3 s).
+/// Interval between field checks during recording (counted from the end of the previous check;
+/// a check is xdotool + a query to Herdr over a live session, ~0.1–0.3 s).
 const RECHECK: Duration = Duration::from_millis(300);
 
-/// Wynik kontroli pola w trakcie nagrania: czy nakładka nadal stoi tam, gdzie jest pole.
+/// Result of a field check during recording: does the overlay still stand where the field is.
 #[derive(Debug, Clone, PartialEq)]
 enum Recheck {
-    /// Pole w tym samym miejscu.
+    /// The field is in the same place.
     Same,
-    /// Pole gdzie indziej (inny rozmiar okna lub czcionki, pole urosło), ale odczytane pewnie.
+    /// The field is elsewhere (different window or font size, the field grew), but read reliably.
     Moved(Probed),
-    /// Brak pewności: inna aplikacja z fokusem (`class`), Herdr bez pola albo bez odpowiedzi,
-    /// siatka nieczytelna. Nakładka wraca do zwykłej pigułki.
+    /// No certainty: another app has focus (`class`), Herdr without a field or without an answer,
+    /// unreadable grid. The overlay returns to a plain pill.
     Lost { class: Option<String> },
 }
 
-/// Ustawienia dopasowania do pola tekstowego w Herdrze (z configu: `overlay_herdr_*`).
+/// Settings for fitting to the text field in Herdr (from the config: `overlay_herdr_*`).
 #[derive(Debug, Clone, Default)]
 pub struct Options {
-    /// Host SSH z Herdrem (np. `myvps`); `None` = zawsze zwykła pigułka u góry.
+    /// SSH host with Herdr (e.g. `ibn`); `None` = always a plain pill at the top.
     pub herdr_host: Option<String>,
-    /// Przesunięcie chromu Herdra w komórkach (kolumny, rzędy); `None` = z różnicy rozmiarów.
+    /// Offset of the Herdr chrome in cells (columns, rows); `None` = from the size difference.
     pub chrome: Option<[u32; 2]>,
-    /// Korekta lewego górnego rogu siatki terminala względem okna (piksele).
+    /// Correction of the terminal grid's top-left corner relative to the window (pixels).
     pub grid_origin: Option<[i32; 2]>,
-    /// Ile czekać po zmapowaniu okna nakładki, zanim pojawi się pierwsza klatka (ms); `None` =
-    /// [`MAP_SETTLE`]. Za krótko → pierwsza klatka może zginąć i nakładki nie widać.
+    /// How long to wait after the overlay window is mapped before the first frame appears (ms); `None` =
+    /// [`MAP_SETTLE`]. Too short → the first frame may be lost and the overlay is not seen.
     pub map_settle_ms: Option<u64>,
 }
 
-/// Pole tekstowe w pikselach ekranu razem z tekstem, który już w nim jest.
+/// Text field in screen pixels together with the text already in it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Probed {
     pub field: Field,
-    /// Wiersze wpisane przez użytkownika przed nagraniem (patrz [`herdr::typed_text`]).
+    /// Rows typed by the user before recording (see [`herdr::typed_text`]).
     pub typed: Vec<String>,
 }
 
-/// Wyznacza pole tekstowe dla okna z fokusem; działa w osobnym wątku (SSH trwa).
+/// Determines the text field for the focused window; runs in a separate thread (SSH takes a while).
 type Anchorer = Arc<dyn Fn() -> Option<Probed> + Send + Sync>;
 
-/// Uruchamia wątek nakładki. Kończy się z zamknięciem kanału zdarzeń (albo procesu).
+/// Starts the overlay thread. Ends when the event channel (or the process) closes.
 pub fn spawn(display: &str, rx: Receiver<Event>) {
     spawn_with(display, rx, Options::default())
 }
 
-/// Jak [`spawn`], z dopasowaniem do Herdra według `opts`.
+/// Like [`spawn`], with fitting to Herdr according to `opts`.
 pub fn spawn_with(display: &str, rx: Receiver<Event>, opts: Options) {
     spawn_with_notes(display, rx, opts, None);
 }
 
-/// Jak [`spawn_with`], z kanałem komunikatów panelu fidbeku (patrz [`Note`]). Panel rysuje się
-/// zamiast pigułki, w każdej aplikacji (bez sondy pola w Herdrze).
+/// Like [`spawn_with`], with a channel of feedback-panel messages (see [`Note`]). The panel is drawn
+/// instead of the pill, in every app (without probing the field in Herdr).
 pub fn spawn_with_notes(display: &str, rx: Receiver<Event>, opts: Options, notes: Option<mpsc::Receiver<Note>>) {
     let display = display.to_owned();
     let _ = std::thread::Builder::new()
@@ -118,11 +118,11 @@ pub fn spawn_with_notes(display: &str, rx: Receiver<Event>, opts: Options, notes
         .spawn(move || {
             let book = ThemeBook::load(&theme_path());
             let focused = || focus::focused_app_class_with(&focus::SystemRunner);
-            // barwy terminala z schematu, który Konsole ma teraz, nie z tabeli na sztywno
+            // terminal colours from the scheme Konsole has now, not from a hard-coded table
             let terminal = || theme::live_terminal_theme(&focus::SystemRunner, focus::APP_DISPLAY);
             let slot: Arc<herdr::SessionSlot> = Arc::default();
             if let Some(host) = opts.herdr_host.clone() {
-                // sesja z Herdrem otwarta z góry: pierwsze nagranie nie czeka na połączenie
+                // Herdr session opened in advance: the first recording does not wait for the connection
                 let slot = slot.clone();
                 let _ = std::thread::Builder::new().name("diktilo-overlay-warm".into()).spawn(move || {
                     let t = Instant::now();
@@ -138,8 +138,8 @@ pub fn spawn_with_notes(display: &str, rx: Receiver<Event>, opts: Options, notes
                 let rewarming = Arc::new(AtomicBool::new(false));
                 Arc::new(move || {
                     let probed = probe_field(&focus::SystemRunner, &host, &opts, Some(&slot));
-                    // sesja padła przy tym zapytaniu: nową otwieramy od razu w tle, a nie dopiero
-                    // przy następnym nagraniu (które zapłaciłoby za połączenie ~0,5–1,6 s)
+                    // the session died on this query: we open a new one right away in the background, not only
+                    // at the next recording (which would pay for the connection ~0.5–1.6 s)
                     if !herdr::session_ready(&slot) && !rewarming.swap(true, Ordering::AcqRel) {
                         let (slot, host, rewarming) = (slot.clone(), host.clone(), rewarming.clone());
                         let _ = std::thread::Builder::new().name("diktilo-overlay-warm".into()).spawn(move || {
@@ -157,8 +157,8 @@ pub fn spawn_with_notes(display: &str, rx: Receiver<Event>, opts: Options, notes
         });
 }
 
-/// Siatka okna z fokusem + układ Herdra → prostokąt pola w pikselach ekranu.
-/// `None` = to nie Herdr z polem `❯` albo coś zawiodło (wtedy zwykła pigułka).
+/// Focused window's grid + Herdr layout → the field rectangle in screen pixels.
+/// `None` = it is not Herdr with a `❯` field or something failed (then a plain pill).
 pub fn probe_field(
     runner: &dyn focus::CommandRunner,
     host: &str,
@@ -186,7 +186,7 @@ pub fn probe_field(
         return None;
     };
     let field = anchor::field_for(&grid, layout.pane, layout.area, input, opts.chrome);
-    // bez `layout:?` — w nim jest wpisany przez użytkownika tekst, a log nie jest na niego miejscem
+    // no `layout:?` — it contains text typed by the user, and the log is no place for it
     tracing::debug!(
         "nakładka: siatka {grid:?}, pane {:?}, pole {field:?}, wpisanych wierszy: {}",
         layout.pane,
@@ -195,9 +195,9 @@ pub fn probe_field(
     field.map(|field| Probed { field, typed: layout.typed })
 }
 
-/// Kontrola pola w trakcie nagrania. Najpierw tanie sprawdzenie fokusu (inna aplikacja niż
-/// terminal → od razu [`Recheck::Lost`], bez pytania Herdra), potem pełna sonda tak jak na starcie.
-/// Wynik sondy: to samo miejsce → [`Recheck::Same`], inne → [`Recheck::Moved`], brak → `Lost`.
+/// Field check during recording. First a cheap focus check (an app other than the
+/// terminal → immediately [`Recheck::Lost`], without asking Herdr), then a full probe as at start.
+/// Probe result: the same place → [`Recheck::Same`], a different one → [`Recheck::Moved`], none → `Lost`.
 fn recheck(focused: &dyn Fn() -> Option<String>, probe: &dyn Fn() -> Option<Probed>, current: &Field) -> Recheck {
     let class = focused();
     if class.as_deref() != Some("konsole") {
@@ -210,9 +210,9 @@ fn recheck(focused: &dyn Fn() -> Option<String>, probe: &dyn Fn() -> Option<Prob
     }
 }
 
-/// Stosuje wynik kontroli do modelu. `Lost` zrzuca pole i dobiera barwy do aplikacji, która ma
-/// teraz fokus (w terminalu nadal żywy motyw Konsole, np. Tokyo Night), a okna, które same pokazują
-/// stan nagrania, wyciszają pigułkę jak na starcie. Po fazie nagrania/przetwarzania nic nie robi.
+/// Applies the check result to the model. `Lost` drops the field and picks colours for the app that now
+/// has focus (in the terminal the live Konsole theme, e.g. Tokyo Night), and windows that show
+/// the recording state themselves get a muted pill, as at start. After the recording/processing phase it does nothing.
 fn apply_recheck(
     model: &mut Model,
     verdict: Recheck,
@@ -245,14 +245,14 @@ fn theme_path() -> std::path::PathBuf {
         .unwrap_or_else(|| THEME_FILE.into())
 }
 
-/// Czy wstrzymać rysowanie, bo zapytanie o pole z `since` jeszcze trwa (i nie przekroczyło
+/// Whether to hold off drawing because the field query from `since` is still running (and has not exceeded
 /// [`FIELD_WAIT`]).
 fn waiting_for_field(since: Option<Instant>, now: Instant) -> bool {
     since.is_some_and(|t| now.saturating_duration_since(t) < FIELD_WAIT)
 }
 
-/// `focused` zwraca klasę okna z fokusem, `terminal` motyw z aktualnego schematu Konsole
-/// (w teście podstawiane, bez X i D-Bus).
+/// `focused` returns the class of the focused window, `terminal` the theme from the current Konsole scheme
+/// (substituted in the test, without X and D-Bus).
 #[allow(clippy::too_many_arguments)]
 fn worker(
     disp: &str,
@@ -273,12 +273,12 @@ fn worker(
     let mut next_connect = Instant::now();
     let mut warned = false;
     let mut pending: Option<(mpsc::Receiver<Option<Probed>>, Instant)> = None;
-    // kontrola pola w trakcie nagrania: zadanie w tle i termin następnego
+    // field check during recording: a background task and the deadline of the next one
     let mut checking: Option<mpsc::Receiver<Recheck>> = None;
     let mut next_recheck = Instant::now();
     loop {
         let now = Instant::now();
-        // komunikaty przed zdarzeniami: panel fidbeku zapowiada nagranie, zanim ruszy
+        // messages before events: the feedback panel announces the recording before it starts
         if let Some(n) = &notes {
             while let Ok(note) = n.try_recv() {
                 model.apply_note(&note, now);
@@ -288,9 +288,9 @@ fn worker(
             match rx.try_recv() {
                 Ok(ev) => {
                     let starts = Model::starts_recording(&ev);
-                    // przy panelu fidbeku barwy i pole Herdra są zbędne (panel ma własny wygląd)
+                    // with the feedback panel colours and the Herdr field are unnecessary (the panel has its own look)
                     let started = (starts && model.note.is_none()).then(|| {
-                        // tekst trafi do okna, które ma fokus teraz — dostosuj do niego barwy
+                        // the text goes to the window that has focus now — adapt the colours to it
                         let class = focused();
                         model.theme = book.for_class_live(class.as_deref(), terminal);
                         tracing::debug!("nakładka: okno z fokusem {class:?}");
@@ -298,19 +298,19 @@ fn worker(
                     });
                     model.apply(&ev, now);
                     if starts {
-                        // okno Diktilo samo pokazuje tekst na żywo (pole formularza) — pigułka by je zasłoniła
+                        // the Diktilo window shows live text itself (the form field) — the pill would cover it
                         model.suppressed = started.as_ref().is_some_and(|c| Model::is_own_window(c.as_deref()));
                     }
                     if starts {
-                        // spóźniona kontrola poprzedniego nagrania nie ma prawa ruszyć nowego pola
+                        // a late check of the previous recording has no right to move the new field
                         checking = None;
                     }
                     if starts && started.is_none() {
                         pending = None;
                     }
                     if let Some(class) = started {
-                        // nowe nagranie: porzuć spóźnioną odpowiedź poprzedniego; w Konsole
-                        // zapytaj o pole tekstowe (SSH do Herdra trwa, więc w tle)
+                        // new recording: drop the late answer of the previous one; in Konsole
+                        // ask for the text field (SSH to Herdr takes a while, so in the background)
                         pending = None;
                         if let (Some(a), Some("konsole")) = (&anchorer, class.as_deref()) {
                             let (tx, rx) = mpsc::channel();
@@ -354,9 +354,9 @@ fn worker(
                 Err(mpsc::TryRecvError::Disconnected) => pending = None,
             }
         }
-        // pole ustalone na starcie może przestać pasować (przełączenie aplikacji, zmiana rozmiaru
-        // terminala, ekranu, panelu w Herdrze): sprawdzamy je w tle co [`RECHECK`], a przy wątpliwości
-        // wracamy do zwykłej pigułki
+        // the field determined at start may stop fitting (app switch, resize of the
+        // terminal, screen, a panel in Herdr): we check it in the background every [`RECHECK`], and when in doubt
+        // return to a plain pill
         if let Some(rx) = &checking {
             match rx.try_recv() {
                 Ok(verdict) => {
@@ -385,8 +385,8 @@ fn worker(
 
         if !model.visible() {
             if let Some(mut w) = win.take() {
-                // pusta klatka, chwila na jej pokazanie (Xwayland przekazuje obraz przy kolejnych
-                // commitach), dopiero potem zniszczenie okna
+                // empty frame, a moment to show it (Xwayland passes the image on subsequent
+                // commits), only then destroy the window
                 if let Some(f) = renderer.clear_frame(w.screen_width()) {
                     for _ in 0..3 {
                         let _ = w.put(&f);
@@ -402,7 +402,7 @@ fn worker(
         if win.is_none() && Instant::now() >= next_connect {
             match x11::Window::open(disp) {
                 Ok(mut w) => {
-                    // pierwsza klatka tuż po map ginie — mapujemy pustą i dajemy chwilę
+                    // the first frame right after map is lost — we map an empty one and give a moment
                     let _ = w.put(&render::Frame {
                         x: 0,
                         y: 0,
@@ -426,7 +426,7 @@ fn worker(
             && model.review.is_none()
             && waiting_for_field(pending.as_ref().map(|(_, since)| *since), Instant::now());
         if let Some(w) = win.as_mut() {
-            // w oczekiwaniu na pole: tylko zmazanie tego, co zostało po poprzednim nagraniu
+            // while waiting for the field: only wiping what was left from the previous recording
             let frame = if holding {
                 renderer.clear_frame(w.screen_width())
             } else {
@@ -439,8 +439,8 @@ fn worker(
                 next_connect = Instant::now() + RECONNECT;
             }
         }
-        // w oczekiwaniu na pole zaglądamy do odpowiedzi częściej (nic się nie rysuje, więc kosztuje
-        // to tylko puste obroty), żeby pole pojawiło się zaraz po niej, a nie do 50 ms później
+        // while waiting for the field we peek at the answer more often (nothing is drawn, so it costs
+        // only empty turns), so the field appears right after it, not up to 50 ms later
         std::thread::sleep(if holding { POLL_WHILE_WAITING } else { FRAME });
     }
 }

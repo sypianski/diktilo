@@ -1,6 +1,6 @@
-//! TASK-49: wykrywanie padów (przykładowe `/proc/bus/input/devices`, atrapa
-//! `/sys/class/hidraw`), uprawnienia, okno z fokusem (`focus.rs` z fałszywym wykonawcą)
-//! i backend na plikach z syntetycznymi bajtami.
+//! TASK-49: gamepad detection (a sample `/proc/bus/input/devices`, a mock
+//! `/sys/class/hidraw`), permissions, the focused window (`focus.rs` with a fake executor)
+//! and a backend on files with synthetic bytes.
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -67,7 +67,7 @@ fn parses_dualsense_from_proc_devices() {
     assert!(devs[0].name.contains("DualSense"));
 }
 
-/// Zewnętrzny pad użytkownika na Decku (wpis z prawdziwego `/proc/bus/input/devices`).
+/// The user's external gamepad on the Deck (an entry from a real `/proc/bus/input/devices`).
 #[test]
 fn parses_8bitdo_from_proc_devices() {
     let proc = "I: Bus=0003 Vendor=2dc8 Product=310a Version=0111\n\
@@ -77,7 +77,7 @@ N: Name=\"8BitDo Ultimate 2C Wireless\"\nH: Handlers=event10 js0\nB: EV=20000b\n
     assert_eq!(devs[0].path.display().to_string(), "/dev/input/event10");
 }
 
-/// Atrapa `/sys/class/hidraw`: `hidrawN/device` → katalog urządzenia HID pod interfejsem USB.
+/// Mock `/sys/class/hidraw`: `hidrawN/device` → the HID device directory under the USB interface.
 fn fake_hidraw(root: &Path, name: &str, iface: &str, hid_id: &str) {
     let dev = root
         .join("devices/usb3/3-3")
@@ -142,13 +142,13 @@ fn permission_denied_gives_hint() {
     assert!(msg.contains("ACL"), "{msg}");
     assert!(msg.contains("grupy input"), "{msg}");
     assert!(msg.contains("event99"), "{msg}");
-    // brak urządzeń to nie błąd (hotplug), brak pliku = pominięcie
+    // no devices is not an error (hotplug), a missing file = skipped
     assert!(check_readable(vec![]).unwrap().is_empty());
     let gone = PadDevice::DeckHidraw(d.join("hidraw-nie-ma"));
     assert!(check_readable(vec![gone]).unwrap().is_empty());
 }
 
-/// Fałszywy wykonawca: (program, display) → odpowiedź; zapisuje wywołania.
+/// Fake executor: (program, display) → response; records the calls.
 struct Fake {
     xprop: Option<&'static str>,
     xdotool: Option<&'static str>,
@@ -189,15 +189,15 @@ fn focus_display_selection() {
     assert_eq!(focused_display_with(&none), None);
 }
 
-/// P3: obie semantyki braku atomu wyrażone jawnie w `focus.rs` (jedno źródło prawdy):
-/// pad/`focused_display` → `None` (= `$DISPLAY`), tryb `xdotool_gamescope` → `:0`;
-/// `paste::select_gamescope_display` zwraca dokładnie to samo co `focus`.
+/// P3: both semantics of a missing atom expressed explicitly in `focus.rs` (a single source of truth):
+/// pad/`focused_display` → `None` (= `$DISPLAY`), the `xdotool_gamescope` mode → `:0`;
+/// `paste::select_gamescope_display` returns exactly the same as `focus`.
 #[test]
 fn focus_gamescope_semantics_shared_with_paste() {
     let cases: [Option<&str>; 7] = [
         Some("GAMESCOPE_FOCUSED_APP(CARDINAL) = 769\n"),
         Some("GAMESCOPE_FOCUSED_APP(CARDINAL) = 1234567\n"),
-        Some("GAMESCOPE_FOCUSED_APP(CARDINAL) =\t1234567\n"), // tabulator przed liczbą
+        Some("GAMESCOPE_FOCUSED_APP(CARDINAL) =\t1234567\n"), // tab before the number
         Some("GAMESCOPE_FOCUSED_APP:  not found.\n"),
         Some(""),
         Some("  \n"),
@@ -231,7 +231,7 @@ fn focus_gamescope_semantics_shared_with_paste() {
             "{out:?}"
         );
     }
-    // tabulator: aplikacja na :1 (wcześniej paste.rs dzielił tylko po spacji → :0)
+    // tab: an app on :1 (earlier paste.rs split only on a space → :0)
     assert_eq!(
         diktilo_core::paste::select_gamescope_display(Some("X(CARDINAL) =\t42")),
         ":1"
@@ -278,7 +278,7 @@ async fn collect(backend: PadBackend, n: usize) -> Vec<HotkeyEvent> {
     out
 }
 
-/// Jak [`collect`], a potem sprawdza, że przez chwilę nic więcej nie przychodzi (np. akord, który nie ma dyktować).
+/// Like [`collect`], then checks that nothing more arrives for a while (e.g. a chord that is not supposed to dictate).
 async fn collect_exactly(backend: PadBackend, n: usize) -> Vec<HotkeyEvent> {
     let mut s = Box::new(backend)
         .start(HotkeySpec::parse("F9").unwrap())
@@ -297,7 +297,7 @@ async fn collect_exactly(backend: PadBackend, n: usize) -> Vec<HotkeyEvent> {
     out
 }
 
-/// Raport stanu Decka (64 B) z ustawionymi bitami (bajt, bit); View = (9, 4), ≡ = (9, 6).
+/// Deck state report (64 B) with set bits (byte, bit); View = (9, 4), ≡ = (9, 6).
 fn deck_report(bits: &[(usize, u8)]) -> Vec<u8> {
     let mut r = vec![0u8; DECK_REPORT_LEN];
     r[..3].copy_from_slice(&[0x01, 0x00, 0x09]);
@@ -327,7 +327,7 @@ async fn backend_evdev_file_toggle_ptt() {
         name: "DualSense".into(),
         path: p,
     });
-    // L3+R3 z przytrzymaniem (wbudowane domyślne od TASK-88 to View+Menu jako przełącznik)
+    // L3+R3 with a hold (the built-in default since TASK-88 is View+Menu as a toggle)
     let map = ButtonMap::from_json(
         r#"{"domyslnie": ["BTN_THUMBL", "BTN_THUMBR"], "tryb": {"domyslnie": "trzymaj"}}"#,
     )
@@ -346,8 +346,8 @@ async fn backend_deck_hidraw_file_toggle_mode_per_app() {
     let d = tmpdir("be-deck");
     let p = d.join("hidraw2");
     let mut data = Vec::new();
-    // Konsole: dwa stuknięcia View (9,4) — od PC-020 jak wszędzie (do 2026-11-28 View + ≡, wcześniej L2, przed TASK-88 △);
-    // raporty z pliku czytają się w mikrosekundach, więc puszczenie mieści się w progu stuknięcia
+    // Konsole: two View taps (9,4) — since PC-020 like everywhere (until 2026-11-28 View + ≡, earlier L2, before TASK-88 △);
+    // reports from a file are read in microseconds, so the release fits within the tap threshold
     for bits in [&[(9, 4)][..], &[][..], &[(9, 4)][..], &[][..]] {
         data.extend(deck_report(bits));
     }
@@ -369,23 +369,23 @@ async fn backend_deck_hidraw_file_toggle_mode_per_app() {
     );
 }
 
-/// PC-020: na Decku z `push_to_talk` dyktuje stuknięcie View (`Tap` przy puszczeniu), także w Konsole; akord
-/// View + ≡ (w jednym raporcie i po kolei) i samo ≡ nic nie robią.
+/// PC-020: on the Deck with `push_to_talk` a View tap dictates (`Tap` on release), also in Konsole; the chord
+/// View + ≡ (in one report and one after another) and ≡ alone do nothing.
 #[tokio::test]
 async fn backend_deck_view_tap_dictates_and_view_menu_chord_is_free() {
     let d = tmpdir("be-deck-tap");
     let (view, menu) = ((9, 4), (9, 6));
     let mut data = Vec::new();
     for bits in [
-        &[view, menu][..], // akord w jednym raporcie
+        &[view, menu][..], // a chord in one report
         &[][..],
-        &[view][..], // akord po kolei: View, potem ≡, puszczone w odwrotnej kolejności
+        &[view][..], // a chord one after another: View, then ≡, released in the opposite order
         &[view, menu][..],
         &[menu][..],
         &[][..],
-        &[menu][..], // samo ≡ (stuknięcie to klawiatura z frapo, nie dyktowanie)
+        &[menu][..], // ≡ alone (a tap is the keyboard from frapo, not dictation)
         &[][..],
-        &[view][..], // stuknięcie View = jedyne dyktowanie
+        &[view][..], // a View tap = the only dictation
         &[][..],
     ] {
         data.extend(deck_report(bits));

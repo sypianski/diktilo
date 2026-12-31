@@ -1,4 +1,4 @@
-//! Parser opisu skrótu (TASK-41): kody evdev, modyfikatory, `preferred_trigger` XDG.
+//! Shortcut description parser (TASK-41): evdev codes, modifiers, XDG `preferred_trigger`.
 
 use diktilo_core::hotkey::{HotkeySpec, Modifiers};
 

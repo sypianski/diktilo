@@ -1,97 +1,83 @@
-# Diktilo dla Linuksa (Steam Deck)
+# Diktilo for Linux / Steam Deck
 
-Klient dyktowania push-to-talk dla Steam Decka (Rust): skrót/przycisk -> nagranie ->
-speaches (Whisper) -> LLM -> wklejenie tekstu do aktywnego okna. Szczegóły techniczne: `CLAUDE.md`,
-pakowanie: `docs/pakowanie.md`.
+*[Polski](README.pl.md)*
 
-**Zakres v1: tylko Desktop Mode (KDE Plasma).** Instalacja jest w całości w `$HOME`,
-bez roota i bez `pacman`.
+Dictation for the Steam Deck: tap **View**, speak, tap **View** again, and the text is typed into the field you are
+in. It works in Gaming mode and in Desktop mode. Speech is recognised on the Deck itself (Whisper, on the GPU) or
+on your own server. No account is needed.
 
-## 1. Dostarczenie paczki na Decka
+## Install on the Steam Deck
 
-Repo `linux/` nie ma jeszcze remote'a, więc `git pull` na Decku nie działa. Na komputerze z kodem:
+You need SteamOS 3, about 900 MB of free space and an internet connection for the first setup. No `sudo`, no
+developer mode; SteamOS updates do not remove it, because everything is in your home directory.
 
-```bash
-bash scripts/make-source-tarball.sh          # dist/diktilo-linux-<wersja>.tar.gz + .sha256
-bash scripts/build-release-x86_64.sh         # opcjonalnie: gotowy binarek dist/diktilo-x86_64-linux-musl
-```
+1. Switch to Desktop mode (Steam → Power → Switch to Desktop) and open **Konsole**.
+2. Download the package and its checksum from the
+   [releases page](https://github.com/sypianski/diktilo/releases) (`diktilo-deck-…-x86_64.tar.gz` and `.sha256`),
+   then:
 
-Przenieś na Decka (Desktop Mode) jednym ze sposobów:
+   ```bash
+   cd ~/Downloads
+   sha256sum -c diktilo-deck-*-x86_64.tar.gz.sha256
+   tar xzf diktilo-deck-*-x86_64.tar.gz
+   cd diktilo-deck-*-x86_64/
+   ./install.sh
+   ```
 
-* `scp` przez Tailscale: `scp dist/diktilo-linux-*.tar.gz deck@<ip-tailscale>:~/` (na Decku musi działać `sshd`);
-* pendrive / karta SD;
-* inny sposób przesyłania plików, jaki masz (np. Warehouse/Flatpak do wygodnego kopiowania — opcjonalnie).
+3. Answer three questions: where speech is recognised, which model to download, and the language you dictate in.
+   - **On this device**: recordings never leave the Deck. The model (574 MB) is downloaded once from Hugging Face.
+   - **On my own server**: give the address of an OpenAI-compatible server, for example
+     [speaches](https://github.com/speaches-ai/speaches) in your home network or VPN.
 
-Na Decku (Konsole):
+The service starts immediately and with every session.
 
-```bash
-cd ~ && sha256sum -c diktilo-linux-*.tar.gz.sha256   # jeśli przeniosłeś też sumę
-tar xzf diktilo-linux-*.tar.gz && cd diktilo-linux-*/
-# jeśli masz gotowy binarek: skopiuj go tu jako ./diktilo (chmod +x)
-```
+## Use
 
-## 2. Instalacja
+Put the cursor in a text field, **tap View** (shorter than 0.4 s), speak, **tap View** again. A bar at the top of the
+screen shows that the Deck is listening, and then the text. Holding View does nothing, so it stays usable in games.
 
-```bash
-bash scripts/install-deck.sh --dry-run   # podgląd
-bash scripts/install-deck.sh
-```
+- The first dictation after a break takes a few seconds longer, because the model has to be loaded.
+- In Desktop mode text is typed only into X11 (XWayland) windows.
+- A game that treats letters as controls will receive them as key presses. Dictate only in text fields.
+- Test the microphone: `diktilo record-test 5`. Test recognition: `diktilo transcribe /tmp/diktilo-test.wav`.
+- Log: `journalctl --user -u diktilo -f`.
 
-Skrypt: użyje `./diktilo` (albo zbuduje ze źródeł — `--install-rust`, jeśli brak `cargo`),
-zainstaluje `~/.local/bin/diktilo`, utworzy `~/.config/diktilo/config.toml` **tylko jeśli nie istnieje**,
-doda unit `~/.config/systemd/user/diktilo.service` (bez włączania) i wpis w menu aplikacji,
-a na końcu wypisze brakujące narzędzia i kroki ręczne. Ponowne uruchomienie jest bezpieczne
-(aktualizuje binarek, nie rusza configu). Usunięcie: `bash scripts/install-deck.sh --uninstall` (config zostaje).
+If `diktilo` is not found, use the full path: `~/.local/bin/diktilo`.
 
-Brakujące narzędzia (`wl-copy`, `wtype`/`ydotool`, `xclip`/`xdotool`, `notify-send`, `pw-record`) skrypt
-tylko raportuje. Bez zmiany systemu: pojedyncze binarki w `~/.local/bin`, Flatpak/distrobox;
-ostateczność: `sudo steamos-readonly disable` + `pacman` — aktualizacje SteamOS to cofają.
+## Settings
 
-## 3. Konfiguracja
+`diktilo setup --force` asks the questions again (the old file is kept). All settings are in
+`~/.config/diktilo/config.toml`, described in [config.example.toml](docs/config.example.toml) (in Polish); after a
+change run `systemctl --user restart diktilo`.
 
-Edytuj `~/.config/diktilo/config.toml`: `speaches_url` (domyślnie serwer przez Tailscale),
-`llm_endpoint`, `llm_api_key` (nie commituj!), `hotkey` (domyślnie `F9`), `hotkey_mode`
-(`push_to_talk` / `toggle`). Podgląd: `diktilo run --print-config`.
-Backend skrótu `evdev` (gdy portal GlobalShortcuts nie działa) wymaga:
-`sudo usermod -aG input deck` + ponowne zalogowanie.
+Correcting the text with a language model is off. To turn it on, set `llm_endpoint`, `llm_model` and `llm_api_key`:
+the recognised text is then sent to that address.
 
-## 4. Pierwszy test
+## Update and remove
 
-```bash
-diktilo --version
-diktilo record-test 5      # nagranie 5 s do /tmp/diktilo-test.wav — sprawdza mikrofon
-diktilo run                # trzymaj F9, mów, puść -> tekst w aktywnym oknie
-```
+Update: download the new package and run its `./install.sh`. Settings and the model stay.
 
-Autostart z sesją graficzną: `bash scripts/install-deck.sh --enable-service`
-(logi: `journalctl --user -u diktilo -f`).
+Remove: `~/.local/lib/diktilo/uninstall.sh`. Settings and history stay; `--purge` removes them too. The model stays
+in `~/.cache/huggingface`, shared with other programs, and the script prints its path.
 
-## 5. Skrót w Steam Input (przycisk kontrolera -> F9)
+## Another Linux computer
 
-Cel: przycisk Decka (np. tylny L4/R4/L5/R5 albo trackpad) ma wysyłać klawisz zgodny z
-`hotkey` w configu (domyślnie `F9`). Diktilo nasłuchuje klawisza, więc dla niego
-naciśnięcie przycisku jest zwykłym F9.
+The same package works on x86_64 Linux with PipeWire, Vulkan (`libvulkan.so.1`) and glibc 2.34 or newer. The default
+shortcut there is holding **F9**. Reading the keyboard needs either the GlobalShortcuts portal (KDE, GNOME) or
+membership in the `input` group; typing needs `xdotool` (X11) or `wtype` / `ydotool` (Wayland).
 
-Ogólny przepis (nazwy menu mogą różnić się między wersjami Steama — **nie mam tu pewności co do
-dokładnych nazw, sprawdź na swoim Decku**):
-
-1. Otwórz ustawienia kontrolera dla **układu Desktop** (to ten, który obowiązuje w Desktop Mode —
-   w Steamie: Ustawienia kontrolera / „Controller settings” -> układ „Desktop”, edycja układu).
-2. Wybierz przycisk (np. tylny L4) i przypisz mu **akcję klawiatury** (kategoria
-   „Keyboard” / klawisze) -> **F9**. Dla push-to-talk przypisz zwykłe naciśnięcie
-   (trzymanie = nagrywanie, puszczenie = koniec); dla `hotkey_mode = "toggle"` także wystarczy zwykłe naciśnięcie.
-3. Zapisz układ i sprawdź w Desktop Mode (np. otwórz edytor tekstu, trzymaj przycisk, mów).
-
-Alternatywa: zmień `hotkey` w configu na klawisz, który i tak zmapujesz.
-
-**Ograniczenie:** w trybie Gaming (gamescope) globalny skrót i wklejanie tekstu do gry nie działają
-tak jak w Desktop Mode (portal GlobalShortcuts i narzędzia wklejania zakładają sesję KDE).
-W v1 docelowy jest wyłącznie Desktop Mode; zachowanie układu Desktop vs układu gry
-(oraz to, czy Steam Input wstrzykuje klawisze do aplikacji spoza Steama w danym trybie) trzeba
-zweryfikować na Decku — nie jest przetestowane.
-
-## Budowanie i testy (dev)
+## Build
 
 ```bash
-cargo build && cargo test --workspace && cargo clippy --workspace --all-targets --examples
+cargo test --workspace
+scripts/build-public.sh     # diktilo + whisper-server for x86_64 (macOS or Linux, needs zig, cmake, ninja, glslc)
+scripts/package-deck.sh     # dist/release/*.tar.gz + SHA-256
 ```
+
+The window (`src-tauri/`, in Polish) is a separate program and is not part of the package.
+
+## Licence
+
+GPL-3.0, like the rest of Diktilo: parts of this client are ports of code from the macOS app, a fork of
+[VoiceInk](https://github.com/Beingpax/VoiceInk). Licences of the included software: `THIRD-PARTY-NOTICES.txt` in
+the package.

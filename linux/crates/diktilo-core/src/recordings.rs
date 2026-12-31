@@ -1,23 +1,23 @@
-//! Ostatnie nagrania jako WAV obok historii (TASK-70 AC5).
+//! Recent recordings as WAV next to the history (TASK-70 AC5).
 //!
-//! `<katalog historii>/nagrania/<id wpisu historii>.wav` (domyślnie
-//! `~/.local/share/diktilo/nagrania/`, obok `historia.jsonl`; NIE `~/.local/state/diktilo` —
-//! to katalog starej usługi Python, [`crate::paths`]). Katalog `0700`, pliki `0600` (zapis
-//! atomowy [`crate::paths::write_atomic_private`]). Po każdym zapisie rotacja: zostaje
-//! najwyżej `keep` najnowszych i łącznie najwyżej `max_bytes` (najnowsze nagranie zostaje
-//! zawsze, nawet ponad limit — to ono jest najcenniejsze do ponownego rozpoznania). Kolejność
-//! = id (w stylu ULID, [`crate::util::new_id`], rośnie z czasem). Ponowne rozpoznanie:
+//! `<history directory>/nagrania/<history entry id>.wav` (by default
+//! `~/.local/share/diktilo/nagrania/`, next to `historia.jsonl`; NOT `~/.local/state/diktilo` —
+//! that is the old Python service's directory, [`crate::paths`]). Directory `0700`, files `0600` (atomic
+//! write [`crate::paths::write_atomic_private`]). After every write a rotation: at most
+//! `keep` newest remain and at most `max_bytes` in total (the newest recording always
+//! stays, even above the limit — it is the most valuable for re-recognition). Order
+//! = id (ULID-style, [`crate::util::new_id`], grows with time). Re-recognition:
 //! `diktilo retranscribe <id>`.
 
 use std::path::{Path, PathBuf};
 
 use crate::error::{Error, Result};
 
-/// Podkatalog nagrań obok pliku historii.
+/// Subdirectory of recordings next to the history file.
 pub const RECORDINGS_DIR: &str = "nagrania";
 const EXT: &str = "wav";
 
-/// Magazyn nagrań z rotacją.
+/// Recording store with rotation.
 #[derive(Debug, Clone)]
 pub struct RecordingStore {
     dir: PathBuf,
@@ -25,7 +25,7 @@ pub struct RecordingStore {
     max_bytes: u64,
 }
 
-/// Czy `id` nadaje się na nazwę pliku (id historii: litery, cyfry, `-`, `_`; ≤ 64 znaki)?
+/// Whether `id` is suitable as a file name (history id: letters, digits, `-`, `_`; ≤ 64 characters)?
 fn valid_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 64
@@ -34,7 +34,7 @@ fn valid_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-/// Katalog nagrań dla pliku historii `history` (`…/historia.jsonl` → `…/nagrania`).
+/// Recordings directory for the history file `history` (`…/historia.jsonl` → `…/nagrania`).
 pub fn dir_beside(history: &Path) -> PathBuf {
     history
         .parent()
@@ -52,7 +52,7 @@ impl RecordingStore {
         }
     }
 
-    /// Magazyn obok historii wg `recordings_keep`/`recordings_max_mb`; `None` przy `keep = 0`.
+    /// Store next to the history per `recordings_keep`/`recordings_max_mb`; `None` when `keep = 0`.
     pub fn from_config(history: &Path, cfg: &crate::config::Config) -> Option<Self> {
         (cfg.recordings_keep > 0).then(|| {
             Self::new(
@@ -67,12 +67,12 @@ impl RecordingStore {
         &self.dir
     }
 
-    /// Ścieżka nagrania wpisu `id` (`None` = niepoprawne id).
+    /// Path of the recording of entry `id` (`None` = invalid id).
     pub fn path_for(&self, id: &str) -> Option<PathBuf> {
         valid_id(id).then(|| self.dir.join(format!("{id}.{EXT}")))
     }
 
-    /// Zapisuje nagranie (PCM16 mono `rate`) jako `<id>.wav` i rotuje katalog.
+    /// Saves a recording (PCM16 mono `rate`) as `<id>.wav` and rotates the directory.
     pub fn save(&self, id: &str, pcm: &[i16], rate: u32) -> std::io::Result<PathBuf> {
         let path = self
             .path_for(id)
@@ -85,7 +85,7 @@ impl RecordingStore {
         Ok(path)
     }
 
-    /// Wczytuje nagranie wpisu `id`: `(częstotliwość, próbki mono)`.
+    /// Loads the recording of entry `id`: `(sample rate, mono samples)`.
     pub fn load(&self, id: &str) -> Result<(u32, Vec<i16>)> {
         let path = self
             .path_for(id)
@@ -109,7 +109,7 @@ impl RecordingStore {
         Ok((rate, samples))
     }
 
-    /// Usuwa nagranie wpisu `id` (`false` = nie było).
+    /// Deletes the recording of entry `id` (`false` = there was none).
     pub fn remove(&self, id: &str) -> std::io::Result<bool> {
         let Some(path) = self.path_for(id) else {
             return Ok(false);
@@ -121,7 +121,7 @@ impl RecordingStore {
         }
     }
 
-    /// Nagrania od najnowszego: `(id, rozmiar w bajtach)`. Brak katalogu = pusta lista.
+    /// Recordings from the newest: `(id, size in bytes)`. No directory = an empty list.
     pub fn list(&self) -> std::io::Result<Vec<(String, u64)>> {
         let rd = match std::fs::read_dir(&self.dir) {
             Ok(rd) => rd,
@@ -146,7 +146,7 @@ impl RecordingStore {
         Ok(out)
     }
 
-    /// Usuwa najstarsze nagrania ponad `keep` sztuk / `max_bytes` łącznie. Zwraca liczbę usuniętych.
+    /// Deletes the oldest recordings beyond `keep` items / `max_bytes` in total. Returns the number deleted.
     pub fn rotate(&self) -> std::io::Result<usize> {
         let mut total = 0u64;
         let mut removed = 0;
@@ -161,7 +161,7 @@ impl RecordingStore {
     }
 }
 
-/// Usuwa nagranie wpisu historii `id` obok `history` (przy usuwaniu wpisu; błędy w logu).
+/// Deletes the recording of history entry `id` next to `history` (when deleting an entry; errors in the log).
 pub fn remove_beside_history(history: &Path, id: &str) {
     if let Err(e) = RecordingStore::new(dir_beside(history), 0, 0).remove(id) {
         tracing::warn!("nie udało się usunąć nagrania wpisu {id}: {e}");
@@ -215,19 +215,19 @@ mod tests {
     #[test]
     fn rotation_by_count_and_size_keeps_newest() {
         let d = tmp("rot");
-        // wav 24 kHz: 44 B nagłówka + 2 B/próbkę
+        // 24 kHz wav: 44 B header + 2 B/sample
         let store = RecordingStore::new(&d, 3, 3 * (44 + 2000));
         for id in ["01A", "01B", "01C", "01D", "01E"] {
             store.save(id, &pcm(1000), 24_000).unwrap();
         }
         let ids: Vec<String> = store.list().unwrap().into_iter().map(|(i, _)| i).collect();
         assert_eq!(ids, ["01E", "01D", "01C"]);
-        // limit bajtów: większe nagranie wypiera starsze, ale najnowsze zostaje zawsze
+        // byte limit: a larger recording displaces older ones, but the newest always stays
         let small = RecordingStore::new(&d, 10, 44 + 2000);
         small.save("01F", &pcm(5000), 24_000).unwrap();
         let ids: Vec<String> = small.list().unwrap().into_iter().map(|(i, _)| i).collect();
         assert_eq!(ids, ["01F"]);
-        // obce pliki zostają nietknięte
+        // foreign files stay untouched
         std::fs::write(d.join("notatka.txt"), b"x").unwrap();
         small.rotate().unwrap();
         assert!(d.join("notatka.txt").exists());

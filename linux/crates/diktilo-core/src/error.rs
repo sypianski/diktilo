@@ -1,18 +1,18 @@
-//! Wspólny typ błędu szkieletu.
+//! Shared error type of the skeleton.
 
 use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum Error {
-    /// Funkcjonalność jeszcze nie zaimplementowana (szkielet).
+    /// Functionality not implemented yet (skeleton).
     #[error("nie zaimplementowano: {0}")]
     NotImplemented(&'static str),
     #[error("błąd konfiguracji: {0}")]
     Config(String),
-    /// Błąd streamingu realtime (handshake, WebSocket, błąd serwera, timeout).
+    /// Realtime streaming error (handshake, WebSocket, server error, timeout).
     #[error("realtime: {0}")]
     Realtime(String),
-    /// Błąd zapytania HTTP (np. batch `/v1/audio/transcriptions`).
+    /// HTTP request error (e.g. batch `/v1/audio/transcriptions`).
     #[error("http: {0}")]
     Http(String),
     #[error(transparent)]
@@ -21,12 +21,12 @@ pub enum Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// Błąd walidacji jednego pola (config, tryb, cel zapisu) — dla GUI (TASK-47).
+/// Validation error of a single field (config, mode, save target) — for the GUI (TASK-47).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct FieldError {
-    /// Nazwa pola, np. `speaches_url`, `modes[wklej].name`, `targets[notatki].directory`.
+    /// Field name, e.g. `speaches_url`, `modes[wklej].name`, `targets[notatki].directory`.
     pub field: String,
-    /// Komunikat po polsku.
+    /// Message in Polish.
     pub message: String,
 }
 
@@ -39,20 +39,20 @@ impl FieldError {
     }
 }
 
-/// Błąd komendy API rdzenia (TASK-47), serializowalny dla okna.
+/// Error of a core API command (TASK-47), serializable for the window.
 #[derive(Debug, Clone, PartialEq, Eq, Error, serde::Serialize)]
 #[serde(tag = "kind", content = "detail", rename_all = "snake_case")]
 pub enum CommandError {
-    /// Dane nie przeszły walidacji — lista błędów pól.
+    /// The data failed validation — a list of field errors.
     #[error("niepoprawne dane: {}", .0.iter().map(|e| format!("{}: {}", e.field, e.message)).collect::<Vec<_>>().join("; "))]
     Invalid(Vec<FieldError>),
-    /// Nie ma takiego obiektu (tryb, cel zapisu, wpis historii).
+    /// No such object (mode, save target, history entry).
     #[error("nie znaleziono: {0}")]
     NotFound(String),
-    /// Demon nie jest podłączony do rdzenia (brak kanału sterowania).
+    /// The daemon is not connected to the core (no control channel).
     #[error("demon dyktowania nie działa")]
     NotRunning,
-    /// Inny błąd (wejście/wyjście, parsowanie).
+    /// Another error (I/O, parsing).
     #[error("{0}")]
     Failed(String),
 }

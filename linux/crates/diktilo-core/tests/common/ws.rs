@@ -1,5 +1,5 @@
-//! Helpery mocka speaches (WebSocket realtime + HTTP batch) — wyciągnięte z
-//! `realtime_mock.rs` (TASK-38), reużywane przez testy demona (TASK-43).
+//! Speaches mock helpers (WebSocket realtime + HTTP batch) — extracted from
+//! `realtime_mock.rs` (TASK-38), reused by the daemon tests (TASK-43).
 
 #![allow(dead_code)]
 
@@ -16,9 +16,9 @@ use tokio_tungstenite::WebSocketStream;
 
 pub type Ws = WebSocketStream<TcpStream>;
 
-/// Akceptuje jedno połączenie WS. Jak speaches: 403, gdy brak niepustego `?model=`.
-/// Zwraca URI z handshake'u.
-#[allow(clippy::result_large_err)] // sygnatura callbacku narzucona przez tungstenite
+/// Accepts one WS connection. Like speaches: 403 when there is no non-empty `?model=`.
+/// Returns the URI from the handshake.
+#[allow(clippy::result_large_err)] // the callback signature is dictated by tungstenite
 pub async fn accept(listener: &TcpListener) -> Result<(String, Ws), String> {
     let (tcp, _) = listener.accept().await.unwrap();
     let mut uri = String::new();
@@ -43,7 +43,7 @@ pub async fn accept(listener: &TcpListener) -> Result<(String, Ws), String> {
     Ok((uri, ws))
 }
 
-/// Handshake protokołu po stronie serwera: `session.created` → odbiór `session.update`.
+/// Server-side protocol handshake: `session.created` → receiving `session.update`.
 pub async fn greet(ws: &mut Ws) -> Value {
     ws.send(Message::Text(
         json!({"type": "session.created"}).to_string(),
@@ -53,9 +53,9 @@ pub async fn greet(ws: &mut Ws) -> Value {
     recv_json(ws).await
 }
 
-/// Jak [`greet`], ale rozłączenie klienta w trakcie handshake'u (np. nagranie anulowane,
-/// zanim sesja wstała — klient porzuca łączenie) to `None`, nie panika. Dla mocków
-/// obsługujących wiele połączeń, gdzie porzucona sesja jest normalnym scenariuszem.
+/// Like [`greet`], but the client disconnecting during the handshake (e.g. recording cancelled
+/// before the session came up — the client abandons connecting) yields `None`, not a panic. For mocks
+/// handling many connections, where an abandoned session is a normal scenario.
 pub async fn try_greet(ws: &mut Ws) -> Option<Value> {
     ws.send(Message::Text(
         json!({"type": "session.created"}).to_string(),
@@ -109,9 +109,9 @@ pub async fn ws_listener() -> (TcpListener, String) {
     (l, base)
 }
 
-/// Mock `/v1/audio/transcriptions`: odpowiada 503 na próby WS-upgrade (GET — symuluje
-/// niedziałający realtime na tym samym porcie), a pierwsze zapytanie POST zwraca
-/// przez kanał (nagłówki + ciało) i odpowiada `{"text": reply}`.
+/// Mock of `/v1/audio/transcriptions`: answers 503 to WS-upgrade attempts (GET — simulates
+/// a non-working realtime on the same port), and returns the first POST request
+/// through a channel (headers + body) and answers `{"text": reply}`.
 pub async fn spawn_batch_server(reply: &'static str) -> (String, oneshot::Receiver<Vec<u8>>) {
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", l.local_addr().unwrap());
@@ -170,20 +170,20 @@ pub fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).position(|w| w == needle)
 }
 
-/// Scenariusz jednego połączenia [`SpeachesMock`].
+/// Scenario of a single [`SpeachesMock`] connection.
 #[derive(Debug, Clone, Default)]
 pub struct Script {
-    /// Po odebraniu tylu próbek: wypowiedź „z VAD” w trakcie nagrywania (podgląd na żywo).
+    /// After receiving this many samples: a "from VAD" utterance during recording (live preview).
     pub live: Option<(usize, String)>,
-    /// Transkrypt końcowego commitu (może być pusty).
+    /// Transcript of the final commit (may be empty).
     pub final_text: String,
 }
 
-/// Mock speaches realtime dla testów demona: przyjmuje kolejne połączenia WS, n-te
-/// obsługuje wg `scripts[n]` (ostatni się powtarza), liczy odebrane próbki audio.
+/// Speaches realtime mock for daemon tests: accepts successive WS connections, handles the nth
+/// one per `scripts[n]` (the last one repeats), counts the received audio samples.
 pub struct SpeachesMock {
     pub base: String,
-    /// Suma próbek ze wszystkich połączeń.
+    /// Sum of samples across all connections.
     pub samples: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     pub connections: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     task: tokio::task::JoinHandle<()>,
@@ -212,7 +212,7 @@ impl SpeachesMock {
                 let samples = s2.clone();
                 tokio::spawn(async move {
                     if try_greet(&mut ws).await.is_none() {
-                        return; // klient porzucił sesję (anulowanie) — nic do obsłużenia
+                        return; // the client abandoned the session (cancellation) — nothing to handle
                     }
                     let mut mine = 0usize;
                     let mut live_sent = false;

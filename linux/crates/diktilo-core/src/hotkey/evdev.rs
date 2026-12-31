@@ -1,11 +1,11 @@
-//! Backend evdev: bezpośredni odczyt `struct input_event` z `/dev/input/event*`.
+//! evdev backend: direct reading of `struct input_event` from `/dev/input/event*`.
 //!
-//! Bez libevdev/udev i bez ioctl: klawiatury wykrywane są z `/proc/bus/input/devices`
-//! (bitmapa `B: KEY=` musi zawierać klawisz docelowy), a zdarzenia czytane jako surowe
-//! rekordy 24 B (64-bit: `timeval` 16 B + `type` u16 + `code` u16 + `value` i32).
-//! Nie robimy `EVIOCGRAB` — klawisz trafia też do aktywnego okna (dlatego domyślnie F9).
-//! Działa niezależnie od sesji (Wayland, X11, konsola), wymaga prawa odczytu urządzeń:
-//! grupa `input`.
+//! No libevdev/udev and no ioctl: keyboards are detected from `/proc/bus/input/devices`
+//! (the `B: KEY=` bitmap must contain the target key), and events are read as raw
+//! 24 B records (64-bit: `timeval` 16 B + `type` u16 + `code` u16 + `value` i32).
+//! We do not do `EVIOCGRAB` — the key also reaches the active window (hence F9 by default).
+//! Works regardless of the session (Wayland, X11, console), requires read permission on the devices:
+//! the `input` group.
 
 use std::collections::HashSet;
 use std::io::Read;
@@ -20,10 +20,10 @@ use crate::error::{Error, Result};
 pub const EV_KEY: u16 = 0x01;
 pub const PROC_DEVICES: &str = "/proc/bus/input/devices";
 
-/// Rozmiar `struct input_event` na tej architekturze (`timeval` = 2 × `long`).
+/// Size of `struct input_event` on this architecture (`timeval` = 2 × `long`).
 pub const INPUT_EVENT_SIZE: usize = 2 * std::mem::size_of::<std::ffi::c_long>() + 8;
 
-/// Podpowiedź przy braku uprawnień.
+/// Hint for missing permissions.
 pub const PERMISSION_HINT: &str = "brak prawa odczytu /dev/input/event* — dodaj użytkownika \
 do grupy input (Steam Deck: `sudo usermod -aG input deck`, potem wyloguj się i zaloguj \
 ponownie / restart) albo użyj portalu GlobalShortcuts (sesja KDE)";
@@ -36,7 +36,7 @@ pub struct InputEvent {
 }
 
 impl InputEvent {
-    /// Parsuje jeden rekord (`INPUT_EVENT_SIZE` bajtów, kolejność natywna).
+        /// Parses one record (`INPUT_EVENT_SIZE` bytes, native byte order).
     pub fn parse(buf: &[u8]) -> Option<Self> {
         if buf.len() != INPUT_EVENT_SIZE {
             return None;
@@ -49,7 +49,7 @@ impl InputEvent {
         })
     }
 
-    /// Serializacja do bajtów (znacznik czasu = 0) — do testów i fałszywych urządzeń.
+        /// Serialisation to bytes (timestamp = 0) — for tests and fake devices.
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut v = vec![0u8; INPUT_EVENT_SIZE - 8];
         v.extend_from_slice(&self.type_.to_ne_bytes());
@@ -59,15 +59,15 @@ impl InputEvent {
     }
 }
 
-/// Urządzenie z `/proc/bus/input/devices`.
+/// A device from `/proc/bus/input/devices`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InputDevice {
     pub name: String,
-    /// np. `/dev/input/event3`
+    /// e.g. `/dev/input/event3`
     pub path: PathBuf,
 }
 
-/// Wybiera z `/proc/bus/input/devices` urządzenia z EV_KEY i klawiszem `key_code`.
+/// Picks from `/proc/bus/input/devices` the devices with EV_KEY and the key `key_code`.
 pub fn parse_proc_devices(text: &str, key_code: u16) -> Vec<InputDevice> {
     let mut out = Vec::new();
     for block in text.split("\n\n") {
@@ -101,7 +101,7 @@ pub fn parse_proc_devices(text: &str, key_code: u16) -> Vec<InputDevice> {
     out
 }
 
-/// Bitmapa jądra: słowa hex (rozmiar `long`) od najstarszego; zwraca słowa od najmłodszego.
+/// Kernel bitmap: hex words (size of `long`) from the oldest; returns words from the youngest.
 fn parse_bitmap(s: &str) -> Vec<u64> {
     s.split_whitespace()
         .rev()
@@ -116,10 +116,10 @@ fn bit_set(words: &[u64], bit: usize) -> bool {
         .is_some_and(|w| (w >> (bit % wbits)) & 1 == 1)
 }
 
-/// Dopasowanie skrótu na strumieniu `InputEvent` (wspólny stan modyfikatorów ze
-/// wszystkich klawiatur). Wymaga dokładnie zadanego zestawu modyfikatorów (np. „F9”
-/// nie odpala się na Ctrl+F9). Po aktywacji puszczenie modyfikatora nie kończy
-/// nagrania — dopiero puszczenie klawisza głównego.
+/// Matching a shortcut on the `InputEvent` stream (a shared modifier state from
+/// all keyboards). Requires exactly the given set of modifiers (e.g. "F9"
+/// does not fire on Ctrl+F9). After activation, releasing a modifier does not end
+/// the recording — only releasing the main key does.
 #[derive(Debug, Clone)]
 pub struct KeyMatcher {
     spec: HotkeySpec,
@@ -146,8 +146,8 @@ impl KeyMatcher {
         }
     }
 
-    /// value: 0 = puszczenie, 1 = wciśnięcie, 2 = auto-repeat (przekazywane jako
-    /// `Pressed`; maszyna stanów je odfiltruje).
+        /// value: 0 = release, 1 = press, 2 = auto-repeat (passed on as
+        /// `Pressed`; the state machine will filter it out).
     pub fn feed(&mut self, ev: InputEvent) -> Option<HotkeyEvent> {
         if ev.type_ != EV_KEY {
             return None;
@@ -185,7 +185,7 @@ pub struct EvdevBackend {
 }
 
 impl EvdevBackend {
-    /// Wykrywa klawiatury z klawiszem skrótu i sprawdza, czy da się je otworzyć.
+        /// Detects keyboards with the shortcut key and checks whether they can be opened.
     pub fn probe(spec: &HotkeySpec) -> Result<Self> {
         let text = std::fs::read_to_string(PROC_DEVICES).map_err(|e| {
             Error::Io(std::io::Error::new(
@@ -237,7 +237,7 @@ impl EvdevBackend {
         Ok(Self { devices: readable })
     }
 
-    /// Backend na jawnych ścieżkach (testy z fałszywymi plikami / FIFO).
+        /// Backend on explicit paths (tests with fake files / FIFOs).
     pub fn with_devices(devices: Vec<InputDevice>) -> Self {
         Self { devices }
     }
@@ -269,8 +269,8 @@ impl HotkeyBackend for EvdevBackend {
                 })?;
                 let tx = raw_tx.clone();
                 let path = dev.path.clone();
-                // Wątek blokujący na urządzenie; kończy się, gdy odbiorca zniknie
-                // (przy następnym zdarzeniu) albo urządzenie zostanie odłączone.
+                                // A blocking thread per device; it ends when the receiver goes away
+                                // (on the next event) or the device is disconnected.
                 std::thread::Builder::new()
                     .name(format!("evdev-{}", path.display()))
                     .spawn(move || {

@@ -1,16 +1,16 @@
-//! Demon push-to-talk w tle okna — ta sama ścieżka co `diktilo run`
-//! (`select_backend_for` → `AppDeps::from_config` → `App::run`), ale podpięta do [`Core`]
-//! (`Core::attach`: zdarzenia, start/stop/anuluj z okna, historia).
+//! The push-to-talk daemon in the window's background — the same path as `diktilo run`
+//! (`select_backend_for` → `AppDeps::from_config` → `App::run`), but attached to [`Core`]
+//! (`Core::attach`: events, start/stop/cancel from the window, history).
 //!
-//! Różnica względem CLI: gdy skrót globalny nie wystartuje (brak portalu, brak grupy `input`),
-//! CLI kończy się błędem, a okno uruchamia demona z „pustym” backendem skrótu (nigdy nie
-//! naciśnięty) — przyciski okna i tray dalej nagrywają; użytkownik dostaje zdarzenie `error`
-//! i powiadomienie z przyczyną.
+//! Difference from the CLI: when the global shortcut fails to start (no portal, no `input` group),
+//! the CLI exits with an error, while the window starts the daemon with an "empty" shortcut backend (never
+//! pressed) — the window buttons and the tray keep recording; the user gets an `error` event
+//! and a notification with the cause.
 //!
-//! [`run_backend`] (TASK-65.1) wybiera rolę okna: w trybie tylko-interfejs (flaga) nie startuje
-//! demona i nie dotyka `daemon.lock`; bez flagi bierze blokadę i startuje demona, a gdy blokada
-//! jest zajęta (działa `diktilo run` / usługa) — przechodzi w tryb interfejsu tamtego demona
-//! ([`crate::service`]) zamiast udawać „Gotowy”.
+//! [`run_backend`] (TASK-65.1) chooses the window's role: in interface-only mode (a flag) it does not start
+//! the daemon and does not touch `daemon.lock`; without the flag it takes the lock and starts the daemon, and when the lock
+//! is held (`diktilo run` / the service is running) — it switches to being the interface of that daemon
+//! ([`crate::service`]) instead of pretending to be „Gotowy” ("Ready").
 
 use std::future::Future;
 use std::path::PathBuf;
@@ -30,18 +30,18 @@ fn emit_error(core: &Core, message: String) {
     let _ = core.event_sender().send(Event::Error { message });
 }
 
-/// Uruchamia demona z configu rdzenia (`CorePaths::config`) do `shutdown`.
+/// Starts the daemon from the core config (`CorePaths::config`) until `shutdown`.
 pub async fn run_daemon<S>(core: Arc<Core>, shutdown: S) -> anyhow::Result<()>
 where
     S: Future<Output = ()>,
 {
-    // F9: jeden demon naraz — drugi (np. `diktilo run` już działa) nie startuje; okno działa
-    // dalej jako sam interfejs (przyciski nagrywania → `NotRunning`).
+    // F9: one daemon at a time — a second one (e.g. `diktilo run` is already running) does not start; the window keeps working
+    // as the interface only (recording buttons → `NotRunning`).
     let lock = lock_daemon(&core, DaemonLock::acquire())?;
     run_daemon_locked(core, lock, shutdown).await
 }
 
-/// Jak [`run_daemon`], z już wziętą blokadą demona.
+/// Like [`run_daemon`], with the daemon lock already taken.
 pub async fn run_daemon_locked<S>(
     core: Arc<Core>,
     lock: DaemonLock,
@@ -69,8 +69,8 @@ where
     run_daemon_with(core, cfg, backend, shutdown).await
 }
 
-/// Wynik próby przejęcia blokady demona (F9): błąd → zdarzenie `error` po polsku (jak brak
-/// backendu skrótu) i `Err` — demon nie startuje, okno działa dalej jako interfejs.
+/// Result of an attempt to take the daemon lock (F9): an error → an `error` event in Polish (like a missing
+/// shortcut backend) and `Err` — the daemon does not start, the window keeps working as an interface.
 pub fn lock_daemon(
     core: &Core,
     res: Result<DaemonLock, DaemonLockError>,
@@ -87,8 +87,8 @@ pub fn lock_daemon(
     })
 }
 
-/// Jak [`run_daemon`], z gotowym configiem i wynikiem wyboru backendu skrótu (testy).
-/// `Err(powód)` = demon bez skrótu globalnego (tylko przyciski okna/tray).
+/// Like [`run_daemon`], with a ready config and the result of the shortcut backend choice (tests).
+/// `Err(reason)` = a daemon without a global shortcut (only the window/tray buttons).
 pub async fn run_daemon_with<S>(
     core: Arc<Core>,
     cfg: Config,
@@ -98,7 +98,7 @@ pub async fn run_daemon_with<S>(
 where
     S: Future<Output = ()>,
 {
-    // `_injector` trzyma kanał pustego backendu otwarty do końca pracy demona.
+    // `_injector` keeps the empty backend's channel open until the daemon finishes.
     let (backend, _injector): (Box<dyn HotkeyBackend>, _) = match backend {
         Ok(b) => (b, None),
         Err(reason) => {
@@ -116,7 +116,7 @@ where
     tracing::info!(backend = backend.name(), hotkey = %cfg.hotkey, "okno: start demona");
     let bridge_dir = cfg.app_bridge_path();
     let overlay_on = cfg.overlay;
-    // panel fidbeku rysuje nakładka: bez niej odbiorca komunikatów znika, a fidbek działa dalej
+    // the feedback panel is drawn by the overlay: without it the message receiver disappears, and feedback keeps working
     let (fidbek_opts, fidbek_panel) = match cfg
         .fidbek
         .then(|| diktilo_core::fidbek::Options::from_config(&cfg))
@@ -129,7 +129,7 @@ where
     };
     let deps = AppDeps::from_config(cfg, backend)?;
     let app = core.attach(App::new(deps));
-    // nakładka na ekranie (gamescope): ten sam strumień zdarzeń co okno i most
+    // overlay on screen (gamescope): the same event stream as the window and the bridge
     if overlay_on {
         diktilo_core::overlay::spawn_with_notes(
             diktilo_core::overlay::DEFAULT_DISPLAY,
@@ -138,11 +138,11 @@ where
             fidbek_panel,
         );
     }
-    // most dla aplikacji (Ludilo, Spektilo): stato.json + kolejka ctl, tylko gdy włączony w configu
+    // bridge for apps (Ludilo, Spektilo): stato.json + the ctl queue, only when enabled in the config
     let bridge = bridge_dir.zip(core.control_sender()).map(|(dir, control)| {
         tokio::spawn(diktilo_core::stato::run(dir, core.subscribe(), control))
     });
-    // fidbek głosowy (TASK-64): komendy idą tym samym kanałem co przyciski okna
+    // voice feedback (TASK-64): commands go through the same channel as the window buttons
     let fidbek = fidbek_opts
         .zip(core.control_sender())
         .map(|(opts, control)| diktilo_core::fidbek::spawn(opts, core.subscribe(), control));
@@ -159,21 +159,21 @@ where
     Ok(res?)
 }
 
-/// Ustawienia roli okna ([`run_backend`]).
+/// Settings of the window's role ([`run_backend`]).
 pub struct BackendOptions {
-    /// Tryb tylko-interfejs (`DIKTILO_INTERFACE_ONLY`): nigdy własny demon ani `daemon.lock`.
+    /// Interface-only mode (`DIKTILO_INTERFACE_ONLY`): never its own daemon or `daemon.lock`.
     pub interface_only: bool,
-    /// Start/restart usługi (powłoka: [`crate::service::SystemdUser`]).
+    /// Service start/restart (shell: [`crate::service::SystemdUser`]).
     pub manager: Arc<dyn ServiceManager>,
-    /// Układ okna: w trybie Deck Nagrywaj wysyła `start plik` (bez wklejania), na desktopie `start wpisz`.
+    /// Window layout: in Deck mode the Record button ("Nagrywaj") sends `start plik` (no pasting), on desktop `start wpisz`.
     pub ui: crate::window::UiMode,
-    /// Katalog `daemon.lock` (`None` = [`diktilo_core::paths::state_dir`]; testy podają własny).
+    /// Directory of `daemon.lock` (`None` = [`diktilo_core::paths::state_dir`]; tests supply their own).
     pub lock_dir: Option<PathBuf>,
 }
 
-/// Rola okna do `shutdown`: własny demon (desktop, wolna blokada) albo interfejs usługi
-/// (flaga albo zajęta blokada). `sink` dostaje zdarzenia `service` (pozostałe zdarzenia idą
-/// kanałem rdzenia do [`crate::events::pump`]).
+/// The window's role until `shutdown`: its own daemon (desktop, free lock) or the service's interface
+/// (flag or held lock). `sink` receives the `service` events (the other events go through
+/// the core channel to [`crate::events::pump`]).
 pub async fn run_backend<S, F>(
     gui: Arc<GuiCore>,
     opts: BackendOptions,
@@ -204,7 +204,7 @@ where
                 );
             }
             Err(e) => {
-                // jak dotąd: zdarzenie `error`; okno zostaje interfejsem (stan + „Uruchom usługę”)
+                // as before: an `error` event; the window stays an interface (state + „Uruchom usługę” — "Start the service")
                 let _ = lock_daemon(&core, Err(e));
             }
         }

@@ -2,6 +2,8 @@
 name = "diktilo-cli"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+repository.workspace = true
 description = "Diktilo dla Linuksa (Steam Deck) — dyktowanie przez speaches + LLM"
 
 [[bin]]

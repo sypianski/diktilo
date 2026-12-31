@@ -94,7 +94,7 @@ Diktilo is in beta. If something breaks, behaves oddly or is missing, tell me:
 
 ## Linux / Steam Deck
 
-The [`linux/`](linux/) directory holds the Linux client (Rust core plus a Tauri window, built for Steam Deck and desktop Linux). It records, sends audio to a speaches (Whisper) server you run yourself and pastes the text. Server address and other settings go in `config.toml`; see [linux/README.md](linux/README.md) and [linux/docs/config.example.toml](linux/docs/config.example.toml). Addresses in the sources are placeholders, so set your own `speaches_url`. Same license as the rest of the repository (GPL-3.0).
+The [`linux/`](linux/) directory holds the Linux client. On the Steam Deck you tap **View**, speak, tap **View** again, and the text is typed into the current field. Speech is recognised on the Deck itself or on your own server; no account is needed. Installation without `sudo`: [English](linux/README.md), [polski](linux/README.pl.md). Same license as the rest of the repository (GPL-3.0).
 
 ## Credits
 

@@ -1,12 +1,12 @@
-// Wspolna klawiatura ekranowa trybu Deck (TASK-66.x, decyzja 7a: jedna nakladka we wszystkich polach tekstowych).
-// Modul jest samodzielny: wlasna siatka klawiszy i nawigacja, sterowany akcjami abstrakcyjnymi (te same co PadNav).
-// Keyboard.open(el, { onClose }) pokazuje dolna nakladke i pisze do el (input/textarea) zdarzeniami `input`; zamkniecie
-// wysyla `change`, jesli wartosc sie zmienila. Keyboard.handle(akcja) -> true, gdy nakladka akcje obsluzyla.
-// Akcje: up/down/left/right (siatka), activate (A: wpisz klawisz), back (B: gotowe), delete (X), space (Y),
-// prevScreen (L1: wielkie litery na jedna litere), nextScreen (R1: litery <-> cyfry i znaki), prevPage/nextPage (L2/R2: kursor).
+// Shared on-screen keyboard of Deck mode (TASK-66.x, decision 7a: one overlay in all text fields).
+// The module is self-contained: its own key grid and navigation, driven by abstract actions (the same as PadNav).
+// Keyboard.open(el, { onClose }) shows the bottom overlay and writes to el (input/textarea) with `input` events; closing
+// sends `change` if the value changed. Keyboard.handle(action) -> true when the overlay handled the action.
+// Actions: up/down/left/right (grid), activate (A: type the key), back (B: done), delete (X), space (Y),
+// prevScreen (L1: capitals for one letter), nextScreen (R1: letters <-> digits and symbols), prevPage/nextPage (L2/R2: cursor).
 (function () {
   var h = UI.h, t = I18n.t;
-  var S = null;   // stan otwartej nakladki: { el, wrap, rows, pos, shift, layer, initial, onClose, keys }
+  var S = null;   // state of the open overlay: { el, wrap, rows, pos, shift, layer, initial, onClose, keys }
 
   var PL = 'ąćęłńóśźż'.split('');
   var LAYERS = {
@@ -43,12 +43,12 @@
     return '';
   }
 
-  // ---------- tekst ----------
+  // ---------- text ----------
   function setValue(v, caret) {
     var el = S.el;
     if (el.maxLength > 0 && v.length > el.maxLength) return;
     el.value = v; S.pos = caret;
-    try { el.setSelectionRange(caret, caret); } catch (e) { /* number: bez karetki */ }
+    try { el.setSelectionRange(caret, caret); } catch (e) { /* number: no caret */ }
     el.dispatchEvent(new Event('input', { bubbles: true }));
     preview();
   }
@@ -69,7 +69,7 @@
     var c = S.pre.querySelector('.kbd-caret'); if (c && c.scrollIntoView) c.scrollIntoView({ block: 'nearest', inline: 'nearest' });
   }
 
-  // ---------- klawisze ----------
+  // ---------- keys ----------
   function press(k) {
     if (k.id === 'ch') { insert(label(k)); if (S.shift) { S.shift = false; build(); } return; }
     if (k.id === 'space') return insert(' ');
@@ -81,10 +81,10 @@
     if (k.id === 'right') return caret(1);
     if (k.id === 'done') return close(true);
   }
-  // przycisk pada na klawiszu (wybór usera z serii „diktilo-sciagawka-ux”, 2026-11-24): zamiast rzędu podpowiedzi pod klawiaturą
-  // (konstytucja UI Decka §2a pkt 3a: bez legend) klawisze funkcyjne niosą swój przycisk; reszta skrótów jest w ściągawce (≡ przytrzymane)
+  // gamepad button on a key (the user's choice from the "diktilo-sciagawka-ux" series, 2026-11-24): instead of a row of hints under the keyboard
+  // (Deck UI constitution §2a point 3a: no legends) function keys carry their own button; the other shortcuts are in the cheat sheet (≡ held)
   function padOf(k) { return { shift: 'L1', layer: 'R1', back: 'X', space: 'Y', left: 'L2', right: 'R2', done: S.doneKey }[k.id] || null; }
-  function where() {   // [rząd, kolumna] klawisza z fokusem (zapas: srodek rzedu 2)
+  function where() {   // [row, column] of the focused key (fallback: the middle of row 2)
     for (var r = 0; r < S.keys.length; r++) { var c = S.keys[r].findIndex(function (b) { return b.btn === document.activeElement; }); if (c >= 0) return [r, c]; }
     return null;
   }
@@ -94,7 +94,7 @@
     row[c].btn.focus({ preventScroll: true });
     document.documentElement.classList.add('padnav');
   }
-  function nearest(r, cx) {   // klawisz w rzedzie r o srodku najblizszym cx
+  function nearest(r, cx) {   // the key in row r whose centre is nearest to cx
     var best = 0, bd = Infinity;
     S.keys[r].forEach(function (k, i) { var b = k.btn.getBoundingClientRect(), d = Math.abs(b.left + b.width / 2 - cx); if (d < bd) { bd = d; best = i; } });
     return best;
@@ -124,13 +124,13 @@
     if (w) focusKey(w[0], Math.min(w[1], S.keys[Math.min(w[0], S.keys.length - 1)].length - 1));
   }
 
-  // ---------- otwieranie i zamykanie ----------
+  // ---------- opening and closing ----------
   function open(el, opts) {
     if (S) close(false);
     var wrap = h('div', { class: 'kbd-dock', role: 'dialog', 'aria-label': t('pad.keyboard') });
     var pre = h('div', { class: 'kbd-preview' + (multiline(el) ? ' is-multi' : ''), 'aria-hidden': 'true' });
     var grid = h('div', { class: 'kbd-grid' });
-    // rząd podpowiedzi tylko z opts.extraHint (Tikety: B cofa, Gotowe = View); poza tym przyciski są na klawiszach (padOf)
+    // the hint row only with opts.extraHint (Tikety: B goes back, Done = View); otherwise the buttons are on the keys (padOf)
     var hint = opts && opts.extraHint ? h('div', { class: 'kbd-hints', 'aria-hidden': 'true' }) : null;
     wrap.appendChild(pre); wrap.appendChild(grid); if (hint) wrap.appendChild(hint);
     var start = 0; try { start = el.selectionEnd == null ? el.value.length : el.selectionEnd; } catch (e) { start = el.value.length; }
@@ -151,19 +151,19 @@
     return true;
   }
   function cap(k) { return h('kbd', { class: 'pad-key' }, k); }
-  // kilka przyciskow w jednej podpowiedzi to ALTERNATYWA (L2 / R2): jawne „/” miedzy nimi, zeby dwa chipy obok siebie nie wygladaly jak akord
+  // several buttons in one hint are an ALTERNATIVE (L2 / R2): an explicit "/" between them, so that two chips side by side do not look like a chord
   function caps(keys) { var out = []; keys.forEach(function (k, i) { if (i) out.push(h('span', { class: 'pad-sep', text: '/' })); out.push(cap(k)); }); return out; }
   function hint(keys, text) { return h('span', { class: 'pad-hint' }, caps(keys), h('span', { text: t(text) })); }
-  // opts.doneKey: przycisk „Gotowe” w podpowiedzi (domyślnie B); opts.extraHint {keys, text}: dodatkowa podpowiedź z gotowym tekstem
-  // (aplikacja Tikety: B tylko cofa, więc „Gotowe” to View, a B ma własny podpis)
+  // opts.doneKey: the "Gotowe" (Done) button in the hint (default B); opts.extraHint {keys, text}: an extra hint with ready text
+  // (the Tikety app: B only goes back, so "Gotowe" is View, and B has its own label)
   function hints(box, opts) {
     var o = opts || {}, list = [o.extraHint ? null : hint(['✛'], 'pad.move'), hint(['A'], 'pad.kbdType'), hint(['X'], 'pad.kbdDelete'), hint(['Y'], 'pad.kbdSpace'),
       hint(['L1'], 'pad.kbdShift'), hint(['R1'], 'pad.kbdLayer'), hint(['L2', 'R2'], 'pad.kbdCaret'), hint([o.doneKey || 'B'], 'pad.kbdDone')];
     if (o.extraHint) list.push(h('span', { class: 'pad-hint' }, caps(o.extraHint.keys), h('span', { text: o.extraHint.text })));
-    box.replaceChildren.apply(box, list.filter(Boolean));   // z dodatkową podpowiedzią bez „✛ Ruch” (inaczej linia nie mieści się w 1280 px)
+    box.replaceChildren.apply(box, list.filter(Boolean));   // with an extra hint without "✛ Ruch" (Move) (otherwise the line does not fit in 1280 px)
   }
 
-  // ---------- sterowanie ----------
+  // ---------- control ----------
   function handle(action) {
     if (!S) return false;
     if (action === 'up' || action === 'down' || action === 'left' || action === 'right') nav(action);
@@ -177,7 +177,7 @@
     else if (action === 'nextPage') caret(1);
     return true;
   }
-  // zwykla klawiatura przy otwartej nakladce: znaki i Backspace ida do pola (nakladka ich nie przechwytuje w inny sposob)
+  // an ordinary keyboard with the overlay open: characters and Backspace go to the field (the overlay does not intercept them in any other way)
   document.addEventListener('keydown', function (e) {
     if (!S || e.altKey || e.ctrlKey || e.metaKey || e.__pad) return;
     if (e.key.length === 1 && e.key !== ' ') { e.preventDefault(); e.stopPropagation(); insert(e.key); }

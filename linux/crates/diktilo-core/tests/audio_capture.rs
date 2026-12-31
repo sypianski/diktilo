@@ -1,4 +1,4 @@
-//! Testy backendu przechwytywania z „fałszywym narzędziem” (bez mikrofonu).
+//! Tests of the capture backend with a "fake tool" (without a microphone).
 
 use diktilo_core::audio::{record_to_wav, CaptureCommand, Recorder, TARGET_RATE};
 
@@ -21,7 +21,7 @@ async fn drain(rec: &mut Recorder) -> Vec<Vec<i16>> {
 
 #[tokio::test]
 async fn fake_tool_known_bytes_are_chunked() {
-    // 4800 próbek (200 ms): wartości 0x0102 (LE: 02 01) powtarzane.
+    // 4800 samples (200 ms): the value 0x0102 (LE: 02 01) repeated.
     let script = "i=0; while [ $i -lt 4800 ]; do printf '\\002\\001'; i=$((i+1)); done";
     let mut rec = Recorder::spawn(&sh(script, TARGET_RATE, 1), 50).unwrap();
     let chunks = drain(&mut rec).await;
@@ -29,20 +29,20 @@ async fn fake_tool_known_bytes_are_chunked() {
     let all: Vec<i16> = chunks.iter().flatten().copied().collect();
     assert_eq!(all.len(), 4800);
     assert!(all.iter().all(|&s| s == 0x0102));
-    // Chunki ~50 ms = 1200 próbek, każdy ≤ 100 ms.
+    // Chunks of ~50 ms = 1200 samples, each ≤ 100 ms.
     assert!(chunks.iter().all(|c| c.len() <= 2400));
     assert!(chunks.len() >= 3);
 }
 
 #[tokio::test]
 async fn fake_tool_native_rate_goes_through_resampler() {
-    // 48 kHz stereo, 0.5 s stałej wartości 1000 → ~12000 próbek 24 kHz o wartości ~1000.
+    // 48 kHz stereo, 0.5 s of constant value 1000 → ~12000 samples at 24 kHz with a value of ~1000.
     let script = "i=0; while [ $i -lt 24000 ]; do printf '\\350\\003\\350\\003'; i=$((i+1)); done";
     let mut rec = Recorder::spawn(&sh(script, 48_000, 2), 40).unwrap();
     let all: Vec<i16> = drain(&mut rec).await.into_iter().flatten().collect();
     rec.join().unwrap();
     assert!((all.len() as i64 - 12_000).abs() <= 2, "len {}", all.len());
-    // Pomijamy rozbieg filtra.
+    // Skip the filter ramp-up.
     assert!(all[100..all.len() - 10]
         .iter()
         .all(|&s| (s - 1000).abs() <= 2));
@@ -50,7 +50,7 @@ async fn fake_tool_native_rate_goes_through_resampler() {
 
 #[tokio::test]
 async fn odd_byte_boundary_is_handled() {
-    // 5 bajtów: 2 pełne próbki + 1 bajt resztki, którą trzeba odrzucić.
+    // 5 bytes: 2 full samples + 1 byte of remainder, which has to be discarded.
     let mut rec = Recorder::spawn(
         &sh("printf '\\001\\000\\002\\000\\003'", TARGET_RATE, 1),
         20,
@@ -91,7 +91,7 @@ fn missing_program_is_error() {
     assert!(Recorder::spawn(&cmd, 40).is_err());
 }
 
-/// Ręczny test na prawdziwym mikrofonie (Steam Deck):
+/// A manual test on a real microphone (Steam Deck):
 /// `DIKTILO_RECORD_OUT=/tmp/test.wav cargo test --test audio_capture record_test_live -- --ignored --nocapture`
 #[tokio::test]
 #[ignore]
@@ -108,7 +108,7 @@ async fn record_test_live() {
 
 #[tokio::test]
 async fn lead_trim_drops_first_samples_across_chunks() {
-    // 4800 próbek rosnących 0,1,2,…; 120 ms = 2880 próbek obcięte, reszta zostaje bez zmian
+    // 4800 samples rising 0,1,2,…; 120 ms = 2880 samples truncated, the rest stays unchanged
     let script = "i=0; while [ $i -lt 4800 ]; do printf \"\\\\$(printf %03o $((i % 256)))\\\\000\"; i=$((i+1)); done";
     let mut rec = Recorder::spawn_trimmed(&sh(script, TARGET_RATE, 1), 50, 2880).unwrap();
     let all: Vec<i16> = drain(&mut rec).await.into_iter().flatten().collect();

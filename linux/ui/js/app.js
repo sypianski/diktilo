@@ -1,4 +1,4 @@
-// Szkielet aplikacji: nawigacja, motyw, nawigacja klawiatura/pad (strzalki + Enter).
+// App skeleton: navigation, theme, keyboard/pad navigation (arrows + Enter).
 (function () {
   var h = UI.h;
   var NAV = {
@@ -10,8 +10,8 @@
 
   function setTheme(v) {
     if (v === 'light' || v === 'dark') document.documentElement.dataset.theme = v; else delete document.documentElement.dataset.theme;
-    try { localStorage.setItem('diktilo.theme', v); } catch (e) { /* ignoruj */ }
-    if (v !== 'light' && v !== 'dark' && window.ThemeFollow) ThemeFollow.refresh();   // „Auto” na Decku: od razu za tłem terminala (TASK-80)
+    try { localStorage.setItem('diktilo.theme', v); } catch (e) { /* ignore */ }
+    if (v !== 'light' && v !== 'dark' && window.ThemeFollow) ThemeFollow.refresh();   // "Auto" on the Deck: immediately follows the terminal background (TASK-80)
   }
 
   function show(id, focusContent) {
@@ -23,29 +23,29 @@
     var main = document.getElementById('main');
     main.setAttribute('role', 'tabpanel'); main.setAttribute('aria-labelledby', 'tab-' + id);
     view = window.Views[id]();
-    var kids = deck && window.Service ? [Service.bannerEl(), view] : [view];   // Deck: baner usługi nad każdym ekranem
+    var kids = deck && window.Service ? [Service.bannerEl(), view] : [view];   // Deck: the service banner above every screen
     main.replaceChildren.apply(main, kids); main.scrollTop = 0;
-    try { location.hash = id; } catch (e) { /* ignoruj */ }
+    try { location.hash = id; } catch (e) { /* ignore */ }
     if (focusContent) main.focus();
   }
 
   function buildNav(el, items) {
     items.forEach(function (it) {
-      var full = I18n.t('nav.' + it.id);   // Deck: pasek 96 px = krótka etykieta pod ikoną, pełna nazwa w aria-label
+      var full = I18n.t('nav.' + it.id);   // Deck: the 96 px bar = a short label under the icon, the full name in aria-label
       el.appendChild(h('button', { type: 'button', class: 'nav-item', role: 'tab', id: 'tab-' + it.id, 'data-view': it.id, title: full, 'aria-label': deck ? full : null,
         onclick: function () { show(it.id, false); } }, UI.icon(it.icon), h('span', { text: deck ? I18n.t('nav.short.' + it.id) : full })));
     });
   }
 
-  // Nawigacja przestrzenna: strzalki przenosza fokus do najblizszego elementu w danym kierunku (klawiatura i pad przez Steam Input).
+    // Spatial navigation: arrows move focus to the nearest element in the given direction (keyboard and pad through Steam Input).
   var FOCUSABLE = 'button:not([disabled]), a[href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
   function spatial(e) {
     var dirs = { ArrowUp: [0, -1], ArrowDown: [0, 1], ArrowLeft: [-1, 0], ArrowRight: [1, 0] };
-    if (e.defaultPrevented) return;   // widok obsluzyl strzalke sam (np. lista Historii)
+    if (e.defaultPrevented) return;   // the view handled the arrow itself (e.g. the History list)
     var d = dirs[e.key]; if (!d || e.altKey || e.ctrlKey || e.metaKey) return;
     var a = document.activeElement;
     if (a && a.tagName === 'SELECT') return;
-    if (a && a.tagName === 'TEXTAREA') {   // wielowierszowe: strzalki ruszaja karetke; poza polem dopiero na krawedzi tekstu
+    if (a && a.tagName === 'TEXTAREA') {   // multi-line: arrows move the caret; outside the field only at the text edge
       var atStart = a.selectionStart === 0 && a.selectionEnd === 0, atEnd = a.selectionStart === a.value.length && a.selectionEnd === a.value.length;
       if (d[0] || (d[1] < 0 && !atStart) || (d[1] > 0 && !atEnd)) return;
     }
@@ -66,9 +66,9 @@
   }
 
   document.addEventListener('keydown', function (e) {
-    if (window.PadNav && PadNav.on) return;   // tryb Deck: cala nawigacje prowadzi js/padnav.js (TASK-65.6)
+    if (window.PadNav && PadNav.on) return;   // Deck mode: the whole navigation is run by js/padnav.js (TASK-65.6)
     spatial(e);
-    // Tab/Enter w pasku bocznym: Enter przenosi fokus do tresci po aktywacji
+        // Tab/Enter in the sidebar: Enter moves focus to the content after activation
     if (e.key === 'Enter' && document.activeElement && document.activeElement.classList.contains('nav-item')) {
       var el = document.activeElement; if (el.dataset.view !== current) show(el.dataset.view, false);
     }
@@ -77,10 +77,10 @@
   window.App = { setTheme: setTheme, show: show };
   I18n.load('pl').then(function () {
     I18n.apply();
-    if (window.Service) Service.render();   // pasek stanu uslugi (TASK-65.1) po wczytaniu tekstow
+    if (window.Service) Service.render();   // service status bar (TASK-65.1) after the texts have loaded
     buildNav(document.getElementById('nav-primary'), NAV.primary);
     buildNav(document.getElementById('nav-secondary'), NAV.secondary);
-    if (deck) {   // odznaki L1/R1: zmiana ekranu w kolejności paska (nad pierwszą i pod ostatnią pozycją)
+    if (deck) {   // L1/R1 badges: switching screens in the order of the bar (above the first and below the last entry)
       var side = document.querySelector('.sidebar');
       side.insertBefore(h('span', { class: 'nav-badge pad-key', 'aria-hidden': 'true', text: 'L1' }), document.getElementById('nav-primary'));
       side.insertBefore(h('span', { class: 'nav-badge pad-key', 'aria-hidden': 'true', text: 'R1' }), document.getElementById('version'));

@@ -1,18 +1,18 @@
-//! Dopasowanie nakładki do pola tekstowego Claude Code w Herdrze działającym w Konsole.
+//! Fitting the overlay to the Claude Code text field in Herdr running in Konsole.
 //!
-//! Trzy kawałki układanki: siatka terminala (rozmiar komórki w pikselach, z `TIOCGWINSZ`
-//! pty Konsole), układ Herdra (prostokąt pane'u w komórkach, wiersze pola `❯` — patrz
-//! [`super::herdr`]) i przesunięcie „chromu” Herdra (panel boczny, pasek) między oknem
-//! terminala a obszarem pane'ów. Z nich [`field_for`] liczy prostokąt pola w pikselach ekranu.
+//! Three pieces of the puzzle: the terminal grid (cell size in pixels, from `TIOCGWINSZ`
+//! of the Konsole pty), the Herdr layout (the pane rectangle in cells, the rows of the `❯` field — see
+//! [`super::herdr`]) and the offset of the Herdr "chrome" (side panel, bar) between the terminal
+//! window and the pane area. From them [`field_for`] computes the field rectangle in screen pixels.
 //!
-//! Przesunięcie chromu domyślnie wynika z różnicy między siatką terminala a obszarem pane'ów
-//! (panel po lewej, pasek u góry); `overlay_herdr_chrome` w configu je nadpisuje.
+//! The chrome offset by default results from the difference between the terminal grid and the pane area
+//! (panel on the left, bar at the top); `overlay_herdr_chrome` in the config overrides it.
 
 use std::path::PathBuf;
 
 use crate::focus::CommandRunner;
 
-/// Siatka terminala w pikselach ekranu.
+/// Terminal grid in screen pixels.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Grid {
     pub origin_x: f32,
@@ -23,7 +23,7 @@ pub struct Grid {
     pub rows: u32,
 }
 
-/// Prostokąt w komórkach.
+/// Rectangle in cells.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CellRect {
     pub x: u32,
@@ -32,9 +32,9 @@ pub struct CellRect {
     pub h: u32,
 }
 
-/// Pole tekstowe w pikselach ekranu: `x/y/w/h` obejmują oba rzędy linii (`────`) i wiersze
-/// między nimi; `grow_rows` to ile rzędów pane'u leży nad polem (tyle nakładka może urosnąć
-/// w górę, gdy tekst się nie mieści).
+/// Text field in screen pixels: `x/y/w/h` cover both line rows (`────`) and the rows
+/// between them; `grow_rows` is how many pane rows lie above the field (the overlay can grow
+/// upward by that much when the text does not fit).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Field {
     pub x: f32,
@@ -47,9 +47,9 @@ pub struct Field {
 }
 
 impl Field {
-    /// Czy `other` to to samo miejsce na ekranie (z tolerancją 1 px na zaokrąglenia siatki):
-    /// ten sam prostokąt, ta sama komórka i tyle samo rzędów do urośnięcia w górę. Służy kontroli
-    /// pola w trakcie nagrania — inne miejsce = trzeba przyjąć nowe albo wrócić do pigułki.
+    /// Whether `other` is the same place on the screen (with a 1 px tolerance for grid rounding):
+    /// the same rectangle, the same cell and the same number of rows to grow upward. Used to check
+    /// the field during recording — a different place = a new one has to be accepted or we return to the pill.
     pub fn same_place(&self, other: &Field) -> bool {
         let near = |a: f32, b: f32| (a - b).abs() <= 1.0;
         near(self.x, other.x)
@@ -62,9 +62,9 @@ impl Field {
     }
 }
 
-/// Prostokąt pola z układu Herdra. `input` = pierwszy i ostatni wiersz pola w pane'ie
-/// (włącznie z liniami), liczone od 0. `chrome` = przesunięcie w komórkach (kolumny, rzędy)
-/// obszaru pane'ów względem siatki terminala; `None` = z różnicy rozmiarów.
+/// Field rectangle from the Herdr layout. `input` = first and last row of the field in the pane
+/// (including the lines), counted from 0. `chrome` = offset in cells (columns, rows)
+/// of the pane area relative to the terminal grid; `None` = from the size difference.
 pub fn field_for(
     grid: &Grid,
     pane: CellRect,
@@ -93,15 +93,15 @@ pub fn field_for(
     })
 }
 
-/// Wynik `TIOCGWINSZ`: rzędy, kolumny, piksele (szerokość, wysokość).
+/// Result of `TIOCGWINSZ`: rows, columns, pixels (width, height).
 type WinSize = (u32, u32, u32, u32);
 
-/// Siatka terminala okna z fokusem na `display` (Konsole pod gamescope: `:1`): geometria
-/// okna z `xdotool`, rozmiar siatki i komórki z pty procesu okna. `origin` = ręczna korekta
-/// początku siatki (piksele), dodawana do położenia wynikającego z centrowania.
+/// Terminal grid of the focused window on `display` (Konsole under gamescope: `:1`): window
+/// geometry from `xdotool`, grid and cell size from the window process's pty. `origin` = manual correction
+/// of the grid origin (pixels), added to the position resulting from centering.
 pub fn probe_grid(runner: &dyn CommandRunner, display: &str, origin: Option<[i32; 2]>) -> Option<Grid> {
-    // nakładka rysuje na wyświetlaczu Steama, a siatkę mierzymy na wyświetlaczu aplikacji; gdy mają
-    // różny rozmiar (np. inna rozdzielczość gry niż ekranu), przeliczenie jest niepewne → brak pola
+    // the overlay draws on Steam's display, while the grid is measured on the application's display; when they have
+    // different sizes (e.g. a different game resolution than the screen), the conversion is uncertain → no field
     if !displays_match(runner, display) {
         return None;
     }
@@ -117,7 +117,7 @@ pub fn probe_grid(runner: &dyn CommandRunner, display: &str, origin: Option<[i32
         return None;
     }
     let (cell_w, cell_h, cx, cy) = snap_grid((ww, wh), (xpx, ypx), cols, rows);
-    // siatka większa od okna = rozmiar z pty nie pasuje do tego okna (stara sesja, inne okno)
+    // grid larger than the window = the pty size does not match this window (old session, another window)
     if !grid_fits_window((cols, rows), (cell_w, cell_h), (ww, wh)) {
         tracing::info!("nakładka: siatka {cols}×{rows} po {cell_w}×{cell_h} px nie mieści się w oknie {ww}×{wh}");
         return None;
@@ -133,8 +133,8 @@ pub fn probe_grid(runner: &dyn CommandRunner, display: &str, origin: Option<[i32
     })
 }
 
-/// Czy siatka `kolumny × rzędy` o komórkach `cell` mieści się w oknie `win` (2 px tolerancji na
-/// zaokrąglenie komórki w górę w [`snap_grid`]).
+/// Whether the `columns × rows` grid with `cell` cells fits in the window `win` (2 px tolerance for
+/// rounding the cell up in [`snap_grid`]).
 pub fn grid_fits_window(size: (u32, u32), cell: (f32, f32), win: (u32, u32)) -> bool {
     size.0 as f32 * cell.0 <= win.0 as f32 + 2.0 && size.1 as f32 * cell.1 <= win.1 as f32 + 2.0
 }
@@ -146,8 +146,8 @@ pub fn parse_display_geometry(out: &str) -> Option<(u32, u32)> {
     (w > 0 && h > 0).then_some((w, h))
 }
 
-/// Czy wyświetlacz Steama (`:0`, tu rysuje nakładka) ma ten sam rozmiar co wyświetlacz aplikacji
-/// (`app`, tu stoi terminal). Nieznany rozmiar któregoś = nie blokujemy (jak dotąd).
+/// Whether Steam's display (`:0`, where the overlay draws) has the same size as the application's display
+/// (`app`, where the terminal is). An unknown size of either = we do not block (as before).
 fn displays_match(runner: &dyn CommandRunner, app: &str) -> bool {
     let size = |d: &str| {
         runner
@@ -163,16 +163,16 @@ fn displays_match(runner: &dyn CommandRunner, app: &str) -> bool {
     }
 }
 
-/// Komórka i początek siatki Konsole: `(cell_w, cell_h, offset_x, offset_y)`.
+/// Konsole cell and grid origin: `(cell_w, cell_h, offset_x, offset_y)`.
 ///
-/// Komórka terminala ma całkowitą liczbę pikseli (Deck: 11×22), a siatka `kolumny × komórka`
-/// leży wycentrowana w oknie (`TerminalCenter=true`; resztę dzielą po równo marginesy,
-/// zaokrąglona w dół). `TIOCGWINSZ` podaje natomiast rozmiar obszaru treści, w którym mieści się
-/// jeszcze ta reszta, więc `piksele / kolumny` wychodzi za duże (1258/114 = 11,035, 779/35 =
-/// 22,257), a błąd rośnie z numerem kolumny i rzędu: na dole pola wynosił ok. 4 px. Reszta jest
-/// mniejsza niż komórka, więc dzielenie całkowite trafia zawsze (+1 px zapasu na obcięcie
-/// pikseli w ioctl).
-/// Brak pikseli w ioctl (nie każdy emulator je podaje) → liczymy od rozmiaru okna.
+/// A terminal cell has an integer number of pixels (Deck: 11×22), and the `columns × cell` grid
+/// is centered in the window (`TerminalCenter=true`; the remainder is split equally between the margins,
+/// rounded down). `TIOCGWINSZ`, however, reports the size of the content area, which still contains
+/// that remainder, so `pixels / columns` comes out too large (1258/114 = 11.035, 779/35 =
+/// 22.257), and the error grows with the column and row number: at the bottom of the field it was about 4 px. The remainder is
+/// smaller than a cell, so integer division always hits (+1 px of slack for pixel truncation
+/// in ioctl).
+/// No pixels in ioctl (not every emulator provides them) → we compute from the window size.
 pub fn snap_grid(win: (u32, u32), px: (u32, u32), cols: u32, rows: u32) -> (f32, f32, f32, f32) {
     let (aw, ah) = if px.0 > 0 && px.1 > 0 { px } else { win };
     let cell = |area: u32, n: u32| ((area + 1) / n).max(1) as f32;
@@ -186,7 +186,7 @@ pub fn snap_grid(win: (u32, u32), px: (u32, u32), cols: u32, rows: u32) -> (f32,
     (cell_w, cell_h, ox.floor(), oy.floor())
 }
 
-/// Przesunięcie siatki o rozmiarze `grid_w × grid_h` px wycentrowanej w oknie `win_w × win_h`.
+/// Offset of a grid of size `grid_w × grid_h` px centered in a window `win_w × win_h`.
 pub fn centered_offset(win_w: u32, win_h: u32, grid_w: u32, grid_h: u32) -> (f32, f32) {
     (
         win_w.saturating_sub(grid_w) as f32 / 2.0,
@@ -194,7 +194,7 @@ pub fn centered_offset(win_w: u32, win_h: u32, grid_w: u32, grid_h: u32) -> (f32
     )
 }
 
-/// `X=…\nY=…\nWIDTH=…\nHEIGHT=…` z `xdotool getwindowgeometry --shell`.
+/// `X=…\nY=…\nWIDTH=…\nHEIGHT=…` from `xdotool getwindowgeometry --shell`.
 pub fn parse_geometry(out: &str) -> Option<(i32, i32, u32, u32)> {
     let get = |key: &str| -> Option<i32> {
         out.lines()
@@ -204,8 +204,8 @@ pub fn parse_geometry(out: &str) -> Option<(i32, i32, u32, u32)> {
     (w > 0 && h > 0).then(|| (get("X").unwrap_or(0), get("Y").unwrap_or(0), w as u32, h as u32))
 }
 
-/// Rozmiary pty wszystkich potomków procesu okna, które mają terminal (powłoki w Konsole:
-/// każda karta ma własny pty, a po zmianie rozmiaru okna nie wszystkie od razu go dostają).
+/// Pty sizes of all descendants of the window process that have a terminal (shells in Konsole:
+/// each tab has its own pty, and after the window is resized not all of them get the new size at once).
 fn pty_candidates(pid: u32) -> Vec<WinSize> {
     let mut found = Vec::new();
     let mut frontier = vec![pid];
@@ -214,7 +214,7 @@ fn pty_candidates(pid: u32) -> Vec<WinSize> {
         for p in frontier {
             for child in children(p) {
                 match pts_of(child).and_then(|tty| winsize(&tty)) {
-                    // potomkowie tego procesu dzielą jego pty — nie schodzimy niżej
+                    // descendants of this process share its pty — we do not descend further
                     Some(ws) => found.push(ws),
                     None => next.push(child),
                 }
@@ -225,10 +225,10 @@ fn pty_candidates(pid: u32) -> Vec<WinSize> {
     found
 }
 
-/// Wybiera rozmiar pty pasujący do okna `win`: spośród tych z pikselami najbliższy rozmiarowi okna
-/// (mieszczący się w nim z tolerancją 2 px). Są piksele, ale żaden nie mieści się w oknie = rozmiar
-/// nieaktualny → `None` (wtedy zwykła pigułka). Brak pikseli w ogóle (emulator ich nie podaje) →
-/// pierwszy pty, a siatkę liczymy od okna (patrz [`snap_grid`]).
+/// Chooses the pty size matching the window `win`: among those with pixels, the one closest to the window size
+/// (fitting in it with a 2 px tolerance). Pixels exist but none fits in the window = a stale
+/// size → `None` (then a plain pill). No pixels at all (the emulator does not provide them) →
+/// the first pty, and the grid is computed from the window (see [`snap_grid`]).
 pub fn pick_winsize(cands: &[WinSize], win: (u32, u32)) -> Option<WinSize> {
     let with_px = || cands.iter().copied().filter(|c| c.2 > 0 && c.3 > 0);
     let fitting = with_px()
@@ -262,7 +262,7 @@ fn winsize(tty: &std::path::Path) -> Option<WinSize> {
     use std::os::fd::AsRawFd;
     let f = std::fs::File::open(tty).ok()?;
     let mut ws = libc::winsize { ws_row: 0, ws_col: 0, ws_xpixel: 0, ws_ypixel: 0 };
-    // SAFETY: `ws` to poprawna struktura `winsize`, a deskryptor żyje do końca wywołania.
+    // SAFETY: `ws` is a valid `winsize` structure, and the descriptor lives until the end of the call.
     let rc = unsafe { libc::ioctl(f.as_raw_fd(), libc::TIOCGWINSZ, &mut ws) };
     (rc == 0).then_some((ws.ws_row as u32, ws.ws_col as u32, ws.ws_xpixel as u32, ws.ws_ypixel as u32))
 }
@@ -271,8 +271,8 @@ fn winsize(tty: &std::path::Path) -> Option<WinSize> {
 mod tests {
     use super::*;
 
-    // zmierzone na zrzucie ekranu Decka (`gamescopectl screenshot`): komórka 11×22 px, siatka
-    // 114×35 wycentrowana w oknie 1280×800 → początek (13; 15)
+    // measured on a Deck screenshot (`gamescopectl screenshot`): cell 11×22 px, grid
+    // 114×35 centered in a 1280×800 window → origin (13; 15)
     const CW: f32 = 11.0;
     const CH: f32 = 22.0;
 
@@ -286,7 +286,7 @@ mod tests {
 
     #[test]
     fn chrome_offset_comes_from_grid_minus_area() {
-        // panel boczny 114−77 = 37 kolumn, pasek 35−34 = 1 rząd; pole w wierszach 30–32
+        // side panel 114−77 = 37 columns, bar 35−34 = 1 row; field in rows 30–32
         let f = field_for(&deck_grid(), pane(), pane(), (30, 32), None).unwrap();
         assert_eq!(f.x, 13.0 + 37.0 * CW);
         assert_eq!(f.y, 15.0 + 31.0 * CH);
@@ -319,20 +319,20 @@ mod tests {
 
     #[test]
     fn grid_is_centered_in_the_window_like_konsole_does() {
-        // Deck: okno 1280×800, siatka 114×11 = 1254 i 35×22 = 770 px → 13 px z lewej, 15 u góry
+        // Deck: window 1280×800, grid 114×11 = 1254 and 35×22 = 770 px → 13 px on the left, 15 at the top
         assert_eq!(centered_offset(1280, 800, 1254, 770), (13.0, 15.0));
         assert_eq!(centered_offset(100, 100, 120, 120), (0.0, 0.0), "siatka większa niż okno");
     }
 
     #[test]
     fn deck_cells_are_whole_pixels_and_the_grid_sits_where_konsole_draws_it() {
-        // ioctl podaje 1258×779 (obszar z resztą), a nie 1254×770 (sama siatka)
+        // ioctl reports 1258×779 (area with the remainder), not 1254×770 (the grid alone)
         let (cw, ch, ox, oy) = snap_grid((1280, 800), (1258, 779), 114, 35);
         assert_eq!((cw, ch, ox, oy), (CW, CH, 13.0, 15.0));
-        // kursor Claude Code na zrzucie: kolumna 43 w x = 486..496, rząd 31 w y = 697..718
+        // Claude Code cursor in the screenshot: column 43 at x = 486..496, row 31 at y = 697..718
         assert_eq!(ox + 43.0 * cw, 486.0);
         assert_eq!(oy + 31.0 * ch, 697.0);
-        // dawny wzór `piksele / kolumny` rozjeżdżał się o kilka px na dole pola
+        // the old `pixels / columns` formula drifted by a few px at the bottom of the field
         let (old_w, old_h) = (1258.0 / 114.0, 779.0 / 35.0);
         assert!((10.5 + 31.0 * old_h) - (oy + 31.0 * ch) > 3.0);
         assert!((11.0 + 114.0 * old_w) - (ox + 114.0 * cw) > 1.5);
@@ -340,12 +340,12 @@ mod tests {
 
     #[test]
     fn grid_without_pixels_in_the_ioctl_falls_back_to_the_window() {
-        // okno z marginesami i resztą: 1280/114 = 11,23 → 11, 800/35 = 22,86 → 22
+        // window with margins and a remainder: 1280/114 = 11.23 → 11, 800/35 = 22.86 → 22
         assert_eq!(snap_grid((1280, 800), (0, 0), 114, 35), (CW, CH, 13.0, 15.0));
-        // obcięcie pikseli w ioctl (o 1 px za mało) nie obniża komórki
+        // pixel truncation in ioctl (1 px too little) does not lower the cell
         assert_eq!(snap_grid((1280, 800), (1253, 769), 114, 35).0, CW);
         assert_eq!(snap_grid((1280, 800), (1253, 769), 114, 35).1, CH);
-        // nieparzysta reszta: zaokrąglenie w dół jak w Qt
+        // odd remainder: rounding down as in Qt
         assert_eq!(snap_grid((1281, 801), (1258, 779), 114, 35).2, 13.0);
     }
 
@@ -369,16 +369,16 @@ mod tests {
 
     #[test]
     fn pty_choice_prefers_the_session_that_fits_the_window() {
-        // Deck: okno 1280×800; dwie sesje o niemal tym samym rozmiarze → ta bliższa oknu
+        // Deck: window 1280×800; two sessions of almost the same size → the one closer to the window
         let a: WinSize = (32, 105, 1260, 768);
         let b: WinSize = (32, 105, 1261, 778);
         assert_eq!(pick_winsize(&[a, b], (1280, 800)), Some(b));
-        // sesja ze starego, większego okna nie pasuje do tego okna
+        // a session from the old, larger window does not fit this window
         let stale: WinSize = (35, 114, 1920, 1080);
         assert_eq!(pick_winsize(&[stale, b], (1280, 800)), Some(b));
-        // same nieaktualne rozmiary = wątpliwość, brak pola
+        // only stale sizes = doubt, no field
         assert_eq!(pick_winsize(&[stale], (1280, 800)), None);
-        // emulator bez pikseli: pierwszy pty, siatka z okna
+        // emulator without pixels: the first pty, grid from the window
         let bare: WinSize = (35, 114, 0, 0);
         assert_eq!(pick_winsize(&[bare], (1280, 800)), Some(bare));
         assert_eq!(pick_winsize(&[], (1280, 800)), None);
@@ -388,7 +388,7 @@ mod tests {
     fn grid_bigger_than_the_window_is_rejected() {
         assert!(grid_fits_window((114, 35), (11.0, 22.0), (1280, 800)));
         assert!(grid_fits_window((105, 32), (12.0, 24.0), (1280, 800)));
-        // komórki z pikseli większego okna, a okno mniejsze
+        // cells from the pixels of the larger window, and the window smaller
         assert!(!grid_fits_window((114, 35), (17.0, 31.0), (1280, 800)));
     }
 

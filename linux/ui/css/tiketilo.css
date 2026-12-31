@@ -1,0 +1,13 @@
+/* Okno tiketilo (TASK-13): poczekalnia przed stroną usługi (łączenie, błąd z ponawianiem). 1280x800 bez przewijania; pismo wg
+   konstytucji UI Decka (treść 22 px, pomocnicze 18, nagłówek 34, drobny druk 14 tylko na plakietce przycisku). Paleta i kroje
+   z tokens.css; własny jest tylko układ. */
+.tl-page, .tl-page body { height: 100%; margin: 0; overflow: hidden; background: var(--surface-window); color: var(--text); font-family: var(--font-body); }
+.tl { box-sizing: border-box; height: 100vh; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px; padding: 32px; text-align: center; }
+.tl-title { margin: 0; font: 500 34px/1.1 var(--font-display); }
+.tl-lead { margin: 0; max-width: 900px; font-size: 22px; line-height: 1.35; }
+.tl[data-state="blad"] .tl-lead { color: var(--danger); font-weight: 600; }
+.tl-reason, .tl-meta { margin: 0; max-width: 900px; font-size: 18px; color: var(--text-2); }
+.tl-reason:empty, .tl-meta:empty { display: none; }
+.tl-hint { margin: 18px 0 0; display: flex; align-items: center; gap: 10px; font-size: 18px; color: var(--text-2); }
+.tl-hint kbd { flex: none; display: inline-grid; place-items: center; min-width: 30px; height: 30px; padding: 0 6px; box-sizing: border-box; border-radius: 15px;
+  font: 700 14px var(--font-body); color: var(--on-amber); background: var(--accent); }

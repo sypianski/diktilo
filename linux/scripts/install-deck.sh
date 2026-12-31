@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Instalacja Diktilo na SteamOS (Steam Deck) bez roota i bez pacmana (TASK-44).
-# Wszystko ląduje w $HOME. Idempotentny; konfiguracji użytkownika nigdy nie nadpisuje.
+# Install Diktilo on SteamOS (Steam Deck) without root and without pacman (TASK-44).
+# Everything lands in $HOME. Idempotent; never overwrites the user's configuration.
 #
-# Użycie: bash scripts/install-deck.sh [--dry-run] [--enable-service] [--install-rust] [--uninstall]
+# Usage: bash scripts/install-deck.sh [--dry-run] [--enable-service] [--install-rust] [--uninstall]
 set -euo pipefail
 
 DRY=0 ENABLE=0 INSTALL_RUST=0 UNINSTALL=0
@@ -38,7 +38,7 @@ APP_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
 DESKTOP="$APP_DIR/diktilo.desktop"
 
 say() { printf '%s\n' "$*"; }
-run() { # wykonaj albo (w --dry-run) tylko wypisz
+run() { # run it or (in --dry-run) only print it
     if [ "$DRY" = 1 ]; then say "[dry-run] $*"; else "$@"; fi
 }
 
@@ -56,7 +56,7 @@ if [ "$UNINSTALL" = 1 ]; then
     exit 0
 fi
 
-# (a) binarek: $DIKTILO_BIN, gotowy obok skryptu / w paczce, albo build ze źródeł
+# (a) binary: $DIKTILO_BIN, a ready one next to the script / in the package, or a build from source
 CANDIDATES=("${DIKTILO_BIN:-}" "$SRC_DIR/diktilo" "$SRC_DIR/scripts/diktilo" "$SRC_DIR/dist/diktilo-x86_64-linux-musl")
 READY=""
 for c in "${CANDIDATES[@]}"; do
@@ -102,7 +102,7 @@ else
     say "Używam gotowego binarka: $READY"
 fi
 
-# (b) binarek -> ~/.local/bin/diktilo (atomowo: kopia + mv, bezpieczne gdy usługa działa)
+# (b) binary -> ~/.local/bin/diktilo (atomically: copy + mv, safe when the service is running)
 run mkdir -p -- "$BIN_DIR"
 if [ "$DRY" = 1 ]; then
     say "[dry-run] install -m 755 $READY $BIN"
@@ -112,26 +112,26 @@ else
 fi
 say "Binarek: $BIN"
 
-# (c) konfiguracja — tylko gdy nie istnieje
+# (c) configuration — only when it does not exist
 EXAMPLE="$SRC_DIR/docs/config.example.toml"
 if [ -e "$CONF" ]; then
     say "Konfiguracja już istnieje — nie ruszam: $CONF"
 elif [ -f "$EXAMPLE" ]; then
     run mkdir -p -- "$CONF_DIR"
     run cp -- "$EXAMPLE" "$CONF"
-    run chmod 600 -- "$CONF" # może zawierać klucz API
+    run chmod 600 -- "$CONF" # may contain an API key
     say "Skopiowano przykładową konfigurację: $CONF"
 else
     say "UWAGA: brak $EXAMPLE — pomijam tworzenie konfiguracji."
 fi
 
-# (d) jednostka systemd użytkownika (NIE włączana bez --enable-service)
-# UWAGA: na Decku działa też INNY demon o podobnej nazwie — diktilo-deck
-# (Python; komentarz głosowy w ludilo, źródła w ~/aparati/steamdeck/diktilo-deck),
-# jednostka diktilo-deck.service. To nie ten program. 2026-10-07 ten instalator
-# nadpisał jego jednostkę (wtedy jeszcze diktilo.service) i komentarz głosowy
-# ludilo przestał działać (ludilo TASK-24). Nie zapisuj tu jednostki pod nazwą
-# diktilo-deck.service i nie nadpisuj cudzej diktilo.service po cichu.
+# (d) systemd user unit (NOT enabled without --enable-service)
+# NOTE: on the Deck a DIFFERENT daemon with a similar name also runs — diktilo-deck
+# (Python; voice-over in ludilo, sources in ~/aparati/steamdeck/diktilo-deck),
+# unit diktilo-deck.service. It is not this program. On 2026-10-07 this installer
+# overwrote its unit (then still diktilo.service) and ludilo's voice-over
+# stopped working (ludilo TASK-24). Do not write a unit here under the name
+# diktilo-deck.service and do not silently overwrite someone else's diktilo.service.
 run mkdir -p -- "$UNIT_DIR"
 if [ -f "$UNIT" ] && grep -q 'diktilo\.py' "$UNIT"; then
     say "UWAGA: $UNIT uruchamia demona Pythona (diktilo.py = diktilo-deck, komentarz głosowy ludilo)."
@@ -143,8 +143,8 @@ if [ "$DRY" = 1 ]; then
     say "[dry-run] zapis $UNIT"
 else
     cat >"$UNIT" <<'U'
-# Diktilo — usługa użytkownika. Musi startować z sesją graficzną: portal
-# GlobalShortcuts (D-Bus) i wklejanie (Wayland/X11) działają tylko w niej.
+# Diktilo — user service. It must start with the graphical session: the
+# GlobalShortcuts portal (D-Bus) and pasting (Wayland/X11) work only in it.
 [Unit]
 Description=Diktilo — dyktowanie push-to-talk
 After=graphical-session.target
@@ -154,20 +154,20 @@ PartOf=graphical-session.target
 ExecStart=%h/.local/bin/diktilo run
 Restart=on-failure
 RestartSec=3
-# Demon po SIGTERM dokańcza kolejkę ≤ 30 s (DEFAULT_SHUTDOWN_GRACE), potem zapisuje
-# niedokończone nagrania do ~/.local/state/diktilo — limit stopu musi być większy.
+# After SIGTERM the daemon finishes the queue for ≤ 30 s (DEFAULT_SHUTDOWN_GRACE), then saves
+# unfinished recordings to ~/.local/state/diktilo — the stop limit must be larger.
 TimeoutStopSec=45
 
 [Install]
-# graphical-session.target, nie default.target: PartOf zatrzymuje usługę przy każdym zamknięciu sesji
-# graficznej (restart Steama, zmiana trybu gry/pulpit), a default.target nie startuje jej z powrotem
-# — dyktowanie milczało do ręcznego `systemctl --user start`.
+# graphical-session.target, not default.target: PartOf stops the service on every closing of the graphical
+# session (Steam restart, game/desktop mode change), and default.target does not start it back
+# — dictation stayed silent until a manual `systemctl --user start`.
 WantedBy=graphical-session.target
 U
 fi
 say "Jednostka: $UNIT"
 
-# (e) wpis w menu aplikacji (bez ikony)
+# (e) application menu entry (without an icon)
 run mkdir -p -- "$APP_DIR"
 if [ "$DRY" = 1 ]; then
     say "[dry-run] zapis $DESKTOP"
@@ -197,12 +197,12 @@ if [ "$ENABLE" = 1 ]; then
     fi
 fi
 
-# (f) sprawdzenie narzędzi pomocniczych
+# (f) check of helper tools
 say ""
 say "=== Narzędzia pomocnicze ==="
 MISSING=0
 have() { command -v "$1" >/dev/null 2>&1; }
-check_any() { # opis, narzędzia...
+check_any() { # description, tools...
     local desc=$1; shift
     local found=""
     for t in "$@"; do if have "$t"; then found="$t"; break; fi; done
@@ -234,7 +234,7 @@ cat <<M
 === Kroki ręczne ===
  1. Edytuj $CONF — ustaw speaches_url, llm_endpoint i llm_api_key.
  2. Backend skrótu evdev (tylko gdy portal GlobalShortcuts nie działa):
-      sudo usermod -aG input deck   # potem wyloguj się i zaloguj ponownie
+      sudo usermod -aG input deck   # then log out and log in again
  3. Test mikrofonu:  diktilo record-test 5
  4. Test demona:     diktilo run   (trzymaj F9, mów, puść)
  5. Autostart:       bash scripts/install-deck.sh --enable-service

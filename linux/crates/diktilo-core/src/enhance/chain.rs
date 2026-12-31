@@ -1,29 +1,29 @@
-//! Łańcuch mechaniczny przed enhancementem: filtr → trim → formatowanie akapitów →
-//! zamiana słów. Port fragmentu `TranscriptionPipeline.swift` (oraz
+//! Mechanical chain before enhancement: filter → trim → paragraph formatting →
+//! word replacement. A port of part of `TranscriptionPipeline.swift` (and
 //! `TranscriptionOutputFilter`, `ParagraphFormatter`, `WordReplacementService`).
 //!
-//! Ten sam łańcuch przechodzą wejścia spekulatywne i finalny transkrypt — dzięki temu
-//! finalny `text_for_ai` może być BAJT W BAJT równy ostatniemu wejściu spekulatywnemu
-//! (trafienie cache). Implementacja jest ręczna (bez crate `regex`, który nie ma
-//! odwołań wstecznych ani lookaroundów używanych przez wzorce ze Swifta).
+//! Speculative inputs and the final transcript go through the same chain — thanks to this
+//! the final `text_for_ai` can be BYTE FOR BYTE equal to the last speculative input
+//! (a cache hit). The implementation is manual (no `regex` crate, which has no
+//! backreferences or lookarounds used by the Swift patterns).
 
-/// Domyślna lista wypełniaczy — `FillerWordManager.defaultFillerWords`.
+/// Default list of filler words — `FillerWordManager.defaultFillerWords`.
 pub const DEFAULT_FILLER_WORDS: &[&str] = &[
     "uh", "um", "uhm", "umm", "uhh", "uhhh", "hmm", "hm", "mmm", "mm", "mh", "ehh",
 ];
 
-/// Parametry łańcucha mechanicznego (z configu).
+/// Parameters of the mechanical chain (from the config).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ChainConfig {
-    /// Słowa-wypełniacze usuwane przez filtr (bez rozróżniania wielkości liter).
+    /// Filler words removed by the filter (case-insensitive).
     pub filler_words: Vec<String>,
-    /// Czy dzielić tekst na akapity (`IsTextFormattingEnabled` w Swifcie).
+    /// Whether to split the text into paragraphs (`IsTextFormattingEnabled` in Swift).
     pub text_formatting: bool,
-    /// Pary (oryginał, zamiennik); oryginał może zawierać warianty po przecinku.
+    /// Pairs (original, replacement); the original may contain comma-separated variants.
     pub replacements: Vec<(String, String)>,
 }
 
-/// Cały łańcuch: wynik to `textForAI` z pipeline'u Swifta.
+/// The whole chain: the result is `textForAI` from the Swift pipeline.
 pub fn text_for_ai(raw: &str, cfg: &ChainConfig) -> String {
     let mut text = filter(raw, &cfg.filler_words);
     text = text.trim().to_owned();
@@ -33,10 +33,10 @@ pub fn text_for_ai(raw: &str, cfg: &ChainConfig) -> String {
     apply_replacements(&text, &cfg.replacements)
 }
 
-/// Gwarantuje znak interpunkcyjny na końcu gotowego tekstu (niezależnie od tego, czy LLM
-/// go postawił): bez `.!?…:;` na końcu — także przed zamykającym cudzysłowem lub nawiasem —
-/// dopisuje kropkę. Pusty tekst zostaje pusty. Stosować na WYNIKU, nie na wejściu LLM
-/// (wejścia spekulatywne muszą się zgadzać bajt w bajt z cache).
+/// Guarantees a punctuation mark at the end of the finished text (regardless of whether the LLM
+/// put one): without `.!?…:;` at the end — also before a closing quote or bracket —
+/// it appends a period. Empty text stays empty. Apply to the RESULT, not to the LLM input
+/// (speculative inputs must match the cache byte for byte).
 pub fn ensure_terminal_punctuation(text: &str) -> String {
     const TERMINAL: &[char] = &['.', '!', '?', '…', ':', ';'];
     const CLOSERS: &[char] = &['"', '\'', ')', ']', '}', '»', '”', '’'];
@@ -50,11 +50,11 @@ pub fn ensure_terminal_punctuation(text: &str) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// Filtr (TranscriptionOutputFilter)
+// Filter (TranscriptionOutputFilter)
 // ---------------------------------------------------------------------------
 
-/// Usuwa bloki `<TAG>…</TAG>`, halucynacje w nawiasach `[]`, `()`, `{}` (w obrębie
-/// linii), wypełniacze; zwija ciągi ≥2 białych znaków do spacji i przycina.
+/// Removes `<TAG>…</TAG>` blocks, hallucinations in brackets `[]`, `()`, `{}` (within
+/// a line), filler words; collapses runs of ≥2 whitespace characters to a space and trims.
 pub fn filter(text: &str, filler_words: &[String]) -> String {
     let mut s = remove_tag_blocks(text);
     for (open, close) in [('[', ']'), ('(', ')'), ('{', '}')] {
@@ -70,8 +70,8 @@ fn is_name_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, ':' | '_' | '-')
 }
 
-/// `<([A-Za-z][A-Za-z0-9:_-]*)[^>]*>[\s\S]*?</\1>` — z semantyką backtrackingu:
-/// najpierw najdłuższa nazwa, potem krótsze prefiksy; treść leniwa (najbliższe zamknięcie).
+/// `<([A-Za-z][A-Za-z0-9:_-]*)[^>]*>[\s\S]*?</\1>` — with backtracking semantics:
+/// first the longest name, then shorter prefixes; lazy content (the nearest closing tag).
 fn remove_tag_blocks(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
@@ -83,7 +83,7 @@ fn remove_tag_blocks(text: &str) -> String {
                 .unwrap_or(rest.len() - 1);
             for k in (1..=name_len).rev() {
                 let name = &rest[1..1 + k];
-                // `[^>]*>`: pierwszy `>` po prefiksie nazwy
+                // `[^>]*>`: the first `>` after the name prefix
                 let Some(gt) = rest[1 + k..].find('>') else {
                     break;
                 };
@@ -102,7 +102,7 @@ fn remove_tag_blocks(text: &str) -> String {
     out
 }
 
-/// `\[.*?\]` itd. — `.` nie dopasowuje nowej linii (domyślnie w NSRegularExpression).
+/// `\[.*?\]` etc. — `.` does not match a newline (the default in NSRegularExpression).
 fn remove_bracketed(text: &str, open: char, close: char) -> String {
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
@@ -123,7 +123,7 @@ fn remove_bracketed(text: &str, open: char, close: char) -> String {
     out
 }
 
-/// Znak „słowny” w sensie ICU `\w` (przybliżenie: alfanumeryczne + `_`).
+/// A "word" character in the ICU `\w` sense (approximation: alphanumeric + `_`).
 fn is_word(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
@@ -132,7 +132,7 @@ fn chars_eq_ci(a: char, b: char) -> bool {
     a == b || a.to_lowercase().eq(b.to_lowercase())
 }
 
-/// Dopasowanie bez rozróżniania wielkości liter od `chars[i]`; zwraca indeks końca.
+/// Case-insensitive match starting at `chars[i]`; returns the end index.
 fn match_ci(chars: &[char], i: usize, pat: &[char]) -> Option<usize> {
     let end = i + pat.len();
     (end <= chars.len()
@@ -143,14 +143,14 @@ fn match_ci(chars: &[char], i: usize, pat: &[char]) -> Option<usize> {
     .then_some(end)
 }
 
-/// Granica słowa ICU `\b` między `chars[i-1]` a `chars[i]`.
+/// ICU word boundary `\b` between `chars[i-1]` and `chars[i]`.
 fn word_boundary(chars: &[char], i: usize) -> bool {
     let before = i > 0 && is_word(chars[i - 1]);
     let after = i < chars.len() && is_word(chars[i]);
     before != after
 }
 
-/// `\b<word>\b[,.]?` bez rozróżniania wielkości liter → usunięcie.
+/// `\b<word>\b[,.]?` case-insensitive → removal.
 fn remove_filler(text: &str, word: &str) -> String {
     let chars: Vec<char> = text.chars().collect();
     let pat: Vec<char> = word.chars().collect();
@@ -172,7 +172,7 @@ fn remove_filler(text: &str, word: &str) -> String {
     out
 }
 
-/// `\s{2,}` → `" "` (pojedyncze białe znaki, także `\n`, zostają bez zmian).
+/// `\s{2,}` → `" "` (single whitespace characters, also `\n`, stay unchanged).
 fn collapse_whitespace(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut run = String::new();
@@ -198,17 +198,17 @@ fn flush_ws(out: &mut String, run: &mut String) {
 }
 
 // ---------------------------------------------------------------------------
-// Akapity (ParagraphFormatter)
+// Paragraphs (ParagraphFormatter)
 // ---------------------------------------------------------------------------
 
 const TARGET_WORD_COUNT: usize = 50;
 const MAX_SENTENCES_PER_CHUNK: usize = 4;
 const MIN_WORDS_FOR_SIGNIFICANT_SENTENCE: usize = 4;
 
-/// Dzieli tekst na zdania: koniec zdania po ciągu `.`, `!`, `?`, `…` (z ewentualnymi
-/// domykającymi cudzysłowami/nawiasami), po którym jest biały znak albo koniec tekstu.
-/// Przybliżenie `NLTokenizer(unit: .sentence)` — nie musi być identyczne ze Swiftem,
-/// bo spekulacja i finał przechodzą przez ten sam kod.
+/// Splits the text into sentences: a sentence ends after a run of `.`, `!`, `?`, `…` (with optional
+/// closing quotes/brackets) followed by whitespace or the end of the text.
+/// An approximation of `NLTokenizer(unit: .sentence)` — it need not be identical to Swift,
+/// because speculation and the final go through the same code.
 pub fn split_sentences(text: &str) -> Vec<String> {
     let chars: Vec<char> = text.chars().collect();
     let mut sentences = Vec::new();
@@ -246,7 +246,7 @@ fn push_sentence(out: &mut Vec<String>, chars: &[char]) {
     }
 }
 
-/// Liczba słów: tokeny rozdzielone białymi znakami zawierające znak alfanumeryczny.
+/// Word count: tokens separated by whitespace containing an alphanumeric character.
 pub fn count_words(sentence: &str) -> usize {
     sentence
         .split_whitespace()
@@ -254,8 +254,8 @@ pub fn count_words(sentence: &str) -> usize {
         .count()
 }
 
-/// Port `ParagraphFormatter.format`: kawałki ~50 słów, max 4 „znaczące” zdania
-/// (≥4 słowa) na akapit, akapity rozdzielone `\n\n`.
+/// A port of `ParagraphFormatter.format`: chunks of ~50 words, at most 4 "significant" sentences
+/// (≥4 words) per paragraph, paragraphs separated by `\n\n`.
 pub fn format_paragraphs(text: &str) -> String {
     let sentences = split_sentences(text);
     let mut paragraphs: Vec<String> = Vec::new();
@@ -298,10 +298,10 @@ pub fn format_paragraphs(text: &str) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// Zamiana słów (WordReplacementService)
+// Word replacement (WordReplacementService)
 // ---------------------------------------------------------------------------
 
-/// Pismo bez spacji między słowami (CJK, tajski) — tam zamiana podciągu bez granic.
+/// Script without spaces between words (CJK, Thai) — there a substring replacement without boundaries.
 fn uses_word_boundaries(text: &str) -> bool {
     !text.chars().any(|c| {
         matches!(c as u32,
@@ -309,14 +309,14 @@ fn uses_word_boundaries(text: &str) -> bool {
     })
 }
 
-/// Zamiany jak w Swifcie: grupy od najdłuższego oryginału, warianty po przecinku
-/// (przycięte, od najdłuższego), bez rozróżniania wielkości liter; granice słowa to
-/// `(?<![a-zA-Z0-9])…(?![a-zA-Z0-9])` (interpunkcja jest granicą). Zamiennik wstawiany
-/// dosłownie (Swift interpretowałby `$1`/`\` w szablonie — tu świadomie nie).
+/// Replacements as in Swift: groups starting from the longest original, comma-separated variants
+/// (trimmed, longest first), case-insensitive; word boundaries are
+/// `(?<![a-zA-Z0-9])…(?![a-zA-Z0-9])` (punctuation is a boundary). The replacement is inserted
+/// literally (Swift would interpret `$1`/`\` in the template — here deliberately not).
 ///
-/// Kolejne grupy działają na wyniku poprzednich, więc zamiany typu `a` → `a a a a` w wielu
-/// grupach rosłyby wykładniczo: wynik nie może przekroczyć [`replacement_budget`] — zamiana,
-/// która by go przekroczyła, jest pomijana (z ostrzeżeniem), a pozostałe kończą się.
+/// Subsequent groups work on the result of the previous ones, so replacements like `a` → `a a a a` in many
+/// groups would grow exponentially: the result must not exceed [`replacement_budget`] — a replacement
+/// that would exceed it is skipped (with a warning), and the remaining ones finish.
 pub fn apply_replacements(text: &str, replacements: &[(String, String)]) -> String {
     let mut sorted: Vec<&(String, String)> = replacements.iter().collect();
     sorted.sort_by_key(|(orig, _)| std::cmp::Reverse(orig.chars().count()));
@@ -343,12 +343,12 @@ pub fn apply_replacements(text: &str, replacements: &[(String, String)]) -> Stri
     out
 }
 
-/// Maksymalny rozmiar wyniku [`apply_replacements`] dla tekstu o `len` bajtach.
+/// Maximum result size of [`apply_replacements`] for text of `len` bytes.
 pub fn replacement_budget(len: usize) -> usize {
     len.saturating_mul(8).max(64 * 1024)
 }
 
-/// `None` = wynik przekroczyłby `budget` bajtów (budowanie przerywane od razu).
+/// `None` = the result would exceed `budget` bytes (building is aborted immediately).
 fn replace_ci(
     text: &str,
     original: &str,
@@ -405,7 +405,7 @@ mod tests {
     #[test]
     fn filter_removes_tag_blocks() {
         assert_eq!(filter("a <noise attr=1>xx\nyy</noise> b", &[]), "a b");
-        // backtracking nazwy: `<ab>` domknięte przez `</a>` (nazwa `a`, atrybut `b`)
+        // name backtracking: `<ab>` closed by `</a>` (name `a`, attribute `b`)
         assert_eq!(filter("x <ab>y</a> z", &[]), "x z");
         assert_eq!(
             filter("bez <zamkniecia> tagu", &[]),
@@ -419,14 +419,14 @@ mod tests {
             filter("[muzyka] Cześć (śmiech) świecie {szum}", &[]),
             "Cześć świecie"
         );
-        // `.` nie przechodzi przez nową linię
+        // `.` does not cross a newline
         assert_eq!(filter("a [b\nc] d", &[]), "a [b\nc] d");
     }
 
     #[test]
     fn filter_removes_fillers_with_boundaries() {
         assert_eq!(filter("Um, no więc uh. tak", &fillers()), "no więc tak");
-        // `um` wewnątrz słowa zostaje (\b), `HMM` bez rozróżniania wielkości liter
+        // `um` inside a word stays (\b), `HMM` case-insensitive
         assert_eq!(filter("album HMM forum", &fillers()), "album forum");
     }
 
@@ -457,8 +457,8 @@ mod tests {
 
     #[test]
     fn paragraphs_split_on_word_target() {
-        // 3 zdania po 20 słów: limit 50 słów osiągnięty po trzecim → jeden akapit,
-        // czwarte zdanie trafia do następnego
+        // 3 sentences of 20 words: the 50-word limit is reached after the third → one paragraph,
+        // the fourth sentence goes to the next
         let long = format!("{}.", vec!["słowo"; 20].join(" "));
         let text = [long.as_str(); 4].join(" ");
         let out = format_paragraphs(&text);
@@ -489,17 +489,17 @@ mod tests {
 
     #[test]
     fn replacements_growth_is_bounded() {
-        // regresja audytu: 40 grup `a` → `a a a a` dawało 4^40 × tekst (wyczerpanie pamięci)
+        // audit regression: 40 groups `a` → `a a a a` gave 4^40 × text (memory exhaustion)
         let r: Vec<(String, String)> = (0..40).map(|_| ("a".into(), "a a a a".into())).collect();
         let text = "a ".repeat(100);
         let out = apply_replacements(&text, &r);
         assert!(out.len() <= replacement_budget(text.len()), "{}", out.len());
         assert!(out.len() > text.len(), "pierwsze zamiany nadal działają");
-        // pojedynczy olbrzymi zamiennik też jest ograniczony
+        // a single huge replacement is limited too
         let big = vec![("a".to_string(), "x".repeat(1 << 20))];
         let out = apply_replacements(&text, &big);
         assert!(out.len() <= replacement_budget(text.len()));
-        // zwykłe zamiany bez zmian
+        // ordinary replacements unchanged
         let r = vec![("foo".to_string(), "Bar".to_string())];
         assert_eq!(apply_replacements("foo baz", &r), "Bar baz");
     }
@@ -521,7 +521,7 @@ mod tests {
             text_for_ai("  [szum] um, restartuję vps.   Gotowe!  ", &cfg),
             "restartuję VPS. Gotowe!"
         );
-        // ten sam wynik dla tego samego wejścia — warunek trafienia cache
+        // the same result for the same input — the condition of a cache hit
         assert_eq!(text_for_ai("um vps", &cfg), text_for_ai("um vps", &cfg));
     }
 }

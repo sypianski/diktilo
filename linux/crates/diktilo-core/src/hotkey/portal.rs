@@ -1,20 +1,20 @@
-//! Backend portalu `org.freedesktop.portal.GlobalShortcuts` (xdg-desktop-portal; KDE
-//! Plasma ≥ 5.27) przez `zbus` — czysty Rust, bez libdbus.
+//! Backend for the `org.freedesktop.portal.GlobalShortcuts` portal (xdg-desktop-portal; KDE
+//! Plasma ≥ 5.27) via `zbus` — pure Rust, no libdbus.
 //!
-//! Protokół (specyfikacja portalu):
-//! 1. `CreateSession(a{sv} options)` z `handle_token` i `session_handle_token` → ścieżka
-//!    obiektu `Request`. Odpowiedź przychodzi sygnałem `org.freedesktop.portal.Request.Response
-//!    (u response, a{sv} results)` na ścieżce
-//!    `/org/freedesktop/portal/desktop/request/SENDER/TOKEN` (SENDER = unikalna nazwa
-//!    połączenia bez `:` i z `.`→`_`) — subskrybujemy ją PRZED wywołaniem, żeby nie
-//!    zgubić szybkiej odpowiedzi. `results["session_handle"]` (s lub o).
+//! Protocol (portal specification):
+//! 1. `CreateSession(a{sv} options)` with `handle_token` and `session_handle_token` → the path of
+//!    the `Request` object. The reply comes as the signal `org.freedesktop.portal.Request.Response
+//!    (u response, a{sv} results)` on the path
+//!    `/org/freedesktop/portal/desktop/request/SENDER/TOKEN` (SENDER = the unique connection name
+//!    without `:` and with `.`→`_`) — we subscribe to it BEFORE the call so as not to
+//!    miss a fast reply. `results["session_handle"]` (s or o).
 //! 2. `BindShortcuts(o session_handle, a(sa{sv}) shortcuts, s parent_window, a{sv} options)`
-//!    — skrót `diktilo-ptt` z `description` i `preferred_trigger` (format XDG shortcuts).
-//!    KDE może pokazać okno potwierdzenia; ostateczne przypisanie wybiera użytkownik.
-//! 3. Sygnały `Activated` / `Deactivated (o session_handle, s shortcut_id, t timestamp,
+//!    — the shortcut `diktilo-ptt` with `description` and `preferred_trigger` (XDG shortcuts format).
+//!    KDE may show a confirmation window; the final assignment is chosen by the user.
+//! 3. Signals `Activated` / `Deactivated (o session_handle, s shortcut_id, t timestamp,
 //!    a{sv} options)` → `Pressed` / `Released`.
 //!
-//! Sesja żyje tak długo, jak połączenie D-Bus (trzymane w tasku przekazującym).
+//! The session lives as long as the D-Bus connection (held in the forwarding task).
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -34,18 +34,18 @@ pub const PORTAL_DEST: &str = "org.freedesktop.portal.Desktop";
 pub const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
 pub const GLOBAL_SHORTCUTS_IFACE: &str = "org.freedesktop.portal.GlobalShortcuts";
 pub const REQUEST_IFACE: &str = "org.freedesktop.portal.Request";
-/// Identyfikator skrótu w sesji portalu.
+/// Shortcut identifier within the portal session.
 pub const SHORTCUT_ID: &str = "diktilo-ptt";
-/// app-id rejestrowany w portalu — musi zgadzać się z nazwą pliku `diktilo.desktop`
-/// (instalowanego przez `scripts/install-deck.sh`). xdg-desktop-portal-kde zapisuje
-/// skróty per app-id; bez rejestracji proces spoza sandboxa nie ma tożsamości.
+/// The app-id registered with the portal — it must match the file name `diktilo.desktop`
+/// (installed by `scripts/install-deck.sh`). xdg-desktop-portal-kde stores
+/// shortcuts per app-id; without registration a process outside the sandbox has no identity.
 pub const APP_ID: &str = "diktilo";
-/// Interfejs rejestracji aplikacji spoza sandboxa (xdg-desktop-portal ≥ 1.19).
+/// Registration interface for apps outside the sandbox (xdg-desktop-portal ≥ 1.19).
 pub const REGISTRY_IFACE: &str = "org.freedesktop.host.portal.Registry";
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const CREATE_SESSION_TIMEOUT: Duration = Duration::from_secs(30);
-/// BindShortcuts może czekać na decyzję użytkownika w oknie dialogowym.
+/// BindShortcuts may wait for the user's decision in a dialog window.
 const BIND_TIMEOUT: Duration = Duration::from_secs(300);
 
 fn portal_err(msg: impl std::fmt::Display) -> Error {
@@ -54,7 +54,7 @@ fn portal_err(msg: impl std::fmt::Display) -> Error {
     )))
 }
 
-/// Unikalny token (dozwolone tylko `[A-Za-z0-9_]`).
+/// A unique token (only `[A-Za-z0-9_]` allowed).
 pub fn new_token(kind: &str) -> String {
     static COUNTER: AtomicU32 = AtomicU32::new(0);
     format!(
@@ -64,20 +64,20 @@ pub fn new_token(kind: &str) -> String {
     )
 }
 
-/// Ścieżka obiektu `Request` dla danej unikalnej nazwy połączenia (np. `:1.42`) i tokenu.
+/// Path of the `Request` object for a given unique connection name (e.g. `:1.42`) and token.
 pub fn request_path(unique_name: &str, token: &str) -> String {
     let sender = unique_name.trim_start_matches(':').replace('.', "_");
     format!("{PORTAL_PATH}/request/{sender}/{token}")
 }
 
-/// Argumenty `Registry.Register(s app_id, a{sv} options)`.
+/// Arguments of `Registry.Register(s app_id, a{sv} options)`.
 pub fn registry_register_args() -> (&'static str, HashMap<&'static str, Value<'static>>) {
     (APP_ID, HashMap::new())
 }
 
-/// Sprawdza odpowiedź `BindShortcuts`: musi zawierać nasz skrót. Brak = `Err`
-/// (np. portal bez app-id zwrócił pustą listę), żeby `auto` mógł spaść na evdev
-/// zamiast zostawić martwy F9. `Ok` niesie opis wyzwalacza (jeśli portal go podał).
+/// Checks the `BindShortcuts` reply: it must contain our shortcut. Missing = `Err`
+/// (e.g. a portal without an app-id returned an empty list), so that `auto` can fall back to evdev
+/// instead of leaving a dead F9. `Ok` carries the trigger description (if the portal provided it).
 pub fn require_bound(results: &HashMap<String, OwnedValue>) -> Result<Option<String>> {
     let bound = bound_shortcuts(results);
     match bound.into_iter().find(|(id, _)| id == SHORTCUT_ID) {
@@ -89,7 +89,7 @@ pub fn require_bound(results: &HashMap<String, OwnedValue>) -> Result<Option<Str
     }
 }
 
-/// Opcje `CreateSession`.
+/// Options of `CreateSession`.
 pub fn create_session_options<'a>(
     handle_token: &'a str,
     session_token: &'a str,
@@ -100,7 +100,7 @@ pub fn create_session_options<'a>(
     ])
 }
 
-/// Lista skrótów dla `BindShortcuts`: `a(sa{sv})`.
+/// List of shortcuts for `BindShortcuts`: `a(sa{sv})`.
 pub fn shortcuts_arg(
     spec: &HotkeySpec,
 ) -> Vec<(&'static str, HashMap<&'static str, Value<'static>>)> {
@@ -116,7 +116,7 @@ pub fn shortcuts_arg(
     )]
 }
 
-/// Interpretuje `Response`: kod 0 = sukces, 1 = anulowane przez użytkownika, 2 = inny błąd.
+/// Interprets `Response`: code 0 = success, 1 = cancelled by the user, 2 = other error.
 pub fn check_response(
     method: &str,
     code: u32,
@@ -129,7 +129,7 @@ pub fn check_response(
     }
 }
 
-/// `results["session_handle"]` — starsze portale dają `s`, nowsze `o`.
+/// `results["session_handle"]` — older portals give `s`, newer ones `o`.
 pub fn session_handle_from(results: &HashMap<String, OwnedValue>) -> Result<String> {
     match results.get("session_handle").map(|v| &**v) {
         Some(Value::Str(s)) => Ok(s.to_string()),
@@ -142,8 +142,8 @@ pub fn session_handle_from(results: &HashMap<String, OwnedValue>) -> Result<Stri
     }
 }
 
-/// Identyfikatory skrótów z `results["shortcuts"]` (`a(sa{sv})`) odpowiedzi BindShortcuts,
-/// razem z `trigger_description`, jeśli jest.
+/// Shortcut identifiers from `results["shortcuts"]` (`a(sa{sv})`) of the BindShortcuts reply,
+/// together with `trigger_description`, if present.
 pub fn bound_shortcuts(results: &HashMap<String, OwnedValue>) -> Vec<(String, Option<String>)> {
     let Some(Value::Array(arr)) = results.get("shortcuts").map(|v| &**v) else {
         return Vec::new();
@@ -172,7 +172,7 @@ pub fn bound_shortcuts(results: &HashMap<String, OwnedValue>) -> Vec<(String, Op
         .collect()
 }
 
-/// Mapuje sygnał (`Activated`/`Deactivated`) na zdarzenie, jeśli dotyczy naszej sesji i skrótu.
+/// Maps a signal (`Activated`/`Deactivated`) to an event, if it concerns our session and shortcut.
 pub fn signal_to_event(
     member: &str,
     session: &str,
@@ -199,9 +199,9 @@ async fn shortcuts_proxy(conn: &Connection) -> zbus::Result<Proxy<'static>> {
         .await
 }
 
-/// Wywołuje `Registry.Register(APP_ID)`. Błąd jest ignorowany: starsze portale nie mają
-/// tego interfejsu, a przy już zarejestrowanym app-id (np. proces z unitu systemd) portal
-/// też zwraca błąd. Musi nastąpić przed pierwszym innym wywołaniem portalu.
+/// Calls `Registry.Register(APP_ID)`. The error is ignored: older portals do not have
+/// this interface, and with an already registered app-id (e.g. a process from a systemd unit) the portal
+/// also returns an error. It must happen before the first other portal call.
 async fn register_app_id(conn: &Connection) {
     let (id, opts) = registry_register_args();
     let res = conn
@@ -219,7 +219,7 @@ async fn register_app_id(conn: &Connection) {
     }
 }
 
-/// Sesja portalu z przypisanym skrótem i zasubskrybowanymi sygnałami.
+/// A portal session with an assigned shortcut and subscribed signals.
 struct Established {
     session: String,
     activated: zbus::proxy::SignalStream<'static>,
@@ -233,7 +233,7 @@ pub struct PortalBackend {
 }
 
 impl PortalBackend {
-    /// Łączy się z sesyjną szyną i sprawdza, czy portal wystawia GlobalShortcuts.
+        /// Connects to the session bus and checks whether the portal exposes GlobalShortcuts.
     pub async fn probe() -> Result<Self> {
         let fut = async {
             let conn = Connection::session()
@@ -263,7 +263,7 @@ impl PortalBackend {
         self.version
     }
 
-    /// Wywołuje metodę portalu zwracającą `Request` i czeka na jego `Response`.
+        /// Calls a portal method that returns a `Request` and waits for its `Response`.
     async fn request<B>(
         &self,
         proxy: &Proxy<'_>,
@@ -296,7 +296,7 @@ impl PortalBackend {
             .await
             .map_err(|e| portal_err(format!("{method}: {e}")))?;
         if handle.as_str() != expected {
-            // Bardzo stare portale (<0.9) nie respektowały handle_token.
+                        // Very old portals (<0.9) did not respect handle_token.
             tracing::warn!(%handle, %expected, "portal: nieoczekiwana ścieżka Request");
         }
         let msg = tokio::time::timeout(timeout, responses.next())
@@ -310,8 +310,8 @@ impl PortalBackend {
 }
 
 impl PortalBackend {
-    /// CreateSession + BindShortcuts. `Err` także wtedy, gdy portal nie przypisał naszego
-    /// skrótu — wywoływane z `select_backend`, by `auto` mógł spaść na evdev.
+        /// CreateSession + BindShortcuts. `Err` also when the portal did not assign our
+        /// shortcut — called from `select_backend`, so that `auto` can fall back to evdev.
     pub async fn establish(&mut self, spec: &HotkeySpec) -> Result<()> {
         let proxy = shortcuts_proxy(&self.conn).await.map_err(portal_err)?;
         let activated = proxy
@@ -380,7 +380,7 @@ impl HotkeyBackend for PortalBackend {
             let (tx, rx) = mpsc::channel(64);
             let conn = self.conn.clone();
             let task = tokio::spawn(async move {
-                let _conn = conn; // sesja portalu żyje z połączeniem
+                let _conn = conn; // the portal session lives with the connection
                 loop {
                     let (member, msg) = tokio::select! {
                         m = activated.next() => ("Activated", m),

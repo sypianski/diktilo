@@ -1,19 +1,19 @@
-//! Wspólne ponawianie `spawn` przy ETXTBSY (`Text file busy`).
+//! Shared retrying of `spawn` on ETXTBSY (`Text file busy`).
 //!
-//! Równoległy fork w innym wątku może chwilowo odziedziczyć deskryptor zapisu świeżo
-//! zapisanego skryptu narzędzia; okno trwa do `exec` dziecka. Pod dużym obciążeniu bywa
-//! długie (setki ms), więc budżet to ok. 1 s; w normalnej pracy ETXTBSY nie występuje.
+//! A parallel fork in another thread may briefly inherit the write descriptor of a freshly
+//! written tool script; the window lasts until the child's `exec`. Under heavy load it can be
+//! long (hundreds of ms), so the budget is about 1 s; in normal operation ETXTBSY does not occur.
 
 use std::io;
 use std::process::{Child, Command};
 use std::time::Duration;
 
-/// Maksymalna liczba ponowień przy ETXTBSY.
+/// Maximum number of retries on ETXTBSY.
 pub const ETXTBSY_RETRIES: u32 = 50;
-/// Przerwa między ponowieniami.
+/// Pause between retries.
 pub const ETXTBSY_RETRY_DELAY: Duration = Duration::from_millis(20);
 
-/// Wywołuje `spawn`, ponawiając (do `max` razy, co `delay`) tylko przy ETXTBSY.
+/// Calls `spawn`, retrying (up to `max` times, every `delay`) only on ETXTBSY.
 pub fn retry_on_etxtbsy<T>(
     max: u32,
     delay: Duration,
@@ -31,7 +31,7 @@ pub fn retry_on_etxtbsy<T>(
     }
 }
 
-/// `Command::spawn` z ponawianiem przy ETXTBSY (domyślny budżet ok. 1 s).
+/// `Command::spawn` with retries on ETXTBSY (default budget about 1 s).
 pub fn spawn_retry(cmd: &mut Command) -> io::Result<Child> {
     retry_on_etxtbsy(ETXTBSY_RETRIES, ETXTBSY_RETRY_DELAY, || cmd.spawn())
 }

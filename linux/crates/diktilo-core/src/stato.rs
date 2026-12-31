@@ -1,19 +1,19 @@
-//! Most dla aplikacji (TASK-56 AC4) — `stato.json` i kolejka FIFO `ctl`, zgodne ze starym
-//! `diktilo.py`, żeby Ludilo (komentarz głosowy do filmu) i Spektilo działały bez zmian.
+//! Bridge for applications (TASK-56 AC4) — `stato.json` and the `ctl` FIFO queue, compatible with the old
+//! `diktilo.py`, so that Ludilo (voice-over for a video) and Spektilo work unchanged.
 //!
-//! * `stato.json` — stan na żywo: `stan` (`bezczynny` | `nagrywam` | `rozpoznaje` | `gotowe` |
-//!   `blad`), `id` (numer nagrania), `cel`, `sekundy`, `podglad` (tekst na żywo), `tekst`
-//!   (wynik), `blad`, `zrodlo`. Pisany atomowo ([`write_atomic_private`]) po każdej zmianie
-//!   stanu; podgląd na żywo i sekundy co [`FLUSH_EVERY`], żeby nie robić `fsync` przy każdym
-//!   słowie.
-//! * `ctl` — FIFO z poleceniami (jedno na linię): `start|toggle <cel>`, `stop`, `cancel`.
-//!   Cel `wpisz` = zwykłe dyktowanie (tekst trafia do okna z fokusem), cel `plik` = tekst
-//!   zostaje w `stato.json` i odbiera go aplikacja, która zleciła nagranie
+//! * `stato.json` — live state: `stan` (state: `bezczynny` | `nagrywam` | `rozpoznaje` | `gotowe` |
+//!   `blad`), `id` (recording number), `cel` (target), `sekundy` (seconds), `podglad` (live text), `tekst`
+//!   (result), `blad` (error), `zrodlo` (source). Written atomically ([`write_atomic_private`]) after every
+//!   state change; live preview and seconds every [`FLUSH_EVERY`], so as not to `fsync` on every
+//!   word.
+//! * `ctl` — a FIFO with commands (one per line): `start|toggle <target>`, `stop`, `cancel`.
+//!   Target `wpisz` = regular dictation (text goes to the focused window), target `plik` = the text
+//!   stays in `stato.json` and is picked up by the application that ordered the recording
 //!   ([`ControlCommand::StartFile`]).
 //!
-//! Most jest opt-in (`app_bridge_dir` w configu, zwykle `~/.local/state/diktilo`): stara
-//! usługa Python pisze w tym samym katalogu, więc dwa klienty naraz nie mogą z niego
-//! korzystać (patrz `paths.rs`). Pole jest chronione przed zmianą z GUI.
+//! The bridge is opt-in (`app_bridge_dir` in the config, usually `~/.local/state/diktilo`): the old
+//! Python service writes to the same directory, so two clients cannot use it at the
+//! same time (see `paths.rs`). The field is protected from changes via the GUI.
 
 use std::io;
 use std::os::unix::fs::FileTypeExt;
@@ -30,14 +30,16 @@ use crate::paths::write_atomic_private;
 
 pub const STATO_FILE: &str = "stato.json";
 pub const CTL_FILE: &str = "ctl";
-/// Podpowiedź przy zakończeniu bez żadnego tekstu (aplikacja pokazuje ją zamiast pustki).
+/// Hint when finishing without any text (the application shows it instead of emptiness).
 pub const NOTHING_HINT: &str = "nie rozpoznano mowy — mikrofon wyciszony albo za daleko";
-/// Jak często zrzucać podgląd na żywo i sekundy do pliku.
+/// The same hint in English ([`crate::lang`]); the bridge file keeps the Polish one (contract with the apps).
+pub const NOTHING_HINT_EN: &str = "no speech recognised — microphone muted or too far away";
+/// How often to dump the live preview and seconds to the file.
 const FLUSH_EVERY: Duration = Duration::from_millis(200);
 const CEL_TYPE: &str = "wpisz";
 const CEL_FILE: &str = "plik";
 
-/// Zawartość `stato.json` (nazwy pól jak w `diktilo.py`).
+/// Contents of `stato.json` (field names as in `diktilo.py`).
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Stato {
     pub stan: &'static str,
@@ -65,21 +67,21 @@ impl Default for Stato {
     }
 }
 
-/// Jak pilnie zapisać zmianę.
+/// How urgently to write a change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Change {
     None,
-    /// Przy najbliższym tyknięciu (podgląd na żywo).
+    /// On the nearest tick (live preview).
     Lazy,
-    /// Od razu (zmiana stanu, wynik, błąd).
+    /// Immediately (state change, result, error).
     Now,
 }
 
-/// Maszyna stanu: zdarzenia rdzenia → `stato.json`. Bez wejścia/wyjścia, więc testowalna.
+/// State machine: core events → `stato.json`. No I/O, so testable.
 #[derive(Debug, Default)]
 pub struct Bridge {
     pub stato: Stato,
-    /// Cel zlecony poleceniem z `ctl`, który przejmie najbliższe nagranie.
+    /// Target ordered by a `ctl` command that will take over the nearest recording.
     pending_cel: Option<&'static str>,
     got_result: bool,
     started: Option<Instant>,
@@ -90,7 +92,7 @@ impl Bridge {
         Self::default()
     }
 
-    /// Zapamiętuje cel dla nagrania, które właśnie ma ruszyć (polecenie `start <cel>`).
+    /// Remembers the target for the recording that is about to start (the `start <target>` command).
     fn expect(&mut self, cel: &'static str) {
         self.pending_cel = Some(cel);
     }
@@ -101,7 +103,7 @@ impl Bridge {
         self.stato.blad.clear();
     }
 
-    /// Wynik poprzedniego zadania nie może nadpisać nagrania, które już trwa.
+    /// The result of a previous job must not overwrite a recording that is already in progress.
     fn awaiting_result(&self) -> bool {
         self.stato.stan == "rozpoznaje"
     }
@@ -169,7 +171,7 @@ impl Bridge {
         }
     }
 
-    /// Tyknięcie zegara: licznik sekund nagrania. `true` = zmiana do zapisu.
+    /// Clock tick: the recording seconds counter. `true` = a change to write.
     pub fn tick(&mut self) -> bool {
         match (self.stato.stan, self.started) {
             ("nagrywam", Some(t)) if t.elapsed().as_secs() != self.stato.sekundy => {
@@ -180,7 +182,7 @@ impl Bridge {
         }
     }
 
-    /// Polecenie z `ctl` → komenda dla demona (`None` = nieznane albo nie na miejscu).
+    /// Command from `ctl` → command for the daemon (`None` = unknown or out of place).
     pub fn command(&mut self, line: &str) -> Option<ControlCommand> {
         let mut words = line.split_whitespace();
         let verb = words.next()?;
@@ -193,7 +195,7 @@ impl Bridge {
                 _ => return None,
             };
             if recording {
-                return None; // demon i tak zignoruje; nie zostawiamy po sobie fałszywego celu
+                return None; // the daemon would ignore it anyway; we do not leave a false target behind
             }
             this.expect(cel);
             Some(cmd)
@@ -218,8 +220,8 @@ fn write_stato(dir: &Path, stato: &Stato) {
     }
 }
 
-/// Otwiera (a w razie braku tworzy) kolejkę `ctl`. Plik o tej nazwie, który nie jest FIFO, to
-/// błąd — nie nadpisujemy cudzych plików.
+/// Opens (and creates if missing) the `ctl` queue. A file with that name that is not a FIFO is an
+/// error — we do not overwrite other people's files.
 fn open_ctl(dir: &Path) -> io::Result<Lines<BufReader<pipe::Receiver>>> {
     let path = dir.join(CTL_FILE);
     match std::fs::symlink_metadata(&path) {
@@ -241,13 +243,13 @@ fn open_ctl(dir: &Path) -> io::Result<Lines<BufReader<pipe::Receiver>>> {
         }
         Err(e) => return Err(e),
     }
-    // read_write: kolejka nie zgłasza końca pliku, gdy piszący się rozłączy
+    // read_write: the queue does not report EOF when the writer disconnects
     let rx = pipe::OpenOptions::new().read_write(true).open_receiver(&path)?;
     Ok(BufReader::new(rx).lines())
 }
 
-/// Pętla mostu: zdarzenia rdzenia → `stato.json`, polecenia z `ctl` → komendy demona.
-/// Kończy się, gdy zamknie się kanał zdarzeń (koniec demona).
+/// Bridge loop: core events → `stato.json`, commands from `ctl` → daemon commands.
+/// Ends when the event channel closes (end of the daemon).
 pub async fn run(
     dir: PathBuf,
     mut events: broadcast::Receiver<Event>,
@@ -275,7 +277,7 @@ pub async fn run(
                     Change::Lazy => dirty = true,
                     Change::None => {}
                 },
-                // zgubione zdarzenia: następne zmiany stanu i tak nadpiszą plik
+                // lost events: the next state changes will overwrite the file anyway
                 Err(broadcast::error::RecvError::Lagged(_)) => {}
                 Err(broadcast::error::RecvError::Closed) => break,
             },
@@ -287,13 +289,13 @@ pub async fn run(
             } => match line {
                 Ok(Some(line)) => {
                     if !line.trim().is_empty() {
-                        // TASK-86: polecenia z aplikacji nie zostawiały śladu w dzienniku, więc nagranie
-                        // zlecone przez okno wyglądało jak start bez skrótu z pada
+                        // TASK-86: commands from applications left no trace in the log, so a recording
+                        // ordered by the window looked like a start without a shortcut from the gamepad
                         tracing::info!(line = %line.trim(), stan = %bridge.stato.stan, "ctl: polecenie z aplikacji");
                     }
                     if let Some(cmd) = bridge.command(line.trim()) {
                         if control.send(cmd).is_err() {
-                            break; // demon już nie słucha
+                            break; // the daemon is no longer listening
                         }
                     } else if !line.trim().is_empty() {
                         tracing::warn!(line = %line.trim(), "ctl: nieznane polecenie");
@@ -356,7 +358,7 @@ mod tests {
         b.apply(&st(RecordingState::Done));
         assert_eq!(b.stato.stan, "gotowe");
         assert_eq!((b.stato.tekst.as_str(), b.stato.blad.as_str()), ("Ala ma kota.", ""));
-        // następne nagranie czyści poprzedni wynik i podbija id
+        // the next recording clears the previous result and bumps the id
         b.apply(&st(RecordingState::Recording));
         assert_eq!((b.stato.id, b.stato.tekst.as_str(), b.stato.podglad.as_str()), (2, "", ""));
     }
@@ -389,7 +391,7 @@ mod tests {
         let mut b = Bridge::new();
         b.apply(&st(RecordingState::Recording));
         b.apply(&st(RecordingState::Processing));
-        b.apply(&st(RecordingState::Recording)); // nowe nagranie, zanim poprzednie się skończyło
+        b.apply(&st(RecordingState::Recording)); // new recording before the previous one finished
         assert_eq!(b.apply(&result("stary")), Change::None);
         assert_eq!(b.apply(&st(RecordingState::Done)), Change::None);
         assert_eq!((b.stato.stan, b.stato.tekst.as_str()), ("nagrywam", ""));
@@ -401,7 +403,7 @@ mod tests {
         assert_eq!(b.command("start wpisz"), Some(ControlCommand::Start));
         b.apply(&st(RecordingState::Recording));
         assert_eq!(b.stato.cel, "wpisz");
-        // w trakcie nagrania: start ignorowany, toggle kończy
+        // during recording: start is ignored, toggle ends it
         assert_eq!(b.command("start plik"), None);
         assert_eq!(b.command("toggle plik"), Some(ControlCommand::Stop));
         assert_eq!(b.command("stop"), Some(ControlCommand::Stop));
@@ -410,7 +412,7 @@ mod tests {
         assert_eq!(b.command("toggle plik"), Some(ControlCommand::StartFile));
         b.apply(&st(RecordingState::Recording));
         assert_eq!(b.stato.cel, "plik");
-        // brak celu = wpisz; nieznany cel i nieznane polecenie = nic
+        // no target = wpisz; unknown target and unknown command = nothing
         b.apply(&st(RecordingState::Idle));
         assert_eq!(b.command("start"), Some(ControlCommand::Start));
         assert_eq!(b.command("start cos"), None);
@@ -424,7 +426,7 @@ mod tests {
         assert_eq!(b.command("start plik"), Some(ControlCommand::StartFile));
         b.apply(&Event::Error { message: "nagranie odrzucone".into() });
         b.apply(&st(RecordingState::Idle));
-        b.apply(&st(RecordingState::Recording)); // skrót klawiszowy
+        b.apply(&st(RecordingState::Recording)); // keyboard shortcut
         assert_eq!(b.stato.cel, "wpisz");
     }
 
@@ -436,7 +438,7 @@ mod tests {
         let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel();
         let task = tokio::spawn(run(dir.clone(), ev_rx, ctl_tx));
 
-        // czekamy, aż most utworzy FIFO i zapisze stan początkowy
+        // wait until the bridge creates the FIFO and writes the initial state
         let fifo = dir.join(CTL_FILE);
         for _ in 0..100 {
             if fifo.exists() && dir.join(STATO_FILE).exists() {

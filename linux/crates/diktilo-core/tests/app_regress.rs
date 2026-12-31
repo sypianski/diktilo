@@ -1,7 +1,7 @@
-//! TASK-45: testy regresyjne demona — A2/A3 (zwis sieci przy dużym strumieniu audio nie
-//! zamraża pętli: Stop obsłużony, batch dostaje całe audio), A4 (zamknięcie w trakcie
-//! wiszącej transkrypcji → nagranie w pliku ratunkowym), A12 (toggle: odrzucony start nie
-//! „zjada” następnego wciśnięcia).
+//! TASK-45: regression tests of the daemon — A2/A3 (a network hang with a large audio stream does not
+//! freeze the loop: Stop is handled, batch gets all the audio), A4 (shutdown during a
+//! hanging transcription → recording in the rescue file), A12 (toggle: a rejected start does not
+//! "eat" the next press).
 
 mod common;
 
@@ -114,6 +114,7 @@ fn start(dir: PathBuf, o: Opts) -> Harness {
         rescue_dir: Some(dir.join("rescue")),
         shutdown_grace: o.grace,
         reports: Some(rtx),
+        pole: None,
         config: cfg,
     };
     let (stop, stop_rx) = oneshot::channel::<()>();
@@ -130,7 +131,7 @@ fn start(dir: PathBuf, o: Opts) -> Harness {
 }
 
 impl Harness {
-    /// Zamyka demona; zwraca czas od sygnału do końca `run()`.
+    /// Shuts the daemon down; returns the time from the signal to the end of `run()`.
     async fn shutdown(&mut self, limit: Duration) -> Duration {
         let t0 = Instant::now();
         self.stop.take().unwrap().send(()).unwrap();
@@ -143,8 +144,8 @@ impl Harness {
     }
 }
 
-/// Speaches, które „zawiesza się” po handshake'u WS (nie czyta, nie zamyka), a batch
-/// (POST) obsługuje normalnie; zwraca liczbę próbek WAV z zapytania batch.
+/// Speaches that "hangs" after the WS handshake (does not read, does not close), while batch
+/// (POST) is served normally; returns the number of WAV samples from the batch request.
 async fn stalling_speaches(reply: &'static str) -> (String, oneshot::Receiver<usize>) {
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", l.local_addr().unwrap());
@@ -164,7 +165,7 @@ async fn stalling_speaches(reply: &'static str) -> (String, oneshot::Receiver<us
                 });
                 continue;
             }
-            // POST batch: czytamy liniowo do Content-Length
+            // POST batch: we read linearly up to Content-Length
             let mut buf = Vec::new();
             let mut chunk = vec![0u8; 1 << 16];
             let mut need: Option<usize> = None;
@@ -207,9 +208,9 @@ async fn stalling_speaches(reply: &'static str) -> (String, oneshot::Receiver<us
     (base, rx)
 }
 
-/// A2+A3 na poziomie demona: narzędzie audio wypluwa 16 MB (8 M próbek), serwer realtime
-/// po handshake'u przestaje czytać. Pętla nie może zamarznąć na wysyłce WS: puszczenie
-/// klawisza musi zostać obsłużone, a batch dostać CAŁE nagranie.
+/// A2+A3 at the daemon level: the audio tool spits out 16 MB (8 M samples), the realtime server
+/// stops reading after the handshake. The loop must not freeze on the WS send: releasing the
+/// key must be handled, and batch must get the WHOLE recording.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn network_stall_with_heavy_audio_does_not_freeze_daemon() {
     const BYTES: usize = 16_000_000;
@@ -231,7 +232,7 @@ async fn network_stall_with_heavy_audio_does_not_freeze_daemon() {
         },
     );
     h.inj.press().await;
-    // całe 16 MB jest już w potoku/odczytane (zostaje ≤ 64 KiB) — to jest „nagrane”
+    // all 16 MB is already in the pipe/read (≤ 64 KiB remain) — that counts as "recorded"
     wait_until("narzędzie audio wypisało wszystko", || marker.exists()).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     h.inj.release().await;
@@ -247,7 +248,7 @@ async fn network_stall_with_heavy_audio_does_not_freeze_daemon() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// Serwer, który przyjmuje połączenia i nigdy nic nie odpowiada (ani WS, ani batch).
+/// A server that accepts connections and never answers anything (neither WS nor batch).
 async fn black_hole() -> String {
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", l.local_addr().unwrap());
@@ -274,8 +275,8 @@ fn rescued_wavs(dir: &Path) -> Vec<PathBuf> {
     v
 }
 
-/// A4: SIGTERM w trakcie nagrania, speaches nie odpowiada (batch wisi dłużej niż
-/// `shutdown_grace`) → po `shutdown_grace` istnieje `nagranie-*.wav` z dokładnym PCM.
+/// A4: SIGTERM during recording, speaches does not answer (batch hangs longer than
+/// `shutdown_grace`) → after `shutdown_grace` a `nagranie-*.wav` ("recording") exists with the exact PCM.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shutdown_during_hanging_transcription_rescues_recording() {
     let d = dir("grace");
@@ -302,7 +303,7 @@ async fn shutdown_during_hanging_transcription_rescues_recording() {
     h.inj.press().await;
     let notes = h.notes.clone();
     wait_until("start nagrywania", || !notes.all().is_empty()).await;
-    tokio::time::sleep(Duration::from_millis(400)).await; // PCM z narzędzia dotarło
+    tokio::time::sleep(Duration::from_millis(400)).await; // PCM from the tool arrived
     let took = h.shutdown(Duration::from_secs(10)).await;
     assert!(took < Duration::from_secs(5), "shutdown trwał {took:?}");
     let wavs = rescued_wavs(&d);
@@ -321,8 +322,8 @@ async fn shutdown_during_hanging_transcription_rescues_recording() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// A12 (demon): toggle + start odrzucony (brak narzędzia audio). Każde kolejne wciśnięcie
-/// ma znów próbować startu — dwa wciśnięcia = dwa powiadomienia `AudioFailed`.
+/// A12 (daemon): toggle + start rejected (no audio tool). Every subsequent press
+/// must try to start again — two presses = two `AudioFailed` notifications.
 #[tokio::test]
 async fn toggle_rejected_start_does_not_swallow_next_press() {
     let d = dir("toggle");
@@ -349,7 +350,7 @@ async fn toggle_rejected_start_does_not_swallow_next_press() {
     h.inj.release().await;
     let notes = h.notes.clone();
     wait_until("pierwsze AudioFailed", || !notes.all().is_empty()).await;
-    tokio::time::sleep(Duration::from_millis(50)).await; // informacja zwrotna do maszyny
+    tokio::time::sleep(Duration::from_millis(50)).await; // feedback to the machine
     h.inj.press().await;
     h.inj.release().await;
     let notes2 = h.notes.clone();
@@ -366,8 +367,8 @@ async fn toggle_rejected_start_does_not_swallow_next_press() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// A12 (maszyna): po `start_rejected` w Toggle następne wciśnięcie to `Start`, a w PTT
-/// puszczenie nie wysyła już `Stop`, za to kolejne wciśnięcie startuje.
+/// A12 (machine): after `start_rejected` in Toggle the next press is `Start`, and in PTT
+/// releasing no longer sends `Stop`, but the next press starts.
 #[test]
 fn machine_start_rejected_resets_state() {
     let t0 = Instant::now();

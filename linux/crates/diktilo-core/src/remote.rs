@@ -1,15 +1,15 @@
-//! Rozpoznawanie zdalne: large-v3 na Macu przez usługę korekto na VPS (port `zdalne_rozpoznanie()`
-//! z `diktilo.py`).
+//! Remote transcription: large-v3 on the Mac via the korekto service on the VPS (a port of `zdalne_rozpoznanie()`
+//! from `diktilo.py`).
 //!
-//! Konfiguracja leży w pliku JSON usługi korekto (`korekto_file` w configu, ten sam plik co dla
-//! klienta Python): `{"url": "https://…/korekto", "token": "…", "transkrypcja": true}`. Nagranie
-//! idzie `POST {url}/transkrypcja` (WAV, `Authorization: Bearer`), odpowiedź to `{"tekst": "…"}`.
-//! large-v3 jest w benchmarku dokładniejszy od lokalnego turbo na nazwach własnych i angielskich
-//! terminach, więc to PIERWSZY wybór; brak sieci, błąd albo przekroczony czas = `None` i dalej
-//! zwykły silnik (lokalny / speaches). Po porażce przez [`COOLDOWN`] nie próbujemy ponownie, żeby
-//! dyktowanie offline nie czekało za każdym razem na timeout.
+//! The configuration lives in the korekto service JSON file (`korekto_file` in the config, the same file as for the
+//! Python client): `{"url": "https://…/korekto", "token": "…", "transkrypcja": true}`. The recording
+//! goes by `POST {url}/transkrypcja` (WAV, `Authorization: Bearer`), the response is `{"tekst": "…"}`.
+//! large-v3 is more accurate in the benchmark than the local turbo on proper names and English
+//! terms, so it is the FIRST choice; no network, an error or a timeout = `None` and on to the
+//! regular engine (local / speaches). After a failure we do not try again for [`COOLDOWN`], so that
+//! offline dictation does not wait for a timeout every time.
 //!
-//! Token nigdy nie trafia do logów ani do `Debug`.
+//! The token never reaches the logs or `Debug`.
 
 use std::path::Path;
 use std::sync::Mutex;
@@ -17,13 +17,18 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
-/// Przerwa po błędzie zdalnego rozpoznawania.
+/// Pause after a remote transcription error.
 pub const COOLDOWN: Duration = Duration::from_secs(60);
-/// Limit czasu: 5 s zapasu + pół czasu nagrania (large-v3 liczy ok. 0,2×), najwyżej 40 s.
+/// Time limit: 4 s margin + 0.3× the recording time, at most 20 s. Measured 2026-11-28: a 30 s
+/// chunk takes 1.7–3.6 s (turbo / large-v3), and with several chunks in flight the last one waits
+/// in the server queue — 13 s for a 30 s chunk has a margin, and a dead tunnel does not block dictation
+/// for 40 s (the earlier formula 5 s + 0.5×, ≤ 40 s).
 pub fn timeout_for(seconds: f64) -> Duration {
-    Duration::from_secs_f64((5.0 + 0.5 * seconds).min(40.0))
+    Duration::from_secs_f64((4.0 + 0.3 * seconds).min(20.0))
 }
-/// Największy akceptowany plik korekto [bajty]: zwykły plik, nie FIFO ani `/dev/zero`.
+/// Connection establishment limit (TCP + TLS over the tailnet).
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+/// Largest accepted korekto file [bytes]: a regular file, not a FIFO or `/dev/zero`.
 const MAX_FILE_BYTES: u64 = 64 * 1024;
 
 #[derive(Deserialize)]
@@ -38,6 +43,9 @@ pub struct RemoteTranscriber {
     endpoint: String,
     token: String,
     down_until: Mutex<Option<Instant>>,
+    /// One client for the whole lifetime of the daemon: subsequent chunks ride the same connection
+    /// (keep-alive), without a new TCP + TLS over the tailnet on every request (~0.1–0.3 s).
+    client: reqwest::Client,
 }
 
 impl std::fmt::Debug for RemoteTranscriber {
@@ -55,11 +63,17 @@ impl RemoteTranscriber {
             endpoint: format!("{}/transkrypcja", base_url.trim_end_matches('/')),
             token: token.to_owned(),
             down_until: Mutex::new(None),
+            client: reqwest::Client::builder()
+                .connect_timeout(CONNECT_TIMEOUT)
+                .pool_idle_timeout(Duration::from_secs(120))
+                .tcp_keepalive(Duration::from_secs(30))
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new()),
         }
     }
 
-    /// Wczytuje plik korekto. `None` = brak pliku / nie zwykły plik / zły JSON / adres nie jest
-    /// http(s) / `transkrypcja` wyłączona (zdalne rozpoznawanie jest dodatkiem, nie błędem).
+    /// Loads the korekto file. `None` = no file / not a regular file / bad JSON / the address is not
+    /// http(s) / `transkrypcja` disabled (remote transcription is an add-on, not an error).
     pub fn from_file(path: &Path) -> Option<Self> {
         use std::io::Read;
         let meta = std::fs::metadata(path).ok()?;
@@ -82,7 +96,7 @@ impl RemoteTranscriber {
         (f.transkrypcja && url_ok && !f.token.is_empty()).then(|| Self::new(&f.url, &f.token))
     }
 
-    /// `true`, gdy nie trwa przerwa po poprzednim błędzie.
+    /// `true` when no pause after a previous error is in effect.
     pub fn available(&self) -> bool {
         match *self.down_until.lock().unwrap() {
             Some(t) => Instant::now() >= t,
@@ -94,7 +108,7 @@ impl RemoteTranscriber {
         *self.down_until.lock().unwrap() = Some(Instant::now() + COOLDOWN);
     }
 
-    /// Tekst z large-v3 albo `None` (przerwa po błędzie, sieć, HTTP, zła odpowiedź).
+    /// Text from large-v3 or `None` (pause after an error, network, HTTP, bad response).
     pub async fn transcribe(&self, pcm: &[i16]) -> Option<String> {
         if !self.available() {
             return None;
@@ -102,7 +116,8 @@ impl RemoteTranscriber {
         let seconds = pcm.len() as f64 / f64::from(crate::audio::TARGET_RATE);
         let wav = crate::audio::wav_bytes(pcm, crate::audio::TARGET_RATE, 1);
         let t0 = Instant::now();
-        let res = reqwest::Client::new()
+        let res = self
+            .client
             .post(&self.endpoint)
             .header("Content-Type", "audio/wav")
             .bearer_auth(&self.token)
@@ -119,7 +134,7 @@ impl RemoteTranscriber {
         match parsed {
             Ok(text) => {
                 tracing::info!(
-                    "rozpoznawanie zdalne (large-v3): {:.1} s dla {:.1} s nagrania",
+                    "rozpoznawanie zdalne (whisper na Macu): {:.1} s dla {:.1} s nagrania",
                     t0.elapsed().as_secs_f64(),
                     seconds
                 );
@@ -138,8 +153,8 @@ impl RemoteTranscriber {
     }
 }
 
-/// `{"tekst": "…"}` → tekst. Wynik trafia przez wklejanie do okna z fokusem, więc odrzucamy
-/// znaki sterujące (poza białymi, które sprowadzamy do spacji) — jak `isprintable()` w Pythonie.
+/// `{"tekst": "…"}` → text. The result goes through pasting into the focused window, so we reject
+/// control characters (other than whitespace, which we reduce to a space) — like `isprintable()` in Python.
 pub fn parse_response(body: &str) -> Result<String, String> {
     let v: serde_json::Value = serde_json::from_str(body).map_err(|e| format!("zły JSON: {e}"))?;
     let text = v
@@ -193,9 +208,10 @@ mod tests {
 
     #[test]
     fn timeout_grows_with_audio_up_to_cap() {
-        assert_eq!(timeout_for(0.0), Duration::from_secs(5));
-        assert_eq!(timeout_for(10.0), Duration::from_secs(10));
-        assert_eq!(timeout_for(500.0), Duration::from_secs(40));
+        assert_eq!(timeout_for(0.0), Duration::from_secs(4));
+        assert_eq!(timeout_for(10.0), Duration::from_secs(7));
+        assert_eq!(timeout_for(30.0), Duration::from_secs(13));
+        assert_eq!(timeout_for(500.0), Duration::from_secs(20));
     }
 
     #[test]
@@ -210,8 +226,8 @@ mod tests {
         std::fs::remove_dir_all(&d).ok();
     }
 
-    /// Minimalny serwer HTTP: odpowiada `status`/`body` na każde żądanie, liczy żądania i zapamiętuje
-    /// nagłówek `authorization`.
+    /// A minimal HTTP server: answers `status`/`body` to every request, counts requests and remembers
+    /// the `authorization` header.
     async fn mock(status: u16, body: &'static str) -> (String, Arc<AtomicUsize>, Arc<Mutex<String>>) {
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", l.local_addr().unwrap());
@@ -225,7 +241,7 @@ mod tests {
                 tokio::spawn(async move {
                     let mut buf = vec![0u8; 1 << 16];
                     let mut got = 0;
-                    // czytamy do końca nagłówków i całego ciała (Content-Length)
+                    // we read to the end of the headers and the whole body (Content-Length)
                     loop {
                         let n = s.read(&mut buf[got..]).await.unwrap_or(0);
                         if n == 0 {

@@ -1,6 +1,6 @@
-//! Regresje z przeglądu TASK-57 po stronie okna: F4 (pompa po `Lagged` synchronizuje stan
-//! z rdzeniem), F7 (tryb domyślny z pamięci, nie z dysku przy każdym `Result`), F9 (drugi
-//! demon odrzucony, okno działa dalej jako interfejs).
+//! Regressions from the TASK-57 review on the window side: F4 (the pump after `Lagged` synchronises state
+//! with the core), F7 (default mode from memory, not from disk on every `Result`), F9 (the second
+//! daemon rejected, the window keeps working as an interface).
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -34,15 +34,15 @@ fn result_event() -> Event {
     }
 }
 
-/// F4: zalew `Level` przepełnia kanał, `State{Idle}` ginie (`Lagged`) — pompa synchronizuje
-/// się z autorytatywnym stanem rdzenia i emituje go do okien.
+/// F4: a flood of `Level` overflows the channel, `State{Idle}` is lost (`Lagged`) — the pump synchronises
+/// with the core's authoritative state and emits it to the windows.
 #[tokio::test]
 async fn f4_pump_resyncs_state_after_lagged() {
     let dir = tmp("f4");
     let core = Arc::new(Core::new(CorePaths::in_dir(&dir)));
     let gui = Arc::new(GuiCore::new(core.clone()));
-    gui.set_state(RecordingState::Recording); // nieaktualny stan okna
-    core.state_sender().send_replace(RecordingState::Idle); // autorytatywny stan rdzenia
+    gui.set_state(RecordingState::Recording); // stale window state
+    core.state_sender().send_replace(RecordingState::Idle); // authoritative core state
 
     let (tx, rx) = broadcast::channel::<Event>(4);
     tx.send(Event::State {
@@ -52,7 +52,7 @@ async fn f4_pump_resyncs_state_after_lagged() {
     for _ in 0..20 {
         tx.send(Event::Level { rms: 0.5 }).unwrap();
     }
-    drop(tx); // pompa kończy się po opróżnieniu kanału
+    drop(tx); // the pump ends after the channel is drained
 
     let got: Arc<Mutex<Vec<GuiEvent>>> = Arc::default();
     let g = got.clone();
@@ -73,8 +73,8 @@ async fn f4_pump_resyncs_state_after_lagged() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// F7: `Result` nie czyta pliku trybów (cache w `GuiCore`), a komendy zmieniające tryby
-/// odświeżają cache.
+/// F7: `Result` does not read the modes file (cache in `GuiCore`), and commands that change modes
+/// refresh the cache.
 #[tokio::test]
 async fn f7_result_mode_from_cache_and_refreshed_by_commands() {
     let dir = tmp("f7");
@@ -92,7 +92,7 @@ async fn f7_result_mode_from_cache_and_refreshed_by_commands() {
         .unwrap();
     assert_eq!(gui.default_mode().as_deref(), Some("moj"));
 
-    // plik trybów znika (albo jest nieczytelny) — `Result` nadal ma tryb z pamięci
+    // the modes file disappears (or is unreadable) — `Result` still has the mode from memory
     std::fs::remove_file(&core.paths().modes).unwrap();
     let (tx, rx) = broadcast::channel::<Event>(8);
     tx.send(result_event()).unwrap();
@@ -106,8 +106,8 @@ async fn f7_result_mode_from_cache_and_refreshed_by_commands() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// F9: demon w oknie bez blokady (np. działa `diktilo run`) → zdarzenie `error` po polsku,
-/// demon nie startuje, przyciski okna zwracają `NotRunning`, reszta okna działa.
+/// F9: a daemon in the window without the lock (e.g. `diktilo run` is running) → an `error` event in Polish,
+/// the daemon does not start, the window's buttons return `NotRunning`, the rest of the window works.
 #[tokio::test]
 async fn f9_window_daemon_without_lock_reports_error() {
     let dir = tmp("f9");

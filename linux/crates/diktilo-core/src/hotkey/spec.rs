@@ -1,16 +1,16 @@
-//! Parser opisu skrótu z `config.hotkey` („F9”, „Ctrl+Alt+Space”, „Super+D”, „KEY_F9”,
-//! „RightCtrl”) → kod evdev klawisza + zestaw modyfikatorów, oraz `preferred_trigger`
-//! w formacie specyfikacji XDG shortcuts („CTRL+ALT+space”) dla portalu.
+//! Parser of a shortcut description from `config.hotkey` ("F9", "Ctrl+Alt+Space", "Super+D", "KEY_F9",
+//! "RightCtrl") → the key's evdev code + a set of modifiers, and `preferred_trigger`
+//! in the XDG shortcuts specification format ("CTRL+ALT+space") for the portal.
 //!
-//! Zasada: ostatni człon to klawisz, wcześniejsze to modyfikatory (Ctrl/Control,
-//! Alt, Shift, Super/Meta/Win/Logo). Wielkość liter i spacje wokół `+` są ignorowane,
-//! prefiks `KEY_` jest zdejmowany (nazwy jak w `linux/input-event-codes.h`).
+//! Rule: the last component is the key, earlier ones are modifiers (Ctrl/Control,
+//! Alt, Shift, Super/Meta/Win/Logo). Case and spaces around `+` are ignored,
+//! the `KEY_` prefix is stripped (names as in `linux/input-event-codes.h`).
 
 use std::fmt;
 
 use crate::error::{Error, Result};
 
-/// Kody evdev modyfikatorów (lewy, prawy).
+/// evdev codes of the modifiers (left, right).
 pub const CTRL_CODES: [u16; 2] = [29, 97];
 pub const ALT_CODES: [u16; 2] = [56, 100];
 pub const SHIFT_CODES: [u16; 2] = [42, 54];
@@ -30,15 +30,15 @@ impl Modifiers {
     }
 }
 
-/// Sparsowany skrót.
+/// A parsed shortcut.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HotkeySpec {
     pub modifiers: Modifiers,
-    /// Kod evdev klawisza głównego (`KEY_*`).
+    /// evdev code of the main key (`KEY_*`).
     pub key_code: u16,
-    /// Nazwa keysym XKB klawisza głównego (do `preferred_trigger`).
+    /// XKB keysym name of the main key (for `preferred_trigger`).
     pub xkb_name: &'static str,
-    /// Kanoniczna nazwa (do logów / opisu w portalu).
+    /// Canonical name (for logs / the description in the portal).
     pub key_name: &'static str,
 }
 
@@ -84,8 +84,8 @@ impl HotkeySpec {
         })
     }
 
-    /// `preferred_trigger` wg specyfikacji XDG shortcuts: modyfikatory `CTRL`, `ALT`,
-    /// `SHIFT`, `LOGO` + nazwa keysym, złączone `+`.
+    /// `preferred_trigger` per the XDG shortcuts specification: modifiers `CTRL`, `ALT`,
+    /// `SHIFT`, `LOGO` + the keysym name, joined with `+`.
     pub fn xdg_trigger(&self) -> String {
         let mut out = String::new();
         for (on, name) in [
@@ -103,7 +103,7 @@ impl HotkeySpec {
         out
     }
 
-    /// Czy kod evdev jest modyfikatorem (dowolna strona).
+    /// Whether the evdev code is a modifier (either side).
     pub fn is_modifier_code(code: u16) -> bool {
         CTRL_CODES
             .iter()
@@ -130,7 +130,7 @@ impl fmt::Display for HotkeySpec {
     }
 }
 
-/// Wielkie litery, bez `KEY_`, bez `_`/`-`/spacji („Page_Up” == „PAGEUP”).
+/// Uppercase, without `KEY_`, without `_`/`-`/spaces ("Page_Up" == "PAGEUP").
 fn normalize(s: &str) -> String {
     let up = s.trim().to_ascii_uppercase();
     let up = up.strip_prefix("KEY_").unwrap_or(&up);
@@ -140,7 +140,7 @@ fn normalize(s: &str) -> String {
 }
 
 struct KeyDef {
-    /// Nazwy po [`normalize`] (pierwsza = kanoniczna).
+    /// Names after [`normalize`] (the first = canonical).
     names: &'static [&'static str],
     name: &'static str,
     code: u16,
@@ -154,7 +154,7 @@ macro_rules! keys {
     (@first $f:literal $(, $r:literal)*) => { $f };
 }
 
-/// Tabela nazw → kody `linux/input-event-codes.h` + keysym XKB.
+/// Table of names → `linux/input-event-codes.h` codes + XKB keysyms.
 static KEYS: &[KeyDef] = keys! {
     ["ESC", "ESCAPE"] => 1, "Escape";
     ["1"] => 2, "1"; ["2"] => 3, "2"; ["3"] => 4, "3"; ["4"] => 5, "4"; ["5"] => 6, "5";

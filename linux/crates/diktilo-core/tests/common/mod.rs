@@ -1,6 +1,6 @@
-//! Wspólne helpery testów integracyjnych: ręczny mock endpointu OpenAI-compatible
-//! `/v1/chat/completions` na `TcpListener` (wzorzec jak w `realtime_mock.rs`).
-//! Obsługuje keep-alive (reqwest reużywa połączeń) i wykrywa przerwane zapytania.
+//! Shared helpers of the integration tests: a hand-written mock of the OpenAI-compatible endpoint
+//! `/v1/chat/completions` on a `TcpListener` (the pattern as in `realtime_mock.rs`).
+//! Supports keep-alive (reqwest reuses connections) and detects aborted requests.
 
 #![allow(dead_code)]
 
@@ -12,15 +12,15 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, Semaphore};
 
-/// Odpowiedź mocka na dane wejście użytkownika.
+/// The mock's reply to a given user input.
 #[derive(Debug, Clone)]
 pub enum Reply {
-    /// 200 z `content = "E:" + tekst`.
+    /// 200 with `content = "E:" + text`.
     Echo,
-    /// Kod błędu HTTP.
+        /// HTTP error code.
     Status(u16),
-    /// Wstrzymanie do [`LlmMock::release`] (potem `Echo`) albo do zamknięcia połączenia
-    /// przez klienta (→ [`Event::Aborted`]).
+        /// Hold until [`LlmMock::release`] (then `Echo`) or until the connection is closed
+        /// by the client (→ [`Event::Aborted`]).
     Hold,
 }
 
@@ -29,7 +29,7 @@ pub struct Seen {
     pub path: String,
     pub auth: Option<String>,
     pub body: Value,
-    /// Tekst z `<USER_MESSAGE>`.
+    /// The text from `<USER_MESSAGE>`.
     pub user: String,
 }
 
@@ -40,7 +40,7 @@ pub enum Event {
 }
 
 pub struct LlmMock {
-    /// Baza do `llm_endpoint`, np. `http://127.0.0.1:port/v1`.
+    /// Base for `llm_endpoint`, e.g. `http://127.0.0.1:port/v1`.
     pub endpoint: String,
     events: mpsc::UnboundedReceiver<Event>,
     release: Arc<Semaphore>,
@@ -74,7 +74,7 @@ impl LlmMock {
         }
     }
 
-    /// Następne zdarzenie (limit 5 s czasu rzeczywistego — tylko zabezpieczenie).
+        /// Next event (5 s real-time limit — only a safeguard).
     pub async fn next(&mut self) -> Event {
         tokio::time::timeout(Duration::from_secs(5), self.events.recv())
             .await
@@ -89,7 +89,7 @@ impl LlmMock {
         }
     }
 
-    /// Upewnia się, że mock nie dostał nic więcej (po krótkiej chwili na dostarczenie).
+        /// Makes sure the mock received nothing more (after a short moment for delivery).
     pub async fn assert_quiet(&mut self) {
         tokio::time::sleep(Duration::from_millis(50)).await;
         if let Ok(e) = self.events.try_recv() {
@@ -97,7 +97,7 @@ impl LlmMock {
         }
     }
 
-    /// Zwalnia jedno wstrzymane (`Hold`) zapytanie.
+    /// Releases one held (`Hold`) request.
     pub fn release(&self) {
         self.release.add_permits(1);
     }
@@ -144,7 +144,7 @@ async fn serve_conn<F>(
                 tokio::select! {
                     p = release.acquire() => { p.unwrap().forget(); 200 }
                     _ = tcp.read(&mut probe) => {
-                        // klient zamknął połączenie (abort zapytania)
+                                                // the client closed the connection (request abort)
                         let _ = tx.send(Event::Aborted(user));
                         return;
                     }
@@ -167,7 +167,7 @@ async fn serve_conn<F>(
     }
 }
 
-/// Czyta jedno zapytanie HTTP/1.1 (nagłówki + ciało wg Content-Length). `None` = EOF.
+/// Reads one HTTP/1.1 request (headers + body per Content-Length). `None` = EOF.
 async fn read_request(tcp: &mut TcpStream) -> Option<(String, Vec<u8>)> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 8192];
@@ -200,7 +200,7 @@ fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).position(|w| w == needle)
 }
 
-/// Czeka (czas rzeczywisty, max 5 s), aż warunek będzie spełniony.
+/// Waits (real time, max 5 s) until the condition is met.
 pub async fn wait_until(what: &str, mut cond: impl FnMut() -> bool) {
     for _ in 0..1000 {
         if cond() {

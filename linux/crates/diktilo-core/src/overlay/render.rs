@@ -1,14 +1,14 @@
-//! Rysowanie pigułki nakładki do bufora pikseli (czysty Rust: `tiny-skia` + `ab_glyph`).
+//! Drawing the overlay pill into a pixel buffer (pure Rust: `tiny-skia` + `ab_glyph`).
 //!
-//! Układ odtwarza panel „Notch” z klienta na Maka (`NotchRecorderView`): ciemna pigułka
-//! przyklejona do górnej krawędzi; w rzędzie głównym po lewej kropka stanu z licznikiem,
-//! po prawej 15 słupków fali (wzór z `AudioVisualizer`: `amp^0,7 · sin(8t + 0,4i)` z
-//! podbiciem środka); pod spodem przerywana linia (perforacja „Taśmy”) i do trzech linii
-//! tekstu na żywo, starsze wygaszane u góry. Kolory z `AppTheme.Palette`: węgiel `1E1B18`,
-//! atrament `F3ECE0`, bursztyn `FDAE2C`.
+//! The layout recreates the "Notch" panel from the Mac client (`NotchRecorderView`): a dark pill
+//! attached to the top edge; in the main row on the left a state dot with a counter,
+//! on the right 15 wave bars (pattern from `AudioVisualizer`: `amp^0.7 · sin(8t + 0.4i)` with
+//! a boosted centre); below a dashed line (the "Tape" perforation) and up to three lines of
+//! live text, older ones faded at the top. Colours from `AppTheme.Palette`: charcoal `1E1B18`,
+//! ink `F3ECE0`, amber `FDAE2C`.
 //!
-//! Wymiary podane są dla ekranu 1920 px szerokości (taki raportuje Xwayland gamescope na
-//! Decku) i skalowane proporcjonalnie do szerokości ekranu.
+//! Dimensions are given for a screen 1920 px wide (what Xwayland of gamescope reports on
+//! the Deck) and scaled proportionally to the screen width.
 
 use std::collections::HashMap;
 use std::time::Instant;
@@ -18,13 +18,15 @@ use tiny_skia::{
     FillRule, LineCap, Paint, PathBuilder, Pixmap, Stroke, StrokeDash, Transform,
 };
 
+use crate::lang::tr;
+
 use super::anchor::Field;
 use super::model::{Model, NoteKind, NoteView, Phase, ReviewView};
 use super::theme::{self, Theme};
 
 const FONT_BYTES: &[u8] = include_bytes!("../../assets/AlegreyaSans-Medium.otf");
 
-// --- wymiary bazowe (px na ekranie 1920 szerokości) ---
+// --- base dimensions (px on a 1920-wide screen) ---
 pub const PILL_W: f32 = 700.0;
 const MAIN_H: f32 = 76.0;
 const RULE_H: f32 = 4.0;
@@ -36,22 +38,22 @@ const LINE_H: f32 = 40.0;
 const TEXT_PAD_TOP: f32 = 12.0;
 const TEXT_PAD_BOTTOM: f32 = 18.0;
 pub const MAX_LINES: usize = 3;
-/// Panel fidbeku: szerokość i liczba linii komunikatu (dłuższy kończy się wielokropkiem).
+/// Feedback panel: width and number of message lines (a longer one ends with an ellipsis).
 const NOTE_W: f32 = 760.0;
-/// Panel bez tekstu (nagrywanie uwagi, oczekiwanie, pasek przytrzymania): wąska pigułka, żeby nie zasłaniać ekranu.
+/// Panel without text (recording a note, waiting, hold progress bar): a narrow pill, so as not to cover the screen.
 const NOTE_COMPACT_W: f32 = 520.0;
 const NOTE_MAX_LINES: usize = 4;
-/// Panel przeglądu propozycji: szerokość, wysokość wiersza listy, rozmiar drobnego pisma, linie opisu zaznaczonej.
+/// Suggestions review panel: width, list row height, small text size, lines of the selected item's description.
 const REVIEW_W: f32 = 940.0;
 const REVIEW_ROW_H: f32 = 50.0;
 const REVIEW_SMALL: f32 = 24.0;
 const REVIEW_DESC_LINES: usize = 3;
-/// Podpowiedź przycisków grzbietowych pod listą.
-/// R5/L5 na Decku, R4/L4 (małe przyciski) na 8BitDo.
+/// Hint of the shoulder buttons under the list.
+/// R5/L5 on the Deck, R4/L4 (small buttons) on the 8BitDo.
 const REVIEW_HINT: &str = "R5/R4 dalej, długo = zatwierdź · L5/L4 zaznacz, długo = odrzuć";
-/// Pole w Herdrze: ile wierszy tekstu (bez dwóch linii) może pokazać po urośnięciu w górę.
+/// Field in Herdr: how many rows of text (excluding the two lines) it can show after growing upward.
 const MAX_FIELD_LINES: usize = 8;
-/// Kolumny zarezerwowane z prawej strony pola na licznik.
+/// Columns reserved on the right side of the field for the counter.
 const FIELD_ZONE: usize = 7;
 const BOTTOM_RADIUS: f32 = 30.0;
 const BARS: usize = 15;
@@ -60,44 +62,44 @@ const BAR_GAP: f32 = 4.0;
 const BAR_MIN: f32 = 8.0;
 const BAR_MAX: f32 = 52.0;
 
-// --- kolory (R, G, B) ---
-// Węgiel, atrament, bursztyn, linia i kropka nagrywania zależą od aplikacji — patrz `theme.rs`;
-// ptaszek i błąd są stałe.
+// --- colours (R, G, B) ---
+// Charcoal, ink, amber, line and the recording dot depend on the application — see `theme.rs`;
+// the check mark and the error are fixed.
 const INK_SECONDARY: [u8; 3] = [0xB5, 0xAA, 0x9C];
 const GREEN: [u8; 3] = [0x3D, 0xD6, 0x8C];
 const ORANGE: [u8; 3] = [0xF0, 0x65, 0x3A];
-/// Pigułka jest w pełni nieprzezroczysta — ma wyglądać jak część okna aplikacji.
+/// The pill is fully opaque — it should look like part of the application window.
 const PILL_ALPHA: u8 = 0xFF;
-/// Górna granica rozmiaru pliku czcionki (Nerd Fonty mają kilka MB).
+/// Upper bound on the font file size (Nerd Fonts are several MB).
 const MAX_FONT_BYTES: u64 = 32 * 1024 * 1024;
 
-/// Gotowy kawałek obrazu do wysłania do okna X.
+/// A ready piece of image to send to the X window.
 #[derive(Debug, Clone)]
 pub struct Frame {
-    /// Lewa krawędź w pikselach ekranu.
+    /// Left edge in screen pixels.
     pub x: i16,
-    /// Górna krawędź w pikselach ekranu (pigułka u góry: 0; pole w Herdrze: gdzie indziej).
+    /// Top edge in screen pixels (pill at the top: 0; field in Herdr: elsewhere).
     pub y: i16,
     pub width: u16,
     pub height: u16,
-    /// BGRA (ARGB32 little-endian), alfa premultiplikowana.
+    /// BGRA (ARGB32 little-endian), premultiplied alpha.
     pub bgra: Vec<u8>,
 }
 
 pub struct Renderer {
-    /// Wbudowana Alegreya Sans — krój domyślny i zapasowy.
+    /// Built-in Alegreya Sans — the default and fallback typeface.
     default_font: FontVec,
-    /// Czcionki wczytane z dysku wg `Theme::font` (`None` = nie udało się wczytać; pamiętane,
-    /// żeby nie ponawiać `fc-list` przy każdej klatce).
+    /// Fonts loaded from disk per `Theme::font` (`None` = loading failed; remembered
+    /// so as not to repeat `fc-list` on every frame).
     loaded: HashMap<String, Option<FontVec>>,
-    /// Klucz w `loaded` dla bieżącej klatki (`None` = krój domyślny).
+    /// Key in `loaded` for the current frame (`None` = the default typeface).
     active: Option<String>,
-    /// Prostokąt poprzedniej klatki (x, y, szerokość, wysokość) — tyle trzeba nadpisać, gdy
-    /// pigułka się zmniejsza albo przesuwa.
+    /// Rectangle of the previous frame (x, y, width, height) — that much must be overwritten when
+    /// the pill shrinks or moves.
     prev: Option<(i32, i32, u32, u32)>,
 }
 
-/// Narysowany kawałek ekranu przed zapakowaniem w [`Frame`]: `h` pierwszych wierszy `pm`.
+/// A drawn piece of the screen before packing into [`Frame`]: the first `h` rows of `pm`.
 struct Drawn {
     x: i32,
     y: i32,
@@ -125,7 +127,7 @@ impl Renderer {
             .unwrap_or(&self.default_font)
     }
 
-    /// Wybiera krój dla kolejnych klatek: czcionka z motywu (wczytana raz) albo domyślna.
+    /// Chooses the typeface for the following frames: the theme's font (loaded once) or the default.
     pub fn use_font(&mut self, spec: Option<&str>) {
         let Some(spec) = spec else {
             self.active = None;
@@ -157,13 +159,13 @@ impl Renderer {
         w
     }
 
-    /// Zawija tekst po słowach do `max_w`; zwraca wszystkie linie.
+    /// Wraps text by words to `max_w`; returns all lines.
     pub fn wrap(&self, size: f32, max_w: f32, text: &str) -> Vec<String> {
         wrap_lines(text, max_w, |s| self.text_width(size, s))
     }
 
-    /// Przezroczysta klatka zakrywająca ostatnio narysowany obszar (po zniknięciu pigułki).
-    /// `None`, gdy nic nie było narysowane.
+    /// A transparent frame covering the last drawn area (after the pill disappears).
+    /// `None` when nothing was drawn.
     pub fn clear_frame(&mut self, _screen_w: u32) -> Option<Frame> {
         let (x, y, w, h) = self.prev.take()?;
         Some(Frame {
@@ -175,8 +177,8 @@ impl Renderer {
         })
     }
 
-    /// Rysuje nakładkę dla bieżącego modelu (zakłada `model.visible()`): na polu tekstowym
-    /// Herdra, gdy model ma `field`, inaczej pigułka u góry ekranu.
+    /// Draws the overlay for the current model (assumes `model.visible()`): on the Herdr text
+    /// field when the model has `field`, otherwise a pill at the top of the screen.
     pub fn render(&mut self, model: &Model, now: Instant, screen_w: u32) -> Option<Frame> {
         let drawn = match (&model.review, &model.note, &model.field) {
             (Some(v), _, _) => self.draw_review(model, v, now, screen_w)?,
@@ -187,8 +189,8 @@ impl Renderer {
         Some(self.commit(drawn))
     }
 
-    /// Pakuje narysowany kawałek w klatkę obejmującą też poprzedni prostokąt (przezroczysty),
-    /// żeby nakładka zmniejszona albo przesunięta nie zostawiała śladów.
+    /// Packs the drawn piece into a frame that also covers the previous rectangle (transparent),
+    /// so that an overlay that shrank or moved leaves no traces.
     fn commit(&mut self, d: Drawn) -> Frame {
         let (mut x0, mut y0) = (d.x, d.y);
         let (mut x1, mut y1) = (d.x + d.w as i32, d.y + d.h as i32);
@@ -208,7 +210,7 @@ impl Renderer {
                 .chunks_exact_mut(4)
                 .zip(src[from..from + d.w as usize * 4].chunks_exact(4))
             {
-                // RGBA premultiplikowane (tiny-skia) → BGRA dla X
+                // premultiplied RGBA (tiny-skia) → BGRA for X
                 o.copy_from_slice(&[px[2], px[1], px[0], px[3]]);
             }
         }
@@ -223,7 +225,7 @@ impl Renderer {
         let th = &model.theme;
         self.use_font(th.font.as_deref());
 
-        // tekst: starsze linie zostają poza polem, ostatnie MAX_LINES widać
+        // text: older lines stay outside the field, the last MAX_LINES are visible
         let (panel_text, panel_color) = match &model.phase {
             Phase::Error { message, .. } => (message.as_str(), ORANGE),
             _ => (model.text.as_str(), th.ink),
@@ -248,7 +250,7 @@ impl Renderer {
         let (wf, r) = (w as f32, BOTTOM_RADIUS * s);
         fill_notch(&mut pm, wf, pill_h as f32, r, th.background);
 
-        // rząd główny
+        // main row
         let cy = MAIN_H * s / 2.0;
         let bx = (SIDE_PAD + BADGE_D / 2.0) * s;
         self.draw_badge(&mut pm, &model.phase, th, bx, cy, BADGE_D * s / 2.0, t, s, None);
@@ -257,9 +259,9 @@ impl Renderer {
                 let secs = now.saturating_duration_since(*since).as_secs();
                 format!("{}:{:02}", secs / 60, secs % 60)
             }
-            Phase::Processing => "Przetwarzam…".into(),
-            Phase::Done { .. } => "Gotowe".into(),
-            Phase::Error { .. } => "Błąd".into(),
+            Phase::Processing => tr("Przetwarzam…", "Processing…").into(),
+            Phase::Done { .. } => tr("Gotowe", "Done").into(),
+            Phase::Error { .. } => tr("Błąd", "Error").into(),
             Phase::Hidden => String::new(),
         };
         let lx = (SIDE_PAD + BADGE_D + 16.0) * s;
@@ -270,7 +272,7 @@ impl Renderer {
         let bars_x = wf - SIDE_PAD * s - bars_w;
         draw_bars(&mut pm, &model.phase, th, model.level, t, bars_x, cy, s);
 
-        // perforacja + tekst
+        // perforation + text
         if !shown.is_empty() {
             let ry = MAIN_H * s + RULE_H * s / 2.0;
             let mut pb = PathBuilder::new();
@@ -306,8 +308,8 @@ impl Renderer {
         Some(Drawn { x: pill_x(screen_w, w), y: 0, w, h: pill_h, pm })
     }
 
-    /// Panel fidbeku: ta sama pigułka u góry ekranu (w każdej aplikacji), ale z etykietą „Fidbek”
-    /// i komunikatem w do czterech liniach: nagrywanie, wysłano, tiket albo błąd.
+    /// Feedback panel: the same pill at the top of the screen (in every application), but with the label "Fidbek" (feedback)
+    /// and a message in up to four lines: recording, sent, ticket or error.
     fn draw_note(&mut self, model: &Model, n: &NoteView, now: Instant, screen_w: u32) -> Option<Drawn> {
         let s = scale_for(screen_w);
         let compact = n.text.trim().is_empty();
@@ -319,9 +321,18 @@ impl Renderer {
         let text_w = w as f32 - 2.0 * SIDE_PAD * s;
         let mut lines = if n.text.trim().is_empty() { Vec::new() } else { self.wrap(TEXT_SIZE * s, text_w, &n.text) };
         if lines.len() > NOTE_MAX_LINES {
-            lines.truncate(NOTE_MAX_LINES);
-            if let Some(last) = lines.last_mut() {
-                last.push('…');
+            if n.kind == NoteKind::Ticket {
+                // live text: the end of the utterance is visible (as in the dictation pill), the beginning is cut off at the front
+                let skip = lines.len() - NOTE_MAX_LINES;
+                lines.drain(..skip);
+                if let Some(first) = lines.first_mut() {
+                    first.insert(0, '…');
+                }
+            } else {
+                lines.truncate(NOTE_MAX_LINES);
+                if let Some(last) = lines.last_mut() {
+                    last.push('…');
+                }
             }
         }
         let panel_h = if lines.is_empty() {
@@ -335,7 +346,7 @@ impl Renderer {
         fill_notch(&mut pm, wf, h as f32, r, th.background);
 
         let phase = match n.kind {
-            NoteKind::Recording => Phase::Recording { since: n.since },
+            NoteKind::Recording | NoteKind::Ticket => Phase::Recording { since: n.since },
             NoteKind::Waiting | NoteKind::Hold => Phase::Processing,
             NoteKind::Ok => Phase::Done { until: now },
             NoteKind::Error => Phase::Error { until: now, message: String::new() },
@@ -345,9 +356,13 @@ impl Renderer {
         let label = match n.kind {
             NoteKind::Recording => {
                 let secs = now.saturating_duration_since(n.since).as_secs();
-                // bez tekstu = nagrywanie uwagi do tiketu (tryb przełącznika), nie zwykłe dyktowanie
+                // without text = recording a ticket note (toggle mode), not a regular dictation
                 let name = if compact { "Uwaga do tiketu" } else { "Fidbek" };
                 format!("{name} {}:{:02}", secs / 60, secs % 60)
+            }
+            NoteKind::Ticket => {
+                let secs = now.saturating_duration_since(n.since).as_secs();
+                format!("Uwaga do tiketu {}:{:02}", secs / 60, secs % 60)
             }
             NoteKind::Hold => "Przegląd tiketów".into(),
             _ => "Fidbek".into(),
@@ -355,7 +370,7 @@ impl Renderer {
         let lx = (SIDE_PAD + BADGE_D + 16.0) * s;
         self.draw_text(&mut pm, LABEL_SIZE * s, lx, cy + LABEL_SIZE * s * 0.33, th.ink, 1.0, &label);
         if n.kind == NoteKind::Hold {
-            // pasek postępu przytrzymania: od końca etykiety do prawego marginesu, wypełnia się do `until`
+            // hold progress bar: from the end of the label to the right margin, fills up to `until`
             let frac = hold_fraction(n, now);
             let bx = lx + self.text_width(LABEL_SIZE * s, &label) + 24.0 * s;
             let bw = wf - SIDE_PAD * s - bx;
@@ -406,8 +421,8 @@ impl Renderer {
         format!("{}…", out.trim_end())
     }
 
-    /// Panel przeglądu propozycji tiketów: nagłówek, lista z polami wyboru i kursorem, opis zaznaczonej
-    /// pozycji oraz podpowiedź przycisków grzbietowych (L4/R4/L5/R5 — aplikacje ich nie używają).
+    /// Ticket suggestions review panel: header, list with checkboxes and a cursor, description of the selected
+    /// item and a hint of the shoulder buttons (L4/R4/L5/R5 — applications do not use them).
     fn draw_review(&mut self, model: &Model, v: &ReviewView, now: Instant, screen_w: u32) -> Option<Drawn> {
         let s = scale_for(screen_w);
         let w = (REVIEW_W * s).round() as u32;
@@ -466,7 +481,7 @@ impl Renderer {
                 fill_bar(&mut pm, SIDE_PAD * s * 0.5, y, wf - SIDE_PAD * s, rh, th.rule, 0x70);
                 fill_bar(&mut pm, SIDE_PAD * s * 0.5, y, 6.0 * s, rh, th.accent, 0xFF);
             }
-            // pole wyboru: obrys + wypełnienie, gdy zaznaczone
+            // checkbox: outline + fill when selected
             let bx = SIDE_PAD * s + 8.0 * s;
             let bs = 26.0 * s;
             let by = y + (rh - bs) / 2.0;
@@ -509,17 +524,17 @@ impl Renderer {
         Some(Drawn { x: pill_x(screen_w, w), y: 0, w, h, pm })
     }
 
-    /// Nakładka na polu tekstowym Claude Code: tło w barwie i kroju terminala, dwie linie
-    /// `────` (przygaszony akcent, jak stary tekst w polu) jak w Claude Code, znacznik stanu w kolumnie `❯`, tekst na żywo w siatce
-    /// terminala (rozmiar czcionki dobrany tak, by znak miał szerokość komórki), po prawej
-    /// licznik i fala. Gdy tekst się nie mieści, pole rośnie w górę (dół zostaje na miejscu).
+    /// Overlay on the Claude Code text field: background in the terminal's colour and typeface, two
+    /// `────` lines (dimmed accent, like old text in the field) as in Claude Code, a state marker in the `❯` column, live text in the grid of the
+    /// terminal (font size chosen so that a character has the width of a cell), on the right
+    /// the counter and wave. When the text does not fit, the field grows upward (the bottom stays in place).
     fn draw_field(&mut self, model: &Model, now: Instant, f: &Field, screen_w: u32) -> Option<Drawn> {
         let th = &model.theme;
         self.use_font(th.font.as_deref());
         let (cw, ch) = (f.cell_w, f.cell_h);
-        // Pole liczone ułamkowo (siatka terminala), ale okno ma całkowite piksele: obraz obejmuje
-        // je z zaokrągleniem na zewnątrz, a `dx`/`dy` to ułamkowe przesunięcie siatki w obrazie
-        // — dzięki temu nic spod spodu (końcówki linii) nie wystaje, a znaki leżą w komórkach.
+        // The field is computed fractionally (terminal grid), but the window has integer pixels: the image covers
+        // it rounded outward, and `dx`/`dy` is the fractional offset of the grid in the image
+        // — so nothing underneath (the line ends) sticks out, and the characters lie in cells.
         let x_exact = f.x.max(0.0);
         let cols = (((f.w.min(screen_w as f32 - x_exact)) / cw).floor() as usize).max(4);
         let span = cols as f32 * cw;
@@ -533,35 +548,35 @@ impl Renderer {
             let sf = self.font().as_scaled(PxScale::from(size));
             (sf.ascent(), sf.descent())
         };
-        // Konsole kładzie bazę tekstu na całkowitym pikselu (Deck: 17 px od góry komórki, wzór
-        // daje 17,5): bez zaokrąglenia znaki leżałyby pół piksela niżej, z rozmytą krawędzią
+        // Konsole puts the text baseline on an integer pixel (Deck: 17 px from the top of the cell, the formula
+        // gives 17.5): without rounding the characters would lie half a pixel lower, with a blurred edge
         let base_off = ((ch - (asc - desc)) / 2.0 + asc).floor();
 
         let text_cols = cols.saturating_sub(2 + FIELD_ZONE).max(4);
-        // tekst na żywo (albo komunikat błędu) w kolorze akcentu terminala; zanim cokolwiek
-        // usłyszymy — krótka etykieta stanu, żeby pole nie wyglądało na puste
+        // live text (or an error message) in the terminal's accent colour; before we
+        // hear anything — a short state label, so that the field does not look empty
         let (panel_text, panel_color, placeholder) = match &model.phase {
             Phase::Error { message, .. } => (message.as_str(), ORANGE, false),
-            Phase::Recording { .. } if model.text.trim().is_empty() => ("Słucham…", th.accent, true),
-            Phase::Processing if model.text.trim().is_empty() => ("Przetwarzam…", th.accent, true),
+            Phase::Recording { .. } if model.text.trim().is_empty() => (tr("Słucham…", "Listening…"), th.accent, true),
+            Phase::Processing if model.text.trim().is_empty() => (tr("Przetwarzam…", "Processing…"), th.accent, true),
             _ => (model.text.as_str(), th.accent, false),
         };
-        // tekst, który użytkownik już miał w polu, zostaje (przygaszonym akcentem, a nowy jest
-        // w pełnym — oba w jednej barwie, stary mniej wyrazisty); etykieta stanu
-        // byłaby wtedy dopisana do jego tekstu, więc jej nie ma
+        // the text the user already had in the field stays (in a dimmed accent, while the new one is
+        // in full — both in one hue, the old one less vivid); the state label
+        // would then be appended to their text, so there is none
         let typed: &[String] = &model.typed;
         let panel_text = if placeholder && !typed.is_empty() { "" } else { panel_text };
         let max_w = text_cols as f32 * cw;
         let dictated = if panel_text.trim().is_empty() {
             Vec::new()
         } else if let Some(last) = typed.last() {
-            // dyktowany tekst zaczyna się po spacji, w tym samym wierszu co koniec wpisanego
+            // the dictated text starts after a space, in the same row as the end of the typed text
             let used = self.text_width(size, &format!("{last} "));
             wrap_after(used, panel_text, max_w, |t| self.text_width(size, t))
         } else {
             self.wrap(size, max_w, panel_text)
         };
-        // wiersz = (część wpisana, część dyktowana)
+        // row = (typed part, dictated part)
         let mut lines: Vec<(String, String)> = typed.iter().map(|t| (t.clone(), String::new())).collect();
         let mut dictated = dictated.into_iter();
         if let Some(row) = lines.last_mut() {
@@ -585,7 +600,7 @@ impl Renderer {
         let mut pm = Pixmap::new(w, h)?;
         let t = model.clock(now);
 
-        // tło dokładnie jak w terminalu (przykrywa tekst pod spodem); wyróżnia tylko kolor pisma
+        // background exactly as in the terminal (covers the text underneath); only the ink colour stands out
         let mut paint = Paint::default();
         paint.set_color_rgba8(th.background[0], th.background[1], th.background[2], PILL_ALPHA);
         pm.fill_rect(
@@ -595,8 +610,8 @@ impl Renderer {
             None,
         );
 
-        // linie nad i pod polem, jak w Claude Code; Konsole rysuje `─` glifem czcionki, więc
-        // położenie i grubość bierzemy z tego glifu (bez niego: środek komórki)
+        // lines above and below the field, as in Claude Code; Konsole draws `─` with a font glyph, so
+        // the position and thickness are taken from that glyph (without it: the middle of the cell)
         let (rule_up, rule_w) = self
             .rule_glyph(size)
             .unwrap_or((base_off - ch / 2.0, (ch / 14.0).max(1.0)));
@@ -614,14 +629,14 @@ impl Renderer {
             }
         }
 
-        // znacznik stanu w kolumnie `❯` pierwszego wiersza pola, w jej środku jak sam glif
+        // state marker in the `❯` column of the first row of the field, in its middle like the glyph itself
         let r = ch * 0.3;
         let row1 = dy + ch * 1.5;
         let s = r / (BADGE_D / 2.0);
         self.draw_badge(&mut pm, &model.phase, th, dx + cw * 0.5, row1, r, t, s, Some(model.level));
 
-        // licznik przy prawej krawędzi pierwszego wiersza (bez fali: w ciszy dawała kreseczki);
-        // gdy tekst w pierwszym wierszu sięga do licznika, licznika nie ma
+        // counter at the right edge of the first row (no wave: in silence it gave little dashes);
+        // when the text in the first row reaches the counter, there is no counter
         if let Phase::Recording { since } = &model.phase {
             let secs = now.saturating_duration_since(*since).as_secs();
             let label = format!("{}:{:02}", secs / 60, secs % 60);
@@ -702,8 +717,8 @@ impl Renderer {
         match phase {
             Phase::Recording { .. } => {
                 let (pulse, k) = match level {
-                    // w polu kropka oddycha głosem (fali tu nie ma): w ciszy mniejsza i przygaszona,
-                    // przy mowie pełna; lekkie tętno zostaje, żeby cisza nie wyglądała na zawieszenie
+                    // in the field the dot breathes with the voice (no wave here): smaller and dimmed in silence,
+                    // full when speaking; a slight pulse stays so that silence does not look like a freeze
                     Some(l) => {
                         let amp = l.clamp(0.0, 1.0).powf(0.7);
                         ((0.55 + 0.45 * amp) * (0.93 + 0.07 * (t * 5.0).sin()), 0.8 + 0.2 * amp)
@@ -713,7 +728,7 @@ impl Renderer {
                 fill(pm, th.rec, (255.0 * pulse) as u8, r * k);
             }
             Phase::Processing => {
-                // obracający się łuk 270° w kolorze bursztynu
+                // a rotating 270° arc in amber
                 let n = 24;
                 let a0 = t * 6.0;
                 let pts: Vec<(f32, f32)> = (0..=n)
@@ -742,8 +757,8 @@ impl Renderer {
         }
     }
 
-    /// Środek i grubość poziomej linii `─` (U+2500) w bieżącej czcionce przy rozmiarze `size`:
-    /// `(wysokość środka nad bazą, grubość)`; `None`, gdy czcionka nie ma tego glifu.
+    /// Centre and thickness of the horizontal `─` line (U+2500) in the current font at size `size`:
+    /// `(height of the centre above the baseline, thickness)`; `None` when the font lacks this glyph.
     fn rule_glyph(&self, size: f32) -> Option<(f32, f32)> {
         let font = self.font();
         let id = font.glyph_id('─');
@@ -801,11 +816,11 @@ impl Renderer {
                 });
             }
         }
-        let _ = INK_SECONDARY; // druga barwa tekstu zarezerwowana na etykiety pomocnicze
+        let _ = INK_SECONDARY; // second text colour reserved for helper labels
     }
 }
 
-/// Tło pigułki: prosta górna krawędź, zaokrąglone dolne rogi (jak NotchShape).
+/// Pill background: a straight top edge, rounded bottom corners (like NotchShape).
 fn fill_notch(pm: &mut Pixmap, wf: f32, hf: f32, r: f32, rgb: [u8; 3]) {
     let mut pb = PathBuilder::new();
     pb.move_to(0.0, 0.0);
@@ -823,8 +838,8 @@ fn fill_notch(pm: &mut Pixmap, wf: f32, hf: f32, r: f32, rgb: [u8; 3]) {
     }
 }
 
-/// Wczytuje czcionkę wskazaną w motywie (nazwa rodziny albo ścieżka); `None`, gdy pliku nie
-/// ma, jest za duży albo nie da się go sparsować.
+/// Loads the font indicated in the theme (a family name or a path); `None` when the file does not
+/// exist, is too large or cannot be parsed.
 fn load_font(spec: &str) -> Option<FontVec> {
     let path = theme::font_file(spec)?;
     let meta = std::fs::metadata(&path).ok()?;
@@ -834,9 +849,9 @@ fn load_font(spec: &str) -> Option<FontVec> {
     FontVec::try_from_vec(std::fs::read(path).ok()?).ok()
 }
 
-/// Słupki fali (wzór z `AudioVisualizer.swift`): nagrywanie = ruch zależny od poziomu,
-/// pozostałe stany = płaskie, przyciemnione.
-/// Postęp przytrzymania 0..1 (od chwili pokazania komunikatu do jego `until`).
+/// Wave bars (pattern from `AudioVisualizer.swift`): recording = movement depending on the level,
+/// other states = flat, dimmed.
+/// Hold progress 0..1 (from the moment the message is shown to its `until`).
 fn hold_fraction(n: &NoteView, now: Instant) -> f32 {
     match n.until {
         Some(u) => {
@@ -847,7 +862,7 @@ fn hold_fraction(n: &NoteView, now: Instant) -> f32 {
     }
 }
 
-/// Prostokąt (pasek postępu).
+/// Rectangle (progress bar).
 fn fill_bar(pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, c: [u8; 3], a: u8) {
     if w < 1.0 {
         return;
@@ -887,12 +902,12 @@ fn draw_bars(pm: &mut Pixmap, phase: &Phase, th: &Theme, level: f32, t: f32, x0:
     }
 }
 
-/// Współczynnik skali względem ekranu 1920 px.
+/// Scale factor relative to a 1920 px screen.
 pub fn scale_for(screen_w: u32) -> f32 {
     (screen_w as f32 / 1920.0).clamp(0.5, 2.5)
 }
 
-/// Rozmiar pixmapy pigułki: szerokość i maksymalna wysokość (3 linie tekstu).
+/// Pixmap size of the pill: width and maximum height (3 lines of text).
 pub fn pill_size(s: f32) -> (u32, u32) {
     let w = (PILL_W * s).round() as u32;
     let h = (MAIN_H + RULE_H + TEXT_PAD_TOP + TEXT_PAD_BOTTOM + LINE_H * MAX_LINES as f32) * s;
@@ -903,9 +918,9 @@ fn pill_x(screen_w: u32, pill_w: u32) -> i32 {
     (screen_w as i32 - pill_w as i32) / 2
 }
 
-/// Zawijanie dyktowanego tekstu, który zaczyna się `offset` pikseli od lewej (po tekście już
-/// wpisanym w wierszu). Pierwszy zwrócony wiersz leży w tym samym wierszu co wpisany tekst i może
-/// być pusty (nic się nie zmieściło); kolejne zawijane są do pełnej szerokości `max_w`.
+/// Wrapping dictated text that starts `offset` pixels from the left (after the text already
+/// typed in the row). The first returned row lies in the same row as the typed text and may
+/// be empty (nothing fit); the following ones wrap to the full width `max_w`.
 pub fn wrap_after(offset: f32, text: &str, max_w: f32, measure: impl Fn(&str) -> f32) -> Vec<String> {
     let mut words = text.split_whitespace().peekable();
     let mut first = String::new();
@@ -923,7 +938,7 @@ pub fn wrap_after(offset: f32, text: &str, max_w: f32, measure: impl Fn(&str) ->
     lines
 }
 
-/// Zawijanie po słowach; słowo dłuższe niż linia jest łamane po znakach.
+/// Word wrapping; a word longer than the line is broken by characters.
 pub fn wrap_lines(text: &str, max_w: f32, measure: impl Fn(&str) -> f32) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
     let mut cur = String::new();
@@ -1003,9 +1018,9 @@ mod tests {
         assert_eq!(f.x, ((1920.0 - PILL_W) / 2.0) as i16);
         assert_eq!(f.height as f32, MAIN_H);
         assert_eq!(f.bgra.len(), f.width as usize * f.height as usize * 4);
-        // lewy górny róg to tło pigułki (górna krawędź prosta), więc nieprzezroczysty
+        // the top left corner is the pill background (straight top edge), so opaque
         assert!(f.bgra[3] > 200);
-        // zaokrąglony dolny lewy róg pozostaje przezroczysty
+        // the rounded bottom left corner stays transparent
         let corner = ((f.height as usize - 1) * f.width as usize) * 4;
         assert_eq!(f.bgra[corner + 3], 0);
     }
@@ -1033,6 +1048,28 @@ mod tests {
     }
 
     #[test]
+    fn ticket_note_is_compact_without_text_and_shows_the_tail_of_a_long_one() {
+        use super::super::model::Note;
+        let t0 = Instant::now();
+        let mut r = Renderer::new().unwrap();
+        let mut m = Model::new(t0);
+        let show = |text: String| Note::Show { kind: NoteKind::Ticket, text, ttl: None };
+        m.apply_note(&show(String::new()), t0);
+        let compact = r.render(&m, t0, 1920).unwrap();
+        assert_eq!(compact.width as f32, NOTE_COMPACT_W, "bez tekstu wąska pigułka „Uwaga do tiketu”");
+        assert_eq!(compact.height as f32, MAIN_H);
+        m.apply_note(&show("dyktuję uwagę do tiketu o aplikacji".into()), t0);
+        let with_text = r.render(&m, t0, 1920).unwrap();
+        assert_eq!(with_text.width as f32, NOTE_W, "z tekstem na żywo szerszy panel");
+        assert!(with_text.height as f32 > MAIN_H);
+        // long text: at most NOTE_MAX_LINES lines, and drawing does not blow up
+        m.apply_note(&show("bardzo długa uwaga dyktowana na żywo ".repeat(40)), t0);
+        let capped = r.render(&m, t0, 1920).unwrap();
+        let max = (MAIN_H + RULE_H + TEXT_PAD_TOP + TEXT_PAD_BOTTOM + LINE_H * NOTE_MAX_LINES as f32).ceil();
+        assert_eq!(capped.height as f32, max);
+    }
+
+    #[test]
     fn live_text_grows_panel_up_to_three_lines() {
         let t0 = Instant::now();
         let mut r = Renderer::new().unwrap();
@@ -1055,7 +1092,7 @@ mod tests {
         let mut m = rec_model(t0);
         m.apply(&Event::LiveText { text: "tekst ".repeat(40) }, t0);
         let tall = r.render(&m, t0, 1920).unwrap().height;
-        m.apply(&Event::State { state: RecordingState::Recording }, t0); // czyści tekst
+        m.apply(&Event::State { state: RecordingState::Recording }, t0); // clears the text
         let f = r.render(&m, t0, 1920).unwrap();
         assert_eq!(f.height, tall, "zmniejszona pigułka nadpisuje stary obszar");
         let f2 = r.render(&m, t0, 1920).unwrap();
@@ -1071,7 +1108,7 @@ mod tests {
         let mut r = Renderer::new().unwrap();
         let m = rec_model(t0);
         let f = r.render(&m, t0, 1920).unwrap();
-        // środek pigułki i jej lewy górny róg: pełna alfa, nie 0xEB
+        // the middle of the pill and its top left corner: full alpha, not 0xEB
         let mid = ((f.height as usize / 2) * f.width as usize + f.width as usize / 2) * 4;
         assert_eq!(f.bgra[3], 0xFF);
         assert_eq!(f.bgra[mid + 3], 0xFF);
@@ -1100,18 +1137,18 @@ mod tests {
         m.apply(&Event::Level { rms: 0.2 }, t0);
         let at = t0 + Duration::from_millis(500);
         let warm = r.render(&m, at, 1920).unwrap();
-        // motyw z jawnym niebieskim akcentem (wbudowany Tokyo Night ma pomarańczowy), żeby test
-        // sprawdzał samo przejmowanie barw z motywu
+        // theme with an explicit blue accent (the built-in Tokyo Night has orange), so that the test
+        // checks only taking over the colours from the theme
         m.theme = Theme { accent: [0x7A, 0xA2, 0xF7], ..Theme::TOKYO_NIGHT };
         let blue = r.render(&m, at, 1920).unwrap();
-        // lewy górny róg = tło pigułki (BGRA, premultiplikowane przy alfa 0xEB)
+        // top left corner = pill background (BGRA, premultiplied at alpha 0xEB)
         let bg = |f: &Frame| (f.bgra[2], f.bgra[0]);
         let (warm_r, warm_b) = bg(&warm);
         let (blue_r, blue_b) = bg(&blue);
         assert!(warm_r > warm_b, "domyślne tło jest ciepłe");
         assert!(blue_b > blue_r, "tło Tokyo Night jest granatowe");
-        // słupki mają barwę akcentu motywu (tu niebieską), nie domyślny bursztyn
-        // (bursztyn ma G ≈ 0xAE, czerwona kropka nagrywania tylko 0x48 — nie liczy się)
+        // the bars have the theme's accent colour (blue here), not the default amber
+        // (amber has G ≈ 0xAE, the red recording dot only 0x48 — it does not count)
         let amber = |f: &Frame| f.bgra.chunks_exact(4).filter(|p| p[3] > 200 && p[2] > 0xC0 && p[1] > 0x80 && p[0] < 0x60).count();
         let bluish = |f: &Frame| f.bgra.chunks_exact(4).filter(|p| p[3] > 200 && p[0] > 0xA0 && p[2] < 0xA0 && p[0] > p[2]).count();
         assert!(amber(&warm) > 0 && amber(&blue) == 0);
@@ -1132,8 +1169,8 @@ mod tests {
         assert!(lit(&b) > lit(&a), "głośniej = więcej bursztynowych pikseli");
     }
     fn deck_field() -> Field {
-        // pole w wierszach 30–32 pane'u 77×34 w Konsole 114×35 (komórka 11×22 px, siatka od
-        // (13; 15) — zmierzone na zrzucie ekranu), chrom 37 kol. × 1 rz.
+        // field in rows 30–32 of the 77×34 pane in Konsole 114×35 (cell 11×22 px, grid from
+        // (13; 15) — measured on a screenshot), chrome 37 cols × 1 row
         let (cw, ch) = (11.0, 22.0);
         Field { x: 13.0 + 37.0 * cw, y: 15.0 + 31.0 * ch, w: 77.0 * cw, h: 3.0 * ch, cell_w: cw, cell_h: ch, grow_rows: 30 }
     }
@@ -1146,8 +1183,8 @@ mod tests {
         m.field = Some(deck_field());
         let f = r.render(&m, t0 + Duration::from_secs(3), 1280).unwrap();
         let fld = deck_field();
-        // obraz przykrywa ułamkowy prostokąt pola w całości (zaokrąglenie na zewnątrz) i nie
-        // wystaje poza niego o więcej niż piksel — inaczej końcówki linii spod spodu zostają
+        // the image covers the fractional field rectangle entirely (rounded outward) and does not
+        // stick out beyond it by more than a pixel — otherwise the line ends from underneath stay
         let (l, r) = (f.x as f32, f.x as f32 + f.width as f32);
         let (t, b) = (f.y as f32, f.y as f32 + f.height as f32);
         assert!(l <= fld.x && fld.x - l < 1.0, "lewa krawędź {l} vs {}", fld.x);
@@ -1186,7 +1223,7 @@ mod tests {
         assert!(pill.y <= 0 && pill.y as i32 + pill.height as i32 >= on_field.y as i32 + on_field.height as i32,
             "klatka przejścia obejmuje i pigułkę, i stare pole");
         let off = ((on_field.y - pill.y) as usize * pill.width as usize + (on_field.x - pill.x) as usize) * 4;
-        // środek starego pola w klatce przejścia jest przezroczysty (pigułka jest gdzie indziej)
+        // the centre of the old field in the transition frame is transparent (the pill is elsewhere)
         let mid = off + (on_field.height as usize / 2 * pill.width as usize + 10) * 4;
         assert_eq!(pill.bgra[mid + 3], 0);
     }
@@ -1214,9 +1251,9 @@ mod tests {
         let row1 = (deck_field().cell_h * 1.5) as usize;
         let th = Theme::TOKYO_NIGHT;
         let bg = th.background;
-        // pusty środek pola ma dokładnie barwę tła terminala (bez zabarwienia akcentem)
+        // the empty centre of the field has exactly the terminal background colour (no accent tint)
         assert_eq!(px(&f, f.width as usize / 2, row1)[..3], bg);
-        // z prawej, za licznikiem, nie ma kresek fali: sama barwa pola
+        // on the right, past the counter, there are no wave strokes: just the field colour
         for x in (f.width as usize - cw as usize)..f.width as usize {
             assert_eq!(px(&f, x, row1)[..3], bg, "x={x}");
         }
@@ -1229,8 +1266,8 @@ mod tests {
         let f = r.render(&tokyo_field(t0), t0, 1280).unwrap();
         let ry = (deck_field().cell_h / 2.0) as usize;
         let acc = Theme::TOKYO_NIGHT.dimmed();
-        // linia ma ułamkową grubość i środek (z glifu `─`), więc piksel bywa tylko częściowo
-        // pokryty: szukamy tego, który jest najbliżej akcentu, i wymagamy, by był bliżej niego niż tła
+        // the line has a fractional thickness and centre (from the `─` glyph), so a pixel is sometimes only partly
+        // covered: we look for the one closest to the accent and require it to be closer to it than to the background
         let dist = |p: [u8; 4], c: [u8; 3]| (0..3).map(|i| (p[i] as i32 - c[i] as i32).abs()).sum::<i32>();
         let best = (ry - 3..=ry + 3).map(|y| dist(px(&f, 40, y), acc)).min().unwrap();
         let bg = Theme::TOKYO_NIGHT.background;
@@ -1244,11 +1281,11 @@ mod tests {
         let mut r = Renderer::new().unwrap();
         let f = r.render(&tokyo_field(t0), t0, 1280).unwrap();
         let (cw, ch) = (deck_field().cell_w, deck_field().cell_h);
-        // środek kolumny `❯` (kolumna 0) w pierwszym wierszu pola: czerwień motywu, nie bursztyn
+        // centre of the `❯` column (column 0) in the first row of the field: the theme's red, not amber
         let dot = px(&f, (cw / 2.0) as usize, (ch * 1.5) as usize);
         let bg = Theme::TOKYO_NIGHT.background;
         assert!(dot[0] > bg[0] + 60 && dot[0] > dot[1] + 40 && dot[0] > dot[2] + 20, "kropka {dot:?}");
-        // kolumna 1 (przerwa przed tekstem) leży poza kropką i zostaje tłem
+        // column 1 (the gap before the text) lies outside the dot and stays background
         assert_eq!(px(&f, (1.5 * cw) as usize, (ch * 1.5) as usize)[..3], bg);
     }
 
@@ -1265,14 +1302,14 @@ mod tests {
         assert!(centre(&b) > centre(&a), "przy głosie kropka jest jaśniejsza niż w ciszy");
     }
 
-    // pomarańcz akcentu: R wyraźnie nad B; tekst terminala: jasny i nie pomarańczowy
+    // accent orange: R clearly above B; terminal text: light and not orange
     fn orange(p: [u8; 4]) -> bool {
         p[0] as i32 - p[2] as i32 > 40
     }
     fn whitish_or_blue(p: [u8; 4]) -> bool {
         p[0] as i32 + p[1] as i32 + p[2] as i32 > 330 && p[0] as i32 <= p[2] as i32
     }
-    /// Piksele x pierwszego wiersza tekstu pola w kolumnach `c0..c1`, które spełniają `pred`.
+    /// Pixels x of the first text row of the field in columns `c0..c1` that satisfy `pred`.
     fn xs(f: &Frame, c0: f32, c1: f32, pred: fn([u8; 4]) -> bool) -> Vec<usize> {
         let (cw, ch) = (deck_field().cell_w, deck_field().cell_h);
         ((c0 * cw) as usize..(c1 * cw) as usize)
@@ -1280,11 +1317,11 @@ mod tests {
             .collect()
     }
 
-    /// Pełny akcent (tekst dyktowany, licznik): Tokyo Night `FF9E64`.
+    /// Full accent (dictated text, counter): Tokyo Night `FF9E64`.
     fn strong(p: [u8; 4]) -> bool {
         p[0] >= 225 && p[0] as i32 - p[2] as i32 > 40
     }
-    /// Przygaszony akcent (tekst, który był w polu): ten sam odcień, wyraźnie ciemniejszy.
+    /// Dimmed accent (text that was in the field): the same hue, clearly darker.
     fn muted(p: [u8; 4]) -> bool {
         (140..=200).contains(&p[0]) && p[0] as i32 - p[2] as i32 > 40
     }
@@ -1297,14 +1334,14 @@ mod tests {
         m.typed = vec!["Ala ma kota".into()];
         m.apply(&Event::LiveText { text: "i psa".into() }, t0);
         let f = r.render(&m, t0, 1280).unwrap();
-        // (kolumna 0 to kropka stanu, więc patrzymy od kolumny 2; test nie zakłada kroju:
-        // w testach jest proporcjonalna Alegreya, na Decku czcionka terminala)
+        // (column 0 is the state dot, so we look from column 2; the test does not assume a typeface:
+        // the tests have proportional Alegreya, on the Deck the terminal font)
         let cw = deck_field().cell_w as usize;
         let (old, new) = (xs(&f, 2.0, 77.0, muted), xs(&f, 2.0, 77.0, strong));
         assert!(!old.is_empty() && !new.is_empty(), "jest i tekst wpisany, i dyktowany");
         assert!(*old.first().unwrap() >= 2 * cw, "wpisany tekst od kolumny 2");
         assert!(old.first().unwrap() < new.first().unwrap(), "dyktowany tekst jest po wpisanym");
-        // między nimi spacja: dwie sąsiednie kolumny bez żadnej pomarańczowej kropki
+        // between them a space: two adjacent columns without any orange dot
         let orange_cols = xs(&f, 2.0, 77.0, orange);
         let (lo, hi) = (*old.first().unwrap(), *new.first().unwrap());
         assert!(
@@ -1322,7 +1359,7 @@ mod tests {
         m.typed = vec!["Ala ma kota MMMM".into()];
         let f = r.render(&m, t0, 1280).unwrap();
         let (cw, ch) = (deck_field().cell_w, deck_field().cell_h);
-        // najjaśniejszy piksel tekstu w wierszu pola (pełne pokrycie glifu = barwa tekstu)
+        // the brightest text pixel in the field row (full glyph coverage = the text colour)
         let brightest = ((2.0 * cw) as usize..(40.0 * cw) as usize)
             .flat_map(|x| (ch as usize..2 * ch as usize).map(move |y| (x, y)))
             .map(|(x, y)| px(&f, x, y))
@@ -1352,7 +1389,7 @@ mod tests {
         let mut short = tokyo_field(t0);
         short.typed = vec!["krótko".into()];
         assert!(!xs(&r.render(&short, t0, 1280).unwrap(), 70.0, 77.0, strong).is_empty(), "licznik jest");
-        // „M” ma w testowej czcionce szerokość komórki, więc 72 znaki sięgają kolumny 74
+        // "M" in the test font has the width of a cell, so 72 characters reach column 74
         let mut long = tokyo_field(t0);
         long.typed = vec!["M".repeat(72)];
         let f = r.render(&long, t0, 1280).unwrap();
@@ -1377,7 +1414,7 @@ mod tests {
         let (cw, ch) = (deck_field().cell_w, deck_field().cell_h);
         let th = Theme::TOKYO_NIGHT;
         let bg: Vec<i32> = th.background.iter().map(|&c| c as i32).collect();
-        // tekst = piksel wyraźnie jaśniejszy od tła pola
+        // text = a pixel clearly lighter than the field background
         let has_text = |f: &Frame, col0: f32, col1: f32| {
             (ch as usize..2 * ch as usize).any(|y| {
                 ((col0 * cw) as usize..(col1 * cw) as usize)
@@ -1386,7 +1423,7 @@ mod tests {
         };
         assert!(has_text(&f, 2.0, 12.0), "etykieta zaczyna się w kolumnie 2, jak tekst Claude Code");
         assert!(!has_text(&f, 14.0, 60.0), "reszta wiersza pusta");
-        // gdy jest tekst na żywo, etykieta znika, a tekst stoi w tych samych kolumnach
+        // when there is live text, the label disappears and the text stands in the same columns
         m.apply(&Event::LiveText { text: "Tekst".into() }, t0);
         let f2 = r.render(&m, t0, 1280).unwrap();
         assert!(has_text(&f2, 2.0, 8.0));
@@ -1423,7 +1460,7 @@ mod tests {
         m.apply_note(&Note::Review(review_view(5, 3)), t0);
         let f5 = r.render(&m, t0, 1920).unwrap();
         assert!(f5.height > f2.height, "więcej propozycji = wyższy panel ({} vs {})", f5.height, f2.height);
-        // po Hide panel znika
+        // after Hide the panel disappears
         m.apply_note(&Note::Hide, t0);
         assert!(!m.visible());
     }

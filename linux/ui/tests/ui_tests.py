@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Testy UI (TASK-53/54): walidacja, mapowanie bridge, przeplywy ekranow, wydajnosc listy 5000 wpisow.
-Wymaga: python3 + playwright (chromium). Bez npm. Serwer statyczny podnoszony sam na 127.0.0.1.
-Uzycie:  python3 linux/ui/tests/ui_tests.py [port]      (kod wyjscia != 0 przy porazce)"""
+"""UI tests (TASK-53/54): validation, bridge mapping, screen flows, performance of a 5000-entry list.
+Requires: python3 + playwright (chromium). No npm. A static server is started on its own on 127.0.0.1.
+Usage:  python3 linux/ui/tests/ui_tests.py [port]      (exit code != 0 on failure)"""
 import asyncio, http.server, json, os, re, sys, threading, functools
 from playwright.async_api import async_playwright
 
@@ -25,7 +25,7 @@ def serve():
 U = f'http://127.0.0.1:{PORT}/'
 
 async def until(pg, js, timeout=8000):
-    # page.evaluate nie podlega CSP strony (wait_for_function z napisem tak)
+    # page.evaluate is not subject to the page CSP (wait_for_function with a string is)
     for _ in range(timeout // 50):
         if await pg.evaluate(js): return True
         await pg.wait_for_timeout(50)
@@ -40,19 +40,19 @@ async def fresh(browser, hash_='start'):
     await pg.goto(U + '#' + hash_); await pg.wait_for_selector('#main > :not([hidden])'); await pg.wait_for_timeout(250)
     return pg
 
-# ---------- tryb Deck (TASK-65.5): 1280x800 bez przewijania ----------
+# ---------- Deck mode (TASK-65.5): 1280x800 without scrolling ----------
 DECK_FIT = """(name) => {
   const bad = [], vis = (el) => el.offsetParent !== null && el.offsetHeight > 0;
   const chk = (el, n) => { if (el.scrollHeight > el.clientHeight + 1 || el.scrollWidth > el.clientWidth + 1) bad.push(n + ' ' + el.scrollHeight + '>' + el.clientHeight); };
-  chk(document.documentElement, 'html'); chk(document.body, 'body'); const mainEl = document.getElementById('main'); if (mainEl) chk(mainEl, 'main');   // fidbek.html nie ma #main
+  chk(document.documentElement, 'html'); chk(document.body, 'body'); const mainEl = document.getElementById('main'); if (mainEl) chk(mainEl, 'main');   // fidbek.html has no #main
   document.querySelectorAll('#app *, #fb *').forEach((el) => { const o = getComputedStyle(el).overflowY; if ((o === 'auto' || o === 'scroll') && vis(el)) chk(el, el.className || el.tagName); });
-  // bez uciec: element niepodzielny jest w calosci na stronie albo w calosci poza nia
+  // no overflow: an indivisible element is entirely on the page or entirely outside it
   const cut = (box, sel) => { const v = box.getBoundingClientRect(); box.querySelectorAll(sel).forEach((el) => { if (!vis(el)) return; const r = el.getBoundingClientRect();
     const inside = r.top >= v.top - 1 && r.bottom <= v.bottom + 1, outside = r.bottom <= v.top + 1 || r.top >= v.bottom - 1;
     if (!inside && !outside) bad.push('ucięty ' + (el.className || el.tagName) + ' ' + Math.round(r.top) + '-' + Math.round(r.bottom) + ' w ' + Math.round(v.top) + '-' + Math.round(v.bottom)); }); };
   document.querySelectorAll('.deck-view').forEach((v) => { if (vis(v)) cut(v, Deck.BREAK); });
   document.querySelectorAll('.hist-scroll').forEach((v) => { if (vis(v)) cut(v, '.hrow, .hist-head'); });
-  // wszystko widoczne w oknie 1280x800
+  // everything visible in the 1280x800 window
   document.querySelectorAll('#app button, #app input, #app select, #app textarea, #fb button, #fb textarea').forEach((el) => { if (!vis(el)) return; const r = el.getBoundingClientRect();
     const clip = el.closest('.deck-view, .hist-scroll'); if (clip) { const v = clip.getBoundingClientRect(); if (r.bottom <= v.top + 1 || r.top >= v.bottom - 1) return; }
     if (r.right > innerWidth + 1 || r.bottom > innerHeight + 1 || r.left < -1 || r.top < -1) bad.push('poza oknem ' + (el.textContent || el.className).trim().slice(0, 30)); });
@@ -75,7 +75,7 @@ async def deck_fit(pg, name, problems):
     if SHOTS: await pg.screenshot(path=os.path.join(SHOTS, name + '.png'))
 
 async def deck_pages(pg, name, problems, scope='#main'):
-    """Sprawdza kazda strone widocznego Deck.paged (Nastepna az do konca); zwraca liczbe stron."""
+    """Checks every page of the visible Deck.paged (Next until the end); returns the number of pages."""
     n = 1; await deck_fit(pg, name + '-s1', problems)
     for _ in range(12):
         nxt = await pg.query_selector(scope + ' .deck-pager:not([hidden]) .deck-next:not([disabled])')
@@ -84,8 +84,8 @@ async def deck_pages(pg, name, problems, scope='#main'):
     return n
 
 async def deck_history_tests(b, problems):
-    """TASK-66.3: Historia na Decku - naglowek w jednym wierszu, wiersz 3 linie bez podpisu, meta w jednej linii mono,
-    przelacznik Koncowy/Surowy tylko przy roznicy, kosz z aria-label i potwierdzeniem, uklad 1 : 1,5 w 1280x800."""
+    """TASK-66.3: History on the Deck - header in one row, row of 3 lines without a caption, meta in one mono line,
+    the Koncowy/Surowy (Final/Raw) toggle only when they differ, trash with aria-label and confirmation, 1 : 1.5 layout at 1280x800."""
     ctx, pg = await deck_page(b, 'history'); await pg.wait_for_selector('.hrow')
     rc = "(s) => { const r = document.querySelector(s).getBoundingClientRect(); return { l: r.left, t: r.top, r: r.right, b: r.bottom, w: r.width, h: r.height, cy: (r.top + r.bottom) / 2 }; }"
     hd, tt, ct, se = [await pg.evaluate(rc, s) for s in ('.hist-header', '.hist-header .screen-title', '.hist-header .chip', '.hist-header #hist-search')]
@@ -103,7 +103,7 @@ async def deck_history_tests(b, problems):
     check('historia deck: metadane = jedna linia mono bez pola Zrodlo', r['one'] and r['nowrap'] == 'nowrap' and r['mono'] and not r['dl'] and not r['src'] and r['text'].count(' · ') == 3, r)
     ratio = det['w'] / pane['w']
     check('historia deck: lista : podglad = 1 : 1,5', 1.46 <= ratio <= 1.54 and det['l'] > pane['r'], (round(ratio, 3), pane['w'], det['w']))
-    # przelacznik Koncowy/Surowy tylko gdy teksty sie roznia
+    # the Koncowy/Surowy (Final/Raw) toggle only when the texts differ
     r1 = await pg.evaluate("[!!document.querySelector('.hist-detail .segmented'), document.querySelector('.screen.hist')._api.recs[0].raw_text !== document.querySelector('.screen.hist')._api.recs[0].final_text]")
     await pg.get_by_role('radio', name='Surowy').click()
     raw_shown = await pg.evaluate("document.querySelector('.hist-text').textContent === document.querySelector('.screen.hist')._api.recs[0].raw_text")
@@ -116,7 +116,7 @@ async def deck_history_tests(b, problems):
     r3 = await pg.evaluate("[!!document.querySelector('.hist-detail .segmented'), document.querySelector('.hist-text').textContent === document.querySelector('.screen.hist')._api.recs[2].raw_text]")
     check('historia deck: przelacznik Koncowy/Surowy tylko gdy teksty sie roznia (wpis z identycznymi: brak przelacznika i komunikatu, tekst koncowy)',
           r1 == [True, True] and raw_shown and r2 == [True, False, True, False] and r3 == [True, True], (r1, raw_shown, r2, r3))
-    # przyciski: jeden rzad, kosz po prawej z nazwa dostepna, potwierdzenie drugim nacisnieciem
+    # buttons: one row, trash on the right with an accessible name, confirmation by a second press
     await pg.locator('.hrow').nth(0).click(); await pg.wait_for_timeout(120)
     r = await pg.evaluate("""() => { const q = (s) => document.querySelector(s), A = q('.hist-actions').getBoundingClientRect(), d = q('[data-del]').getBoundingClientRect();
       const bs = [...q('.hist-actions').querySelectorAll('button')].map(x => x.getBoundingClientRect()), lbl = q('[data-del] .hist-del-label');
@@ -137,20 +137,20 @@ async def deck_history_tests(b, problems):
     await pg.focus('[data-del]'); await pg.keyboard.press('Enter'); await pg.wait_for_timeout(80); await pg.keyboard.press('Enter'); await pg.wait_for_timeout(300)
     n2 = await pg.evaluate("Bridge.historyCount('')")
     check('historia deck: drugie nacisniecie usuwa wpis', n2 == n0 - 1, (n0, n2))
-    # strzalka w dol z ostatniego wiersza strony = nastepna strona, fokus na jej pierwszym wierszu; w gore wraca
+    # down arrow from the last row of the page = next page, focus on its first row; up goes back
     last = await pg.evaluate("document.querySelectorAll('.hrow').length"); await pg.locator('.hrow').nth(last - 1).focus(); await pg.keyboard.press('ArrowDown'); await pg.wait_for_timeout(150)
     r = await pg.evaluate("[document.activeElement.classList.contains('hrow'), +document.activeElement.getAttribute('aria-posinset'), document.querySelector('.screen.hist').dataset.page]")
     await pg.keyboard.press('ArrowUp'); await pg.wait_for_timeout(150)
     r2 = await pg.evaluate("[+document.activeElement.getAttribute('aria-posinset'), document.querySelector('.screen.hist').dataset.page]")
     check('historia deck: strzalki przechodza przez granice strony listy (w dol: nastepna strona, w gore: poprzednia)', r[0] and r[1] == last + 1 and r[2] == '2' and r2 == [last, '1'], (last, r, r2))
-    # tryb z zywymi danymi: pierwszy wpis przesuniety, szybkosc nie psuje ukladu; strony dalej mieszcza sie w oknie
+    # mode with live data: the first entry shifted, speed does not break the layout; further pages fit in the window
     await pg.click('.hist-pane .deck-next'); await deck_fit(pg, 'historia-strona-2', problems)
     check('historia deck: ' + str(rows_per_page) + ' wpisow na stronie (3-liniowe wiersze 100 px, strona z naglowkiem dnia)', 4 <= rows_per_page <= 6, rows_per_page)
     check('deck: brak bledow JS (Historia, kosz i przelacznik)', not pg.errs, pg.errs); await ctx.close()
 
 async def deck_tests(b):
     if SHOTS: os.makedirs(SHOTS, exist_ok=True)
-    # wlaczanie: desktop bez zmian, ?ui=deck, skrypt startowy powloki (__DIKTILO_UI__), ?ui=desktop wygrywa
+    # enabling: desktop unchanged, ?ui=deck, the shell's startup script (__DIKTILO_UI__), ?ui=desktop wins
     ctx, pg = await deck_page(b, 'settings', query='')
     r = await pg.evaluate("""() => ({ cls: document.documentElement.className, ui: document.documentElement.dataset.ui, deck: Deck.on, paged: document.querySelectorAll('.deck-paged, .deck-tabs').length,
       side: document.querySelector('.sidebar').getBoundingClientRect().width, ov: getComputedStyle(document.getElementById('main')).overflowY, hit: getComputedStyle(document.documentElement).getPropertyValue('--hit').trim() })""")
@@ -171,7 +171,7 @@ async def deck_tests(b):
         await ctx.close()
 
     problems = []
-    # Start (takze w trakcie nagrania z dlugim tekstem na zywo)
+    # Start (also during a recording with long live text)
     ctx, pg = await deck_page(b, 'start'); await deck_fit(pg, 'start', problems)
     r = await pg.evaluate("[getComputedStyle(document.documentElement).getPropertyValue('--hit').trim(), Math.round(document.querySelector('.nav-item').getBoundingClientRect().height), Math.round(document.querySelector('#rec-btn').getBoundingClientRect().height)]")
     check('deck: duze cele (hit 56, nawigacja >= 60, Nagrywaj >= 56)', r[0] == '56px' and r[1] >= 60 and r[2] >= 56, r)
@@ -179,7 +179,7 @@ async def deck_tests(b):
     await pg.evaluate("document.querySelector('.live-text').textContent = 'Bardzo długi tekst na żywo. '.repeat(60)")
     await deck_fit(pg, 'start-nagrywanie', problems); await pg.click('#rec-btn')
     check('deck: brak bledow JS (Start)', not pg.errs, pg.errs); await ctx.close()
-    # Historia: lista na strony, przyciski i PageDown, fokus na wierszu
+    # History: list in pages, buttons and PageDown, focus on the row
     ctx, pg = await deck_page(b, 'history'); await pg.wait_for_selector('.hrow')
     await deck_fit(pg, 'historia-s1', problems)
     r1 = await pg.evaluate("[document.querySelector('.hist-pane .deck-page-label').textContent, document.querySelectorAll('.hrow').length]")
@@ -188,7 +188,7 @@ async def deck_tests(b):
     await pg.focus('.hrow'); await pg.keyboard.press('PageDown'); await pg.wait_for_timeout(120)
     r3 = await pg.evaluate("[document.querySelector('.hist-pane .deck-page-label').textContent, document.activeElement.classList.contains('hrow'), document.querySelector('.screen.hist').dataset.page]")
     check('deck: Historia stronicowana (Nastepna, PageDown, fokus na wierszu)', r1[0].startswith('Wpisy 1–') and 3 <= r1[1] <= 12 and r2 != r1[0] and r3[1] and r3[2] == '3', (r1, r2, r3))
-    # dlugi tekst w podgladzie: strony calych linii zamiast przewijania
+    # long text in the preview: pages of whole lines instead of scrolling
     await pg.evaluate("""() => { const el = document.querySelector('.hist-text'); el.textContent = 'Długi wpis do podglądu na Decku. '.repeat(120); window.dispatchEvent(new Event('resize')); }""")
     await pg.evaluate("document.querySelector('.deck-text').style.flexBasis = '0px'"); await pg.wait_for_timeout(250)
     r = await pg.evaluate("""() => { const el = document.querySelector('.hist-text'), lh = parseFloat(getComputedStyle(el).lineHeight); const bar = document.querySelector('.deck-text .deck-pager');
@@ -199,14 +199,14 @@ async def deck_tests(b):
     await deck_history_tests(b, problems)
     await deck_modes_tests(b, problems)
     await deck_settings_tests(b, problems)
-    # Ustawienia: kazda zakladka i kazda strona
+    # Settings: every tab and every page
     ctx, pg = await deck_page(b, 'settings'); await pg.wait_for_selector('.deck-tab')
     ntab = await pg.evaluate("document.querySelectorAll('.deck-tab').length"); total = 0
     for i in range(ntab):
         await pg.click(f'.deck-tab >> nth={i}')
         total += await deck_pages(pg, f'ustawienia-{i}', problems, '.deck-tabpanel:not([hidden])')
     check('deck: Ustawienia = 5 zakladek-grup podzielonych na strony', ntab == 5 and total > ntab, (ntab, total))
-    # fokus na polu z innej strony przelacza strone (Tab / pad)
+    # focus on a field from another page switches the page (Tab / gamepad)
     multi = await pg.evaluate("""() => { const tabs = [...document.querySelectorAll('.deck-tab')]; for (let i = 0; i < tabs.length; i++) { tabs[i].click();
         const h = document.querySelector('.deck-tabpanel:not([hidden]) .deck-paged'); if (h && h.dataset.pages !== '1') return i; } return -1; }""")
     await pg.wait_for_timeout(200)
@@ -218,20 +218,20 @@ async def deck_tests(b):
     check('deck: kazdy ekran/strona miesci sie w 1280x800 bez przewijania i bez uciec', not problems, problems)
 
 
-# ---------- Ustawienia na Decku (TASK-66.5): grupy, podpowiedzi "?", stan zapisu, klucze, mikrofon ----------
+# ---------- Settings on the Deck (TASK-66.5): groups, "?" hints, save state, keys, microphone ----------
 SET_Q = "(s) => document.querySelector(s)"
 async def set_tab(pg, i):
     await pg.click(f'.deck-tab >> nth={i}'); await pg.wait_for_timeout(260)
 
 async def deck_settings_tests(b, problems):
     ctx, pg = await deck_page(b, 'settings'); await pg.wait_for_selector('.deck-tab'); await pg.wait_for_timeout(300)
-    # (1) piec grup = pionowe zakladki z pelnymi nazwami
+    # (1) five groups = vertical tabs with full names
     r = await pg.evaluate("""() => ({ names: [...document.querySelectorAll('.deck-tab')].map(x => x.textContent.trim()), orient: document.querySelector('.deck-tablist').getAttribute('aria-orientation'),
       clipped: [...document.querySelectorAll('.deck-tab')].filter(x => x.scrollWidth > x.clientWidth + 1 || x.scrollHeight > x.clientHeight + 1).length, col: document.querySelector('.deck-tablist').getBoundingClientRect().width,
       stacked: [...document.querySelectorAll('.deck-tab')].every((x, i, a) => i === 0 || x.getBoundingClientRect().top > a[i - 1].getBoundingClientRect().top) })""")
     check('ustawienia deck: 5 grup jako pionowe zakladki z pelnymi nazwami (bez ucietych)', r['names'] == ['Wygląd', 'Serwer', 'Skrót i nagrywanie', 'Wklejanie i sygnalizacja', 'Zaawansowane'] and r['orient'] == 'vertical'
           and r['clipped'] == 0 and r['stacked'], r)
-    # (1b) zawartosc grup
+    # (1b) contents of the groups
     FIELDS = """() => { const p = document.querySelector('.deck-tabpanel:not([hidden])'); const own = (e) => !e.closest('.adv-body');
       return { fields: [...p.querySelectorAll('[data-field]')].filter(e => own(e)).map(e => e.dataset.field), adv: [...p.querySelectorAll('.adv-body [data-field]')].map(e => e.dataset.field),
         subs: [...p.querySelectorAll('.sub-title')].map(e => e.textContent) }; }"""
@@ -244,7 +244,7 @@ async def deck_settings_tests(b, problems):
     check('ustawienia deck: Zaawansowane = LLM, tekst, tryby, dodatkowe z podtytulami',
           got[4]['subs'] == ['Poprawianie tekstu (LLM)', 'Przetwarzanie tekstu', 'Własne tryby', 'Dodatkowe'] and got[4]['fields'][:5] == ['llm_endpoint', 'llm_model', 'llm_api_key', 'prewarm_enabled', 'llm_system_prompt']
           and {'engine', 'local_model', 'local_server_path', 'text_formatting', 'replacements'} <= set(got[4]['fields']) and 'hotkey_label' not in got[4]['fields'], got[4])
-    # (8) opis funkcji Wlasne tryby: widoczny tekst w Zaawansowane (po stronie, na ktorej lezy)
+    # (8) description of the Wlasne tryby (Custom modes) feature: visible text in Advanced (on the page where it lies)
     await set_tab(pg, 4)
     seen = False; n = 0
     for _ in range(8):
@@ -256,7 +256,7 @@ async def deck_settings_tests(b, problems):
         await nxt.click(); await pg.wait_for_timeout(250)
     check('ustawienia deck: opis funkcji "Wlasne tryby" (feat.modes.*) widoczny w Zaawansowane jako tekst', seen and 'Tryby to osobne profile dyktowania' in vis['text'] and 'Dopóki tryby są wyłączone' in vis['text'] and 'ekranie Tryby' in vis['text'] and vis['big'], vis)
     await deck_fit(pg, 'ustawienia-opis-trybow', problems)
-    # podtytul nigdy sam na dole strony: tuz pod nim (w widoku) jest wiersz
+    # a subtitle never alone at the bottom of a page: right below it (in the view) there is a row
     orph = []; await set_tab(pg, 4)
     for k in range(8):
         o = await pg.evaluate("""() => { const p = document.querySelector('.deck-tabpanel:not([hidden])'), v = p.querySelector('.deck-view').getBoundingClientRect(), bad = [];
@@ -269,7 +269,7 @@ async def deck_settings_tests(b, problems):
         await nxt.click(); await pg.wait_for_timeout(250)
     check('ustawienia deck: podtytul grupy nie zostaje sam na dole strony', not orph, orph)
 
-    # (3) podpowiedzi: "?" przy nazwie, zwinieta, A rozwija pod polem, osiagalna padem, kolejnosc fokusu pol bez zmian
+    # (3) hints: "?" next to the name, collapsed, A expands under the field, reachable by gamepad, field focus order unchanged
     await set_tab(pg, 1)
     r = await pg.evaluate("""() => { const rows = [...document.querySelectorAll('.deck-tabpanel:not([hidden]) .setting-row')];
       return rows.map(x => { const b = x.querySelector('.help-btn'), hnt = x.querySelector('.setting-hint');
@@ -293,7 +293,7 @@ async def deck_settings_tests(b, problems):
     await pg.keyboard.press('Enter'); await pg.wait_for_timeout(120)
     check('ustawienia deck: drugie A zwija podpowiedz', await pg.evaluate("document.querySelector('[data-field=speaches_url] .help-btn').getAttribute('aria-expanded') === 'false' && document.querySelector('[data-field=speaches_url] .setting-hint').hidden"))
 
-    # (4) stan zapisu w naglowku, blad pola pod polem
+    # (4) save state in the header, field error under the field
     st = lambda: pg.evaluate("[document.querySelector('.save-state').textContent, document.querySelector('.save-state').classList.contains('is-bad'), document.querySelector('.save-state').getAttribute('role'), document.querySelectorAll('.toast').length]")
     s0 = await st()
     await pg.fill('[data-field=model] input', 'Systran/faster-whisper-base'); await pg.dispatch_event('[data-field=model] input', 'change'); await pg.wait_for_timeout(250)
@@ -313,7 +313,7 @@ async def deck_settings_tests(b, problems):
     check('ustawienia deck: po poprawieniu pol naglowek wraca do "✓ ... zapisane, HH:MM"', re.fullmatch(r'✓ Wszystkie zmiany zapisane, \d\d:\d\d', s4[0]) and not s4[1], s4)
     check('ustawienia deck: zapis pole po polu jak dotad (config ma nowy model i adres)', await pg.evaluate("Bridge.getConfig().then(c => [c.model, c.speaches_url, c.hotkey_max_recording_secs])") == ['Systran/faster-whisper-base', 'https://stt.example.net', 120])
 
-    # (5) klucze API: stan slowem + Zmien / Usun klucz, pole dopiero po A (klawiatura ekranowa)
+    # (5) API keys: state in words + Zmien / Usun klucz (Change / Delete key), the field only after A (on-screen keyboard)
     await set_tab(pg, 1)
     KEYROW = """(f) => { const row = document.querySelector('[data-field=' + f + ']'); return { state: row.querySelector('.secret-state').textContent, btns: [...row.querySelectorAll('.btn')].filter(b => b.offsetParent).map(b => b.textContent.trim()),
       pw: [...row.querySelectorAll('input[type=password]')].filter(i => i.offsetParent).length, aria: [...row.querySelectorAll('.btn')].filter(b => b.offsetParent).map(b => b.getAttribute('aria-label')) }; }"""
@@ -329,7 +329,7 @@ async def deck_settings_tests(b, problems):
     check('klucz deck: A na "Dodaj klucz" otwiera klawiature ekranowa (pole hasla, echo zamaskowane), B zapisuje, fokus wraca na przycisk, sekretu nie ma w DOM',
           ko == [True, 'password', True] and 'sekretny' not in kp and len(kp) >= 18 and k1['state'] == 'Klucz zapisany' and k1['btns'] == ['Zmień', 'Usuń klucz'] and 'sekretny-klucz-xyz' not in html and kf == ['Zmień', False, True]
           and await pg.evaluate("Bridge.getConfig().then(c => c.speaches_api_key)") == '***', (ko, kp, k1, kf))
-    # Zmien bez wpisania nic nie zmienia; Usun klucz wymaga drugiego A, potwierdzenie wygasa przy zmianie fokusu
+    # Zmien (Change) without typing changes nothing; Usun klucz (Delete key) needs a second A, the confirmation expires when focus changes
     await pg.focus('[data-field=speaches_api_key] .btn >> nth=0'); await pg.keyboard.press('Enter'); await pg.wait_for_timeout(150); await pg.keyboard.press('Escape'); await pg.wait_for_timeout(200)
     still = await pg.evaluate("Bridge.getConfig().then(c => c.speaches_api_key)")
     await pg.focus('[data-field=speaches_api_key] .btn >> nth=1'); await pg.keyboard.press('Enter'); await pg.wait_for_timeout(150)
@@ -341,7 +341,7 @@ async def deck_settings_tests(b, problems):
     check('klucz deck: "Zmien" bez wpisu nic nie zmienia; "Usun klucz" = potwierdzenie slowem (drugie A), wygasa po zmianie fokusu, po usunieciu stan "Brak klucza" i fokus na "Dodaj klucz"',
           still == '***' and a1 == ['Potwierdź usunięcie', 'Potwierdź usunięcie: Klucz API serwera', True] and mid == '***' and a2 == 'Usuń klucz' and k2['state'] == 'Brak klucza' and k2['btns'] == ['Dodaj klucz']
           and await pg.evaluate("Bridge.getConfig().then(c => c.speaches_api_key)") is None and fa == 'Dodaj klucz', (still, a1, mid, a2, k2, fa))
-    # klucz LLM w Zaawansowane: "***" przechodzi przy zapisie innego pola (rdzen zachowuje klucz)
+    # LLM key in Advanced: "***" passes when another field is saved (the core keeps the key)
     await set_tab(pg, 4)
     kl = await pg.evaluate(KEYROW, 'llm_api_key')
     await pg.fill('[data-field=llm_model] input', 'openai/gpt-4o'); await pg.dispatch_event('[data-field=llm_model] input', 'change'); await pg.wait_for_timeout(250)
@@ -349,9 +349,9 @@ async def deck_settings_tests(b, problems):
     check('klucz deck: klucz LLM = "Klucz zapisany" + Zmien / Usun klucz; zapis innego pola zachowuje klucz ("***")',
           kl['state'] == 'Klucz zapisany' and kl['btns'] == ['Zmień', 'Usuń klucz'] and kl2['state'] == 'Klucz zapisany' and cfgk == ['***', 'openai/gpt-4o'], (kl, kl2, cfgk))
 
-    # (6) skrot i nagrywanie: skrot (etykieta z rdzenia), tryb, metoda; reszta pod zwijanym blokiem
+    # (6) shortcut and recording: shortcut (label from the core), mode, method; the rest under a collapsible block
     await set_tab(pg, 2)
-    await pg.evaluate("(() => { const a = document.querySelector('.adv-toggle'); if (a.getAttribute('aria-expanded') === 'true') a.click(); })()"); await pg.wait_for_timeout(200)   # blad pola w poprzednim ttescie rozwinal blok
+    await pg.evaluate("(() => { const a = document.querySelector('.adv-toggle'); if (a.getAttribute('aria-expanded') === 'true') a.click(); })()"); await pg.wait_for_timeout(200)   # a field error in the previous test had expanded the block
     r = await pg.evaluate("""() => { const q = (s) => document.querySelector(s), adv = q('.adv-toggle'), vis = (e) => e && e.offsetParent !== null;
       return { label: q('.hotkey-label').textContent, labelVis: vis(q('.hotkey-label')), capture: [...document.querySelectorAll('#main button')].filter(b => b.textContent.includes('Przechwyć')).length,
         mode: vis(q('[data-field=hotkey_mode] .segmented')), method: vis(q('[data-field=hotkey_backend] select')), advText: adv.textContent.trim(), exp: adv.getAttribute('aria-expanded'), ctl: adv.getAttribute('aria-controls') === q('.adv-body').id,
@@ -366,13 +366,13 @@ async def deck_settings_tests(b, problems):
     r = await pg.evaluate("""() => { const adv = document.querySelector('.adv-toggle'), rows = [...document.querySelectorAll('.adv-body .setting-row')]; return [adv.getAttribute('aria-expanded'), adv.textContent.trim().endsWith('▴'), rows.length, rows.every(x => x.offsetParent !== null)]; }""")
     check('ustawienia deck: A na "Zaawansowane nagrywanie" rozwija blok (maks. dlugosc, odstep)', r == ['true', True, 2, True], r)
     await deck_pages(pg, 'ustawienia-skrot-rozwiniete', problems, '.deck-tabpanel:not([hidden])')
-    # (a) osiagalnosc padem z rozwinietym blokiem i rozwinieta podpowiedzia
+    # (a) gamepad reachability with the block expanded and a hint expanded
     await pg.focus('[data-field=hotkey_mode] .help-btn'); await pg.keyboard.press('Enter'); await pg.wait_for_timeout(150)
     await pg.focus('.deck-tab[aria-selected=true]')
     rb = await pg.evaluate(PAD_BFS, 4000)
     check('ustawienia deck: kazda kontrolka (w tym "?", mikrofon, zwijany blok) osiagalna strzalkami', 'error' not in rb and not rb['missing'] and rb['targets'] >= 30, rb)
 
-    # (7) mikrofon: wiersz + okienko z lista, miernikiem i Testuj
+    # (7) microphone: a row + a popup with a list, a meter and Testuj (Test)
     await set_tab(pg, 2)
     r = await pg.evaluate("""() => { const b = document.querySelector('[data-field=audio_device] .mic-btn'); return { text: b.textContent.trim(), aria: b.getAttribute('aria-label'), popup: b.getAttribute('aria-haspopup'), inGroup: !!b.closest('.deck-tabpanel') }; }""")
     check('mikrofon deck: wiersz "Mikrofon" pokazuje biezaca nazwe (domyslny mikrofon) i › , aria-label "Mikrofon: ..."', r['text'] == 'Domyślny mikrofon›' and r['aria'] == 'Mikrofon: Domyślny mikrofon' and r['popup'] == 'dialog', r)
@@ -404,7 +404,7 @@ async def deck_settings_tests(b, problems):
     await pg.click('.mic-actions .btn >> text=Gotowe'); await pg.wait_for_timeout(200)
     check('mikrofon deck: "Domyslny mikrofon" czysci audio_device (null), przycisk Gotowe zamyka', await pg.evaluate("Bridge.getConfig().then(c => c.audio_device)") is None and not await pg.query_selector('.mic-picker'))
     check('ustawienia deck: brak bledow JS (grupy, "?", stan zapisu, klucze, mikrofon)', not pg.errs, pg.errs)
-    # bez caps.audio (Tauri bez komend listy/miernika): zwykle pole tekstowe z klawiatura ekranowa i walidacja
+    # without caps.audio (Tauri without the list/meter commands): an ordinary text field with the on-screen keyboard and validation
     await pg.evaluate("Bridge.caps.audio = false; App.show('settings', false)"); await pg.wait_for_selector('.deck-tab'); await pg.wait_for_timeout(400); await set_tab(pg, 2)
     r = await pg.evaluate("""() => { const row = document.querySelector('[data-field=audio_device]'), i = row.querySelector('input'); return { input: !!i, ph: i && i.placeholder, btn: !!row.querySelector('.mic-btn'), val: i && i.value, ro: i && i.readOnly }; }""")
     check('mikrofon deck bez caps: wiersz Mikrofon = pole tekstowe z placeholderem "Domyslny mikrofon", bez listy i miernika', r == {'input': True, 'ph': 'Domyślny mikrofon', 'btn': False, 'val': '', 'ro': False}, r)
@@ -418,7 +418,7 @@ async def deck_settings_tests(b, problems):
           kb == [True, 'audio_device'] and 'ALSA' in bad[0] and bad[1].startswith('✕ 1 pole') and good[0] == 'hw:CARD=PCH,DEV=0' and good[1].startswith('✓'), (kb, bad, good))
     await ctx.close()
 
-    # desktop bez zmian: karty jak dotad, hasla jako pola, podpowiedzi widoczne, audio_device w karcie skrotu, brak "?" i stanu w naglowku
+    # desktop unchanged: cards as before, passwords as fields, hints visible, audio_device in the shortcut card, no "?" and no state in the header
     ctx, pg = await deck_page(b, 'settings', query='?ui=desktop'); await pg.wait_for_selector('.form-section'); await pg.wait_for_timeout(300)
     r = await pg.evaluate("""() => ({ titles: [...document.querySelectorAll('.form-section .section-title')].map(x => x.textContent), tabs: document.querySelectorAll('.deck-tab, .deck-paged').length, help: document.querySelectorAll('.help-btn').length,
       state: document.querySelectorAll('.save-state').length, hintVisible: document.querySelector('[data-field=speaches_url] small').offsetParent !== null, pw: [...document.querySelectorAll('input[type=password]')].length,
@@ -432,19 +432,19 @@ async def deck_settings_tests(b, problems):
     check('ustawienia desktop: brak bledow JS', not pg.errs, pg.errs); await ctx.close()
 
 
-# ---------- Tryby na Decku (TASK-66.4): zakladki, kafle, edytor w dwoch kolumnach ----------
+# ---------- Modes on the Deck (TASK-66.4): tabs, tiles, a two-column editor ----------
 async def deck_modes_tests(b, problems):
     ctx, pg = await deck_page(b, 'modes'); await pg.wait_for_selector('.mode-tile')
     rc = "(s) => { const r = document.querySelector(s).getBoundingClientRect(); return { l: r.left, t: r.top, r: r.right, b: r.bottom, w: r.width, h: r.height, cy: (r.top + r.bottom) / 2 }; }"
     await deck_fit(pg, 'tryby-kafle', problems)
-    # (1) przelacznik w naglowku obok "Nowy tryb", bez karty z opisem funkcji
+    # (1) toggle in the header next to "Nowy tryb" (New mode), without a feature-description card
     sw, nb, tl = await pg.evaluate(rc, '.modes-head #gate-modes'), await pg.evaluate(rc, '.modes-head .btn-primary'), await pg.evaluate(rc, '.modes-head .deck-tablist')
     r = await pg.evaluate("""() => ({ role: document.getElementById('gate-modes').getAttribute('role'), checked: document.getElementById('gate-modes').getAttribute('aria-checked'), label: !!document.querySelector('.modes-head .switch-inline .label') && document.querySelector('.modes-head .switch-inline .label').textContent,
       cards: document.querySelectorAll('.feature-head').length - document.querySelectorAll('.deck-tabpanel[hidden] .feature-head').length, gates: document.querySelectorAll('.deck-tabpanel:not([hidden]) .feature-gate').length,
       summaryVisible: [...document.querySelectorAll('.feature-summary')].some(e => e.offsetParent !== null && e.offsetHeight > 2), btn: document.querySelector('.modes-head .btn-primary').textContent.trim() })""")
     check('tryby deck: przelacznik "Wlasne tryby" w naglowku obok "Nowy tryb" (jeden wiersz), bez karty z opisem funkcji',
           r['role'] == 'switch' and r['checked'] == 'true' and r['label'] == 'Własne tryby' and r['btn'] == 'Nowy tryb' and abs(sw['cy'] - nb['cy']) < 6 and sw['r'] < nb['l'] and tl['r'] < sw['l'] and r['gates'] == 0 and not r['summaryVisible'], (r, sw, nb))
-    # (2) kafle: 2 w rzedzie, sama informacja
+    # (2) tiles: 2 per row, information only
     r = await pg.evaluate("""() => { const t = [...document.querySelectorAll('.mode-tile')], tops = [...new Set(t.map(x => Math.round(x.getBoundingClientRect().top)))];
       return { n: t.length, rows: tops.length, perRow: tops.map(y => t.filter(x => Math.round(x.getBoundingClientRect().top) === y).length), tag: [...new Set(t.map(x => x.tagName))],
         inner: document.querySelectorAll('.mode-tile button, .mode-tile .switch, .mode-tile input, .mode-tile select, .mode-tile [role=switch]').length, reorder: document.querySelectorAll('.reorder, .order-slot').length,
@@ -454,11 +454,11 @@ async def deck_modes_tests(b, problems):
     check('tryby deck: kafle 2 w rzedzie, kazdy to przycisk bez przyciskow/przelacznikow w srodku (wyjscie, LLM, jezyk, nazwa, ikona, znacznik domyslnego)',
           r['n'] == 6 and r['rows'] == 3 and r['perRow'] == [2, 2, 2] and r['tag'] == ['BUTTON'] and r['inner'] == 0 and r['reorder'] == 0 and r['setDef'] == 0 and r['edit'] == 0
           and r['badge'] == ['edit-wklej:Domyślny'] and r['def'] == 1 and r['hasIcon'] and r['llm'][:2] == ['LLM: włączony', 'LLM: wyłączony'] and r['lang'] and r['out'], r)
-    # A na kaflu = edytor (pad: PadNav.dispatch('activate'))
+    # A on a tile = the editor (gamepad: PadNav.dispatch('activate'))
     await pg.focus('#edit-email'); await pg.evaluate("PadNav.dispatch('activate', 'test')"); await pg.wait_for_selector('.editor-cols'); await pg.wait_for_timeout(250)
     r = await pg.evaluate("[document.activeElement.tagName, document.querySelector('.screen-title').textContent]")
     check('tryby deck: A na kaflu otwiera edytor tego trybu (fokus na nazwie)', r == ['INPUT', 'Edycja trybu: E-mail'], r)
-    # (5)(6) edytor w dwoch kolumnach, mieszczacy sie w 1280x800 bez przewijania
+    # (5)(6) two-column editor that fits in 1280x800 without scrolling
     await deck_fit(pg, 'tryby-edytor', problems)
     r = await pg.evaluate("""() => { const q = (s) => document.querySelector(s), L = q('.editor-left'), R = q('.editor-right'), lr = L.getBoundingClientRect(), rr = R.getBoundingClientRect();
       const inL = (s) => !!L.querySelector(s), inR = (s) => !!R.querySelector(s), pages = q('.deck-paged').dataset.pages, vis = (e) => e && e.offsetParent !== null;
@@ -473,14 +473,14 @@ async def deck_modes_tests(b, problems):
     check('tryby deck: edytor w dwoch kolumnach (lewa: nazwa, wyjscie, cel, jezyk; prawa: ikona, LLM, prompt, domyslny, kolejnosc; id drobnym drukiem), jedna strona',
           r['two'] and r['pages'] == '1' and all(r['left']) and not any(r['leftNo']) and all(r['right']) and r['idSmall'] and not r['idInput'] and r['def'] and r['order'] and r['fit'], r)
     check('tryby deck: ikona = tylko 10 gotowych (siatka, bez pola tekstowego), wybrana oznaczona', r['picks'] == 10 and r['radio'] and r['sel'] == ['✉️'] and not r['iconText'], r)
-    # zmiana ikony + LLM + zapis
+    # icon change + LLM + save
     await pg.click('.icon-pick >> nth=4'); await pg.click('[data-field=enhance] [role=switch]'); await pg.wait_for_timeout(100)
     r = await pg.evaluate("[document.querySelector('[data-field=llm_prompt]').hidden, document.querySelectorAll('.icon-pick[aria-checked=true]').length, document.querySelector('.icon-pick[aria-checked=true]').textContent]")
     await deck_fit(pg, 'tryby-edytor-bez-promptu', problems)
     await pg.click('.deck-paged > .form-actions .btn-primary'); await pg.wait_for_selector('.mode-tile'); await pg.wait_for_timeout(150)
     m = await pg.evaluate("Bridge.listModes().then(f => f.modes.find(x => x.id === 'email'))")
     check('tryby deck: edytor zapisuje ikone i przelacznik LLM (prompt chowa sie przy wylaczonym)', r == [True, 1, '🌍'] and m['icon'] == '🌍' and m['enhance'] is False and 'llm_prompt' not in m, (r, m))
-    # (3) domyslny i kolejnosc: tylko w edytorze, od razu
+    # (3) default and order: only in the editor, immediately
     await pg.click('#edit-esperanto'); await pg.wait_for_selector('.editor-cols'); await pg.wait_for_timeout(200)
     o0 = await pg.evaluate("Bridge.listModes().then(f => f.modes.map(x => x.id).join(','))")
     await pg.click('.order-slot [aria-label^="Przesuń wyżej"]'); await pg.wait_for_timeout(150)
@@ -493,7 +493,7 @@ async def deck_modes_tests(b, problems):
     await pg.keyboard.press('Escape'); await pg.wait_for_selector('.mode-tile')
     r = await pg.evaluate("[...document.querySelectorAll('.mode-tile')].map(x => x.id + (x.classList.contains('is-default') ? '*' : '')).slice(0, 6).join(',')")
     check('tryby deck: lista odzwierciedla nowa kolejnosc i domyslny (kafle bez akcji)', r == 'edit-wklej,edit-schowek,edit-notatki,edit-esperanto*,edit-email,edit-dziennik', r)
-    # klawiatura ekranowa na polu tekstowym edytora (A)
+    # on-screen keyboard on the editor's text field (A)
     await pg.click('#edit-wklej'); await pg.wait_for_selector('.editor-cols'); await pg.wait_for_timeout(200)
     await pg.evaluate("document.querySelector('[data-field=language] input').focus()"); await pg.evaluate("PadNav.dispatch('activate', 'test')"); await pg.wait_for_timeout(150)
     o = await pg.evaluate("[Keyboard.isOpen(), Keyboard.element() === document.querySelector('[data-field=language] input')]")
@@ -501,7 +501,7 @@ async def deck_modes_tests(b, problems):
     c = await pg.evaluate("Keyboard.isOpen()")
     check('tryby deck: A na polu tekstowym edytora otwiera wspolna klawiature ekranowa (B zamyka)', o == [True, True] and c is False, (o, c))
     await pg.keyboard.press('Escape'); await pg.wait_for_selector('.mode-tile')
-    # nowy tryb: id z nazwy drobnym drukiem, bez akcji "domyslny"/kolejnosc
+    # new mode: id from the name in small print, without the "domyslny" (default)/order actions
     await pg.click('.modes-head .btn-primary'); await pg.wait_for_selector('.editor-cols'); await pg.wait_for_timeout(200)
     await pg.fill('[data-field=name] input', 'Mój Dziennik żółć'); await pg.wait_for_timeout(80)
     r = await pg.evaluate("[document.querySelector('.id-print').textContent, !!document.querySelector('#set-default'), !!document.querySelector('.order-slot'), document.querySelectorAll('.icon-pick[aria-checked=true]').length]")
@@ -513,7 +513,7 @@ async def deck_modes_tests(b, problems):
     check('tryby deck: blad pola (cel zapisu) widoczny w kolumnie, edytor miesci sie', r == [True, True], r)
     await deck_fit(pg, 'tryby-edytor-blad', problems)
     await pg.keyboard.press('Escape'); await pg.wait_for_selector('.mode-tile')
-    # (4) zakladki Tryby | Cele zapisu; <-/-> na pasku
+    # (4) tabs Tryby | Cele zapisu (Modes | Save targets); <-/-> on the bar
     r = await pg.evaluate("""() => ({ tabs: [...document.querySelectorAll('.modes-head .deck-tab')].map(x => x.textContent), sel: [...document.querySelectorAll('.modes-head .deck-tab')].map(x => x.getAttribute('aria-selected')),
       orient: document.querySelector('.deck-tablist').getAttribute('aria-orientation'), hidden: [...document.querySelectorAll('.deck-tabpanel')].map(x => x.hidden) })""")
     check('tryby deck: pasek zakladek Tryby | Cele zapisu | Slownik (poziomy, w naglowku)', r == {'tabs': ['Tryby', 'Cele zapisu', 'Słownik'], 'sel': ['true', 'false', 'false'], 'orient': 'horizontal', 'hidden': [False, True, True]}, r)
@@ -526,15 +526,15 @@ async def deck_modes_tests(b, problems):
     r2 = await pg.evaluate("[document.activeElement.textContent, [...document.querySelectorAll('.deck-tab')].map(x => x.getAttribute('aria-selected')), [...document.querySelectorAll('.deck-tabpanel')].map(x => x.hidden)]")
     check('tryby deck: strzalka w prawo na pasku zakladek wlacza Cele zapisu, w lewo wraca (fokus zostaje na pasku)',
           r['foc'] == 'Cele zapisu' and r['sel'] == ['false', 'true', 'false'] and r['hidden'] == [True, False, True] and r['cele'] == 1 and r2 == ['Tryby', ['true', 'false', 'false'], [False, True, True]], (r, r2))
-    # pasek zakladek = pierwszy wiersz fokusu: po wejsciu na ekran fokus na wybranej zakladce; L2/R2 i L1/R1 zostaja przy swoich funkcjach
+    # the tab bar = the first focus row: after entering the screen focus is on the selected tab; L2/R2 and L1/R1 keep their functions
     await pg.evaluate("App.show('start', false)"); await pg.wait_for_timeout(300); await pg.evaluate("App.show('modes', false)"); await pg.wait_for_selector('.mode-tile'); await pg.wait_for_timeout(500)
     r = await pg.evaluate("[document.activeElement.className, document.activeElement.getAttribute('aria-selected'), !document.querySelector('.pad-legend')]")
     check('tryby deck: po wejsciu na ekran fokus na pasku zakladek (pierwszy wiersz), bez legendy na dole okna', 'deck-tab' in r[0] and r[1] == 'true' and r[2], r)
-    # trzecia zakladka = dopisanie sekcji
+    # the third tab = appending a section
     r = await pg.evaluate("""() => { const mk = (n) => UI.h('div', { class: 'screen-body' }, UI.h('p', { text: n })); const t = Deck.tabs([mk('a'), mk('b'), mk('c')], { horizontal: true, titles: ['A', 'B', 'C'], key: 'probe' });
       document.body.appendChild(t.el); const o = { n: t.tabs.length, titles: t.tabs.map(x => x.textContent), h: t.list.classList.contains('is-h') }; t.select(2); o.sel = t.selected; t.el.remove(); return o; }""")
     check('deck: Deck.tabs poziome przyjmuje dowolna liczbe zakladek (trzecia = dopisanie sekcji)', r == {'n': 3, 'titles': ['A', 'B', 'C'], 'h': True, 'sel': 2}, r)
-    # wylaczone Tryby: tylko tytul i przelacznik, dane zostaja
+    # Modes disabled: only the title and the toggle, data stays
     await pg.click('#gate-modes'); await pg.wait_for_timeout(200)
     r = await pg.evaluate("""() => ({ tabs: document.querySelectorAll('.deck-tab').length, tiles: document.querySelectorAll('.mode-tile').length, nb: !!document.querySelector('.modes-head .btn-primary'), foc: document.activeElement.id, checked: document.getElementById('gate-modes').getAttribute('aria-checked'),
       title: document.querySelector('#modes-h').offsetHeight > 10, note: document.querySelector('.empty').textContent, flag: localStorage.getItem('diktilo.feature.modes') })""")
@@ -544,7 +544,7 @@ async def deck_modes_tests(b, problems):
           r == {'tabs': 0, 'tiles': 0, 'nb': False, 'foc': 'gate-modes', 'checked': 'false', 'title': True, 'note': 'Wyłączone — ustawienia zachowane', 'flag': '0'} and n == '6,3', (r, n))
     await pg.click('#gate-modes'); await pg.wait_for_selector('.mode-tile'); await pg.wait_for_timeout(150)
     check('tryby deck: ponowne wlaczenie przywraca zakladki i kafle', await pg.evaluate("document.querySelectorAll('.mode-tile').length") == 6 and await pg.evaluate("document.activeElement.id") == 'gate-modes')
-    # cele zapisu: wylacznik zostaje (TASK-63.3), edytor celu wraca na zakladke Cele zapisu
+    # save targets: the switch stays (TASK-63.3), the target editor returns to the Cele zapisu (Save targets) tab
     await pg.click('.deck-tab >> nth=1'); await pg.wait_for_timeout(200)
     await pg.click('#gate-targets'); await pg.wait_for_timeout(120)
     off = await pg.evaluate("[document.getElementById('gate-targets').getAttribute('aria-checked'), localStorage.getItem('diktilo.feature.saveTargets'), [...document.querySelectorAll('.deck-tabpanel:not([hidden]) ul.list > li')].filter(x => x.offsetParent !== null).length]")
@@ -554,7 +554,7 @@ async def deck_modes_tests(b, problems):
     r = await pg.evaluate("[document.querySelector('.deck-tab[aria-selected=true]').textContent, document.activeElement.id]")
     check('tryby deck: cele zapisu - wylacznik dziala, edytor celu wraca na zakladke Cele zapisu z fokusem na wierszu', off == ['false', '0', 0] and r == ['Cele zapisu', 'edit-t-webhook'], (off, r))
     await pg.click('.deck-tab >> nth=0')
-    # wiele trybow: strony kafli, fokus na kaflu z dalszej strony przelacza strone
+    # many modes: tile pages, focus on a tile from a later page switches the page
     await pg.evaluate("""async () => { for (let i = 0; i < 10; i++) await Bridge.addMode({ id: 'x' + i, name: 'Tryb próbny ' + i, icon: '📋', output: 'paste', enhance: i % 2 === 0, language: i % 3 ? 'pl' : null }); App.show('modes', false); }""")
     await pg.wait_for_selector('#edit-x9'); await pg.wait_for_timeout(300)
     n = await deck_pages(pg, 'tryby-wiele', problems, '.deck-tabpanel:not([hidden])')
@@ -562,7 +562,7 @@ async def deck_modes_tests(b, problems):
     r = await pg.evaluate("[document.querySelector('.deck-tabpanel:not([hidden]) .deck-paged').dataset.page, document.querySelector('.deck-tabpanel:not([hidden]) .deck-paged').dataset.pages]")
     check('tryby deck: wiele trybow = strony kafli (>= 2), fokus na ostatnim kaflu przelacza na ostatnia strone', n >= 2 and r[0] == r[1] == str(n), (n, r))
     check('tryby deck: brak bledow JS', not pg.errs, pg.errs); await ctx.close()
-    # desktop bez zmian: karty z przyciskami, bramka z opisem, bez zakladek i kafli
+    # desktop unchanged: cards with buttons, a gate with a description, no tabs and tiles
     ctx, pg = await deck_page(b, 'modes', query=''); await pg.wait_for_selector('article.mode-card')
     r = await pg.evaluate("""() => ({ cards: document.querySelectorAll('article.mode-card').length, tiles: document.querySelectorAll('.mode-tile, .deck-tab, .editor-cols').length, gate: document.querySelector('#gate-modes').closest('.feature-gate') !== null,
       summary: document.querySelector('.feature-summary').textContent.includes('skrót klawiszowy'), btns: [...document.querySelectorAll('article.mode-card')[1].querySelectorAll('button')].map(x => x.textContent.trim() || x.getAttribute('aria-label')),
@@ -574,7 +574,7 @@ async def deck_modes_tests(b, problems):
           and e == [True, 10, True, False, False], (r, e))
     check('tryby: desktop - brak bledow JS', not pg.errs, pg.errs); await ctx.close()
 
-# ---------- Start na Decku (TASK-66.1): dwie kolumny, karta w jednym wierszu, lista ostatnich na cala wysokosc ----------
+# ---------- Start on the Deck (TASK-66.1): two columns, a card in one row, the recent list at full height ----------
 START_GEOM = """() => { const q = (s) => document.querySelector(s), r = (el) => el.getBoundingClientRect(), vis = (el) => !!el && el.offsetParent !== null && el.offsetHeight > 0;
   const main = q('.start-main'), recent = q('.start-recent'), list = q('.start-recent .list'), card = q('.recorder'), btn = q('#rec-btn'), st = q('.rec-state'), area = r(q('#main'));
   const titles = [...document.querySelectorAll('.start-recent .row-title')], first = titles[0], lh = parseFloat(getComputedStyle(first).lineHeight);
@@ -596,7 +596,7 @@ async def start_deck_tests(b):
     problems = []
     ctx, pg = await deck_page(b, 'start'); await pg.wait_for_selector('.start-recent .row')
     g = await pg.evaluate(START_GEOM)
-    check('start deck: dwie kolumny, lista ostatnich po prawej na cala wysokosc (nad podpisem sciagawki)', g['cols'] and g['listH'] >= 0.85 * g['areaH'] and g['recentTop'] <= 30 and g['recentBottom'] <= 36 and g['aboveHint'], g)   # 32 px na podpis „≡ przytrzymane: skróty” (css/sciagawka.css)
+    check('start deck: dwie kolumny, lista ostatnich po prawej na cala wysokosc (nad podpisem sciagawki)', g['cols'] and g['listH'] >= 0.85 * g['areaH'] and g['recentTop'] <= 30 and g['recentBottom'] <= 36 and g['aboveHint'], g)   # 32 px for the caption „≡ przytrzymane: skróty” ("≡ held: shortcuts") (css/sciagawka.css)
     check('start deck: naglowek = samo zdanie (bez wstepu i perforacji)', g['hero'] == ['H2'] and g['heroText'].startswith('Dziś podyktowano') and not g['heroP'] and not g['perf'], g)
     check('start deck: brak statystyk', g['stats'] == 0, g)
     check('start deck: 4 wiersze po 2 linie, bez chipa trybu', g['rows'] == 4 and g['chips'] == 0 and g['maxTitle'] <= 2 * g['lh'] + 1
@@ -610,7 +610,7 @@ async def start_deck_tests(b):
     await deck_fit(pg, 'start-deck-nagrywanie', problems)
     await pg.click('#rec-btn'); ok = await until(pg, "document.querySelector('.rec-live').hidden === true", 3000)
     check('start deck: po zakonczeniu nagrania tekst na zywo znika (wynik trafia na liste)', ok)
-    # blad = osobna karta, nie w karcie nagrywania, bez toastu; nowe nagranie zdejmuje blad
+    # error = a separate card, not inside the recording card, no toast; a new recording clears the error
     await pg.evaluate("window.MockBackend.simulate('error')")
     ok = await until(pg, "!!document.querySelector('.start-error') && !document.querySelector('.start-error').hidden", 5000)
     e = await pg.evaluate("""() => { const q = (s) => document.querySelector(s), c = q('.start-error'); return { text: c.textContent, inRec: !!c.closest('.recorder'), live: q('.live-text').textContent, toasts: document.querySelectorAll('#toasts .toast').length,
@@ -625,13 +625,13 @@ async def start_deck_tests(b):
     check('start deck: blad zostaje po powrocie do idle, znika przy nowym nagraniu', still and gone, (still, gone))
     await pg.click('#rec-btn')
     check('start deck: brak bledow JS', not pg.errs, pg.errs); await ctx.close()
-    # stan uslugi: tylko w pasku bocznym i banerze, w karcie Start bez duplikatu (nie dziala -> baner, bez .svc-hint w karcie)
+    # service state: only in the sidebar and the banner, no duplicate in the Start card (not running -> banner, no .svc-hint in the card)
     ctx, pg = await deck_page(b, 'start', query='?ui=deck&service=stopped')
     r = await pg.evaluate("""() => { const vis = (el) => !!el && el.offsetParent !== null && el.offsetHeight > 0, q = (s) => document.querySelector(s);
       return { banner: vis(q('#svc-banner')), hint: vis(q('.svc-hint')), slot: q('#status-slot').textContent.trim(), cardText: q('.recorder').textContent }; }""")
     check('start deck: usluga stoi -> baner i slowo w pasku, bez duplikatu w karcie (.svc-hint)', r['banner'] and not r['hint'] and r['slot'] == 'Wyłączona' and 'Uruchom' not in r['cardText'], r)
     await deck_fit(pg, 'start-deck-usluga', problems); await ctx.close()
-    # desktop bez zmian: wstep, perforacja, 3 statystyki, 5 wierszy z chipem, tekst na zywo widoczny od razu
+    # desktop unchanged: intro, perforation, 3 statistics, 5 rows with a chip, live text visible immediately
     ctx, pg = await deck_page(b, 'start', query='?ui=desktop'); await pg.wait_for_selector('.start-recent .row')
     r = await pg.evaluate("""() => { const q = (s) => document.querySelector(s), vis = (el) => !!el && el.offsetParent !== null && el.offsetHeight > 0;
       return { heroP: !!q('.hero p'), perf: !!q('.hero hr'), stats: document.querySelectorAll('.start-stats .stat-value').length, rows: document.querySelectorAll('.start-recent .row').length,
@@ -641,7 +641,7 @@ async def start_deck_tests(b):
     await ctx.close()
     check('start deck: Start miesci sie w 1280x800 bez przewijania (idle, nagrywanie, blad, usluga)', not problems, problems)
 
-# ---------- usluga diktilo.service (TASK-65.1/65.4): okno jako interfejs uslugi ----------
+# ---------- the diktilo.service service (TASK-65.1/65.4): the window as the service interface ----------
 SVC_SHOTS = os.environ.get('DIKTILO_SVC_SHOTS')
 SVC_STATE = """() => { const q = (s) => document.querySelector(s), vis = (el) => !!el && el.offsetParent !== null;
   return { slot: ((q('#status-slot').textContent || '') + ' ' + (q('#status-slot').title || '') + ' ' + ((q('#svc-banner') || {}).textContent || '')).trim(), svc: q('#status-slot').dataset.service || '', label: q('.rec-state').textContent,
@@ -651,13 +651,13 @@ async def svc_shot(pg, name):
 
 async def service_tests(b):
     problems = []
-    # bez flagi: okno z wlasnym demonem, pasek uslugi pusty, desktop jak dotad
+    # without the flag: a window with its own daemon, the service bar empty, desktop as before
     ctx, pg = await deck_page(b, 'start', query='')
     r = await pg.evaluate(SVC_STATE)
     check('usluga: wlasny demon = pusty pasek, Nagrywaj jak dotad', r['slot'] == '' and r['rec'] and r['label'] == 'Gotowy', r); await ctx.close()
     for ui in ['desktop', 'deck']:
         q = '?ui=' + ui + '&service='
-        # nie dziala: komunikat + Uruchom usluge, bez "Gotowy", Nagrywaj ukryty z wyjasnieniem
+        # not running: a message + Uruchom usluge (Start the service), without "Gotowy" (Ready), Nagrywaj (Record) hidden with an explanation
         ctx, pg = await deck_page(b, 'start', query=q + 'stopped'); r = await pg.evaluate(SVC_STATE)
         check(f'usluga {ui}: nie dziala -> komunikat, przycisk, bez Gotowy', r['svc'] == 'stopped' and 'Usługa nie działa' in r['slot'] and r['start'] and not r['rec']
               and r['label'] == 'Usługa nie działa' and ('nie działa' in r['hint'] or ui == 'deck'), r)
@@ -668,14 +668,14 @@ async def service_tests(b):
         check(f'usluga {ui}: Uruchom usluge -> uruchamiam -> dziala, Nagrywaj wraca', r1['svc'] == 'starting' and 'Uruchamiam' in r1['slot'] and ok and r2['rec'] and not r2['start']
               and r2['label'] == 'Usługa działa — czeka', (r1, r2))
         await svc_shot(pg, ui + '-2-dziala'); check(f'usluga {ui}: brak bledow JS (nie dziala/start)', not pg.errs, pg.errs); await ctx.close()
-        # nagrywa (stan z uslugi)
+        # recording (state from the service)
         ctx, pg = await deck_page(b, 'start', query=q + 'recording')
         ok = await until(pg, "document.querySelector('#status-slot').dataset.service === 'recording'", 3000); r = await pg.evaluate(SVC_STATE)
         check(f'usluga {ui}: nagrywa', ok and 'Usługa nagrywa' in r['slot'] and r['label'].startswith('Nagrywanie'), r)
         await svc_shot(pg, ui + '-3-nagrywa')
         if ui == 'deck': await deck_fit(pg, 'usluga-nagrywa', problems)
         await ctx.close()
-        # zapis w trakcie nagrania: czeka na koniec nagrania, potem zastosowano
+        # a write during recording: waits for the recording to end, then applied
         ctx, pg = await deck_page(b, 'start', query=q + 'waiting')
         ok = await until(pg, "(document.querySelector('.svc-apply') || {}).textContent === 'Zastosuję po zakończeniu nagrania'", 3000)
         await svc_shot(pg, ui + '-4-czeka-na-koniec-nagrania')
@@ -686,13 +686,13 @@ async def service_tests(b):
         done = await until(pg, "(document.querySelector('.svc-apply') || {}).textContent === 'Zmiany zastosowane'", 8000)
         check(f'usluga {ui}: zapis w trakcie nagrania czeka, po nagraniu zastosowano', ok and still == 'waiting' and done, (ok, still, done))
         await svc_shot(pg, ui + '-5-zastosowano'); await ctx.close()
-        # zapis przy bezczynnej usludze (Ustawienia) -> stosuje od razu
+        # a write with an idle service (Settings) -> applied immediately
         ctx, pg = await deck_page(b, 'start', query=q + 'running')
         await pg.evaluate("Bridge.setConfig({ language: 'eo' })")
         a1 = await until(pg, "['waiting', 'applying'].includes((document.querySelector('.svc-apply') || {dataset: {}}).dataset.apply)", 2000)
         a2 = await until(pg, "(document.querySelector('.svc-apply') || {dataset: {}}).dataset.apply === 'applied'", 5000)
         check(f'usluga {ui}: zapis przy bezczynnej usludze -> zastosowano', a1 and a2, (a1, a2)); await ctx.close()
-        # bez mostu (app_bridge_dir): Nagrywaj ukryty z wyjasnieniem
+        # without the bridge (app_bridge_dir): Nagrywaj (Record) hidden with an explanation
         ctx, pg = await deck_page(b, 'start', query=q + 'nobridge'); r = await pg.evaluate(SVC_STATE)
         check(f'usluga {ui}: bez mostu Nagrywaj ukryty z wyjasnieniem', r['svc'] == 'running' and not r['rec'] and 'app_bridge_dir' in r['hint'], r)
         await svc_shot(pg, ui + '-6-bez-mostu')
@@ -701,13 +701,13 @@ async def service_tests(b):
     check('usluga deck: kazdy stan miesci sie w 1280x800 bez przewijania', not problems, problems)
 
 SHORTCUT_TEXT = "() => document.querySelector('.shortcut-hint').textContent"
-# Deck: skrotu uslugi nie ma pod karta nagrywania (wybor usera, seria „diktilo-sciagawka-ux”) - jest w sciagawce, zakladka „Wszedzie”
+# Deck: the service shortcut is not under the recording card (the user's choice, the „diktilo-sciagawka-ux” series) - it is in the cheat sheet, the „Wszedzie” (Everywhere) tab
 SCIAG_HOTKEY = """async () => { Sciagawka.close(); Sciagawka.open(); await new Promise((r) => setTimeout(r, 200));
   document.getElementById('sciag-tab-all').click();
   const r = [...document.querySelectorAll('.sciag-r')].find((x) => x.querySelector('.sciag-o').textContent.startsWith('Dyktowanie w innych'));
   const out = r ? r.querySelector('.sciag-k').textContent : null; Sciagawka.close(); return out; }"""
 async def shortcut_tests(b):
-    """TASK-65.3: podpowiedz skrotu z get_config.hotkey_label (rdzen liczy ja z backendu), nie z pola hotkey."""
+    """TASK-65.3: shortcut hint from get_config.hotkey_label (the core computes it from the backend), not from the hotkey field."""
     ctx, pg = await deck_page(b, 'start', query='?ui=deck')
     base = await pg.evaluate(SCIAG_HOTKEY)
     await pg.evaluate("Bridge.setConfig({ hotkey: 'F9', hotkey_backend: 'pad' })"); pad = await pg.evaluate(SCIAG_HOTKEY)
@@ -721,7 +721,7 @@ async def shortcut_tests(b):
         problems = []
         base = await pg.evaluate(SHORTCUT_TEXT)
         check(f'skrot {ui}: auto/evdev/portal -> klawisz z configu', base == 'Skrót: Ctrl + Alt + Space (przytrzymaj i mów)', base)
-        # pad: etykieta z rdzenia (mock zwraca ja jak get_config), bez F9 i bez zgadywania w JS
+        # gamepad: label from the core (the mock returns it like get_config), without F9 and without guessing in JS
         await pg.evaluate("Bridge.setConfig({ hotkey: 'F9', hotkey_backend: 'pad' }).then(() => App.show('start', false))"); await pg.wait_for_timeout(300)
         pad = await pg.evaluate(SHORTCUT_TEXT)
         check(f'skrot {ui}: backend pad -> przycisk pada, nie F9', 'View + Menu na padzie' in pad and 'F9' not in pad and pad.startswith('Skrót: ') and pad.endswith('(przytrzymaj i mów)'), pad)
@@ -729,20 +729,20 @@ async def shortcut_tests(b):
         await pg.evaluate("Bridge.setConfig({ hotkey_mode: 'toggle' }).then(() => App.show('start', false))"); await pg.wait_for_timeout(300)
         tg = await pg.evaluate(SHORTCUT_TEXT)
         check(f'skrot {ui}: tryb toggle zmienia dopisek, etykieta ta sama', 'View + Menu na padzie' in tg and tg.endswith('(naciśnij, aby zacząć i zakończyć)'), tg)
-        # brak skrotu: sama podpowiedz z rdzenia
+        # no shortcut: only the hint from the core
         await pg.evaluate("Bridge.getConfig = () => Promise.resolve({ hotkey: '', hotkey_mode: 'push_to_talk', hotkey_backend: 'auto', hotkey_kind: 'none', hotkey_label: 'brak skrótu — ustaw w Ustawieniach' }); App.show('start', false)"); await pg.wait_for_timeout(300)
         none = await pg.evaluate(SHORTCUT_TEXT)
         check(f'skrot {ui}: brak skrotu -> podpowiedz o Ustawieniach', none == 'brak skrótu — ustaw w Ustawieniach', none)
         if ui == 'deck': await deck_fit(pg, 'start-skrot-brak', problems)
         check(f'skrot {ui}: miesci sie w 1280x800 bez przewijania i bez bledow JS', not problems and not pg.errs, (problems, pg.errs)); await ctx.close()
-    # ustawienia przyjmuja backend pad (walidacja + lista wyboru)
+    # settings accept the pad backend (validation + the choice list)
     ctx, pg = await deck_page(b, 'settings', query='?ui=desktop')
     ok = await pg.evaluate("Bridge.setConfig({ hotkey_backend: 'pad' }).then(r => r)")
     opts = await pg.evaluate("[...document.querySelectorAll('select')].map(s => [...s.options].map(o => o.value)).filter(v => v.includes('evdev'))[0]")
     check('ustawienia: hotkey_backend=pad dozwolony i na liscie', ok.get('ok') is True and opts == ['auto', 'portal', 'evdev', 'pad'], (ok, opts)); await ctx.close()
 
 async def history_refresh_tests(b):
-    """TASK-65.2 AC3: wynik z uslugi (zdarzenie result) odswieza Historie i Start bez restartu okna."""
+    """TASK-65.2 AC3: a result from the service (the result event) refreshes History and Start without restarting the window."""
     ctx, pg = await deck_page(b, 'history', query='?ui=desktop'); await pg.wait_for_selector('.hrow')
     n0 = await pg.evaluate("Bridge.historyCount('')"); first0 = await pg.evaluate("document.querySelector('.screen.hist')._api.recs[0].id")
     await pg.evaluate("MockBackend.simulate('cycle')")
@@ -750,27 +750,27 @@ async def history_refresh_tests(b):
     n1 = await pg.evaluate("Bridge.historyCount('')")
     top = await pg.evaluate("document.querySelector('.screen.hist .hrow-text').textContent === document.querySelector('.screen.hist')._api.recs[0].final_text")
     check('historia: nowy wpis z uslugi pojawia sie bez restartu okna', ok and n1 == n0 + 1 and top, (ok, n0, n1, top))
-    # uzytkownik przewinal liste: nie wyrywamy go z miejsca
+    # the user scrolled the list: we do not yank them from their place
     await pg.evaluate("document.querySelector('.hist-scroll').scrollTop = 600"); await pg.wait_for_timeout(100)
     await pg.evaluate("MockBackend.simulate('cycle')"); await pg.wait_for_timeout(3200)
     st = await pg.evaluate("document.querySelector('.hist-scroll').scrollTop")
     check('historia: przewinieta lista nie jest resetowana przez nowy wpis', st >= 500, st)
     check('historia: brak bledow JS', not pg.errs, pg.errs); await ctx.close()
-    # Start: lista "Ostatnie transkrypcje" i licznik odswiezaja sie po result
+    # Start: the "Ostatnie transkrypcje" (Recent transcriptions) list and the counter refresh after result
     ctx, pg = await deck_page(b, 'start', query='?ui=desktop')
     c0 = await pg.evaluate("document.querySelectorAll('.start-stats .stat-value')[0].textContent")
     await pg.evaluate("MockBackend.simulate('cycle')")
     ok = await until(pg, "document.querySelectorAll('.start-stats .stat-value')[0].textContent !== " + json.dumps(c0), 9000)
     check('start: licznik wpisow rosnie po wyniku z uslugi', ok, (c0, await pg.evaluate("document.querySelectorAll('.start-stats .stat-value')[0].textContent"))); await ctx.close()
 
-# ---------- tryb Deck: obsluga padem (TASK-65.6, js/padnav.js) ----------
-# BFS po akcjach kierunkowych (syntetyczne keydown jak z klawiatury): kazda kontrolka ekranu osiagalna strzalkami z elementu startowego
+# ---------- Deck mode: gamepad handling (TASK-65.6, js/padnav.js) ----------
+# BFS over directional actions (synthetic keydown as from a keyboard): every control of the screen reachable with the arrows from the starting element
 PAD_BFS = """async (limit) => {
   const raf = () => new Promise(r => requestAnimationFrame(() => r()));
   const SEL = 'button, a[href], input:not([type=hidden]), select, textarea, [role=option], [role=tab], [tabindex="0"]';
-  const live = (el) => !el.disabled && !el.closest('[hidden]') && el.getClientRects().length > 0 && !el.classList.contains('skip-link') && !el.classList.contains('sciag-hint');   // podpis sciagawki: tylko ≡/dotyk
+  const live = (el) => !el.disabled && !el.closest('[hidden]') && el.getClientRects().length > 0 && !el.classList.contains('skip-link') && !el.classList.contains('sciag-hint');   // the cheat sheet caption: only ≡/touch
   const sig = (el) => el.tagName + '.' + (el.getAttribute('class') || '').replace(/ ?(pad-editing)/g, '') + '|' + (el.getAttribute('aria-label') || el.textContent || el.getAttribute('placeholder') || '').trim().slice(0, 40);
-  // przyciski pagera sa wspolne dla wszystkich stron bloku: klucz niesie numer strony (@pN), a restore() przechodzi na te strone
+  // the pager buttons are shared by all pages of a block: the key carries the page number (@pN), and restore() goes to that page
   const pgk = (el) => { const hst = el.closest('.deck-paged'); return hst && el.closest('.deck-pager') ? '@p' + hst.dataset.page : ''; };
   const key = (el) => { if (el.id) return '#' + el.id; const box = el.parentElement.closest('[id], [data-field], li, .mode-card') || document.body;
     const same = [...box.querySelectorAll(SEL)].filter(x => sig(x) === sig(el)); return (box.id ? '#' + box.id : sig(box)) + ' > ' + sig(el) + '#' + same.indexOf(el) + pgk(el); };
@@ -786,7 +786,7 @@ PAD_BFS = """async (limit) => {
   const restore = async (k) => { await toPage(k); let el = find(k); if (!el) return null;
     const panel = el.closest('.deck-tabpanel'); if (panel && panel.hidden) { document.getElementById(panel.getAttribute('aria-labelledby')).click(); await raf(); await raf(); el = find(k); if (!el) return null; }
     el.focus(); if (document.activeElement !== el) return null; return el; };
-  // lista Historii jest stronicowana (tysiace wierszy na kolejnych stronach): BFS obejmuje wiersze 1. strony, dalsze strony pilnuje osobny test (ArrowDown przez granice strony)
+  // the History list is paginated (thousands of rows on consecutive pages): the BFS covers the rows of the 1st page, the further pages are guarded by a separate test (ArrowDown across the page boundary)
   const P1 = new Set([...document.querySelectorAll('.hrow')].map(x => '#' + x.id));
   const a0 = document.activeElement; if (!a0 || a0 === document.body) return { error: 'brak fokusu startowego' };
   const start = key(a0); R.add(start); Q.push(start); note(); let steps = 0;
@@ -822,7 +822,7 @@ async def pad_tests(b):
     async def shot(pg, name):
         if shots: await pg.screenshot(path=os.path.join(shots, name + '.png'))
     problems = []
-    # (a) osiagalnosc strzalkami: kazdy ekran (+ edytor trybu), Ustawienia przez wszystkie zakladki
+    # (a) reachability with arrows: every screen (+ the mode editor), Settings through all tabs
     for hash_, wait, label in [('start', '#rec-btn', 'Start'), ('history', '.hrow', 'Historia'), ('modes', '.mode-card', 'Tryby'), ('settings', '.deck-tab', 'Ustawienia')]:
         ctx, pg = await deck_page(b, hash_); await pg.wait_for_selector(wait); await pg.wait_for_timeout(300)
         first = await act(pg)
@@ -835,7 +835,7 @@ async def pad_tests(b):
             check('pad: edytor trybu - kazde pole osiagalne strzalkami', 'error' not in r and not r['missing'] and r['targets'] >= 8, r)
         check(f'pad: brak bledow JS ({label})', not pg.errs, pg.errs); await ctx.close()
 
-    # (b) Enter aktywuje, Esc wraca; (f) widoczny fokus na kazdym typie elementu
+    # (b) Enter activates, Esc goes back; (f) visible focus on every element type
     ctx, pg = await deck_page(b, 'start'); await pg.wait_for_selector('#rec-btn'); await pg.wait_for_timeout(300)
     r = await pg.evaluate("[document.activeElement.id, !!document.querySelector('.pad-legend'), (document.querySelector('.sciag-hint') || {}).textContent]")
     check('pad: Start - fokus startowy na Nagrywaj, bez legendy, w rogu tylko wejscie do sciagawki', r[0] == 'rec-btn' and not r[1] and r[2] == '≡ przytrzymane: skróty', r)
@@ -846,7 +846,7 @@ async def pad_tests(b):
     await shot(pg, 'start-sidebar')
     for _ in range(4):
         if await pg.evaluate("document.activeElement.dataset.view") == 'history': break
-        await pg.keyboard.press('ArrowDown')   # Historia jest pod Startem; pasek boczny w pionie nie wychodzi do tresci
+        await pg.keyboard.press('ArrowDown')   # History is below Start; the vertical sidebar does not go out into the content
     await pg.keyboard.press('Enter'); await pg.wait_for_selector('.hrow'); await pg.wait_for_timeout(300)
     r = await pg.evaluate("[location.hash, document.activeElement.classList.contains('hrow'), document.activeElement.closest('#main') !== null]")
     check('pad: A na pozycji paska = ekran + fokus w tresci (Historia: wiersz)', r == ['#history', True, True], r)
@@ -867,7 +867,7 @@ async def pad_tests(b):
     await pg.keyboard.press('Escape'); r = await act(pg)
     check('pad: Esc na ekranie = fokus do paska bocznego; drugi Esc nic', r.startswith('tab-history'), r)
     await pg.keyboard.press('Escape'); r2 = await act(pg); check('pad: Esc w pasku bocznym nic nie robi', r2 == r and await pg.evaluate("location.hash") == '#history', r2)
-    # (c) L1/R1 = ] / [ oraz E / Q
+    # (c) L1/R1 = ] / [ and E / Q
     seq = []
     for k in [']', ']', 'e', 'E', '[', 'q']:
         await pg.keyboard.press(k); await pg.wait_for_timeout(200); seq.append(await pg.evaluate("location.hash"))
@@ -876,7 +876,7 @@ async def pad_tests(b):
     check('pad: po zmianie ekranu fokus na pierwszym elemencie tresci', r[0], r)
     check('pad: brak bledow JS (nawigacja)', not pg.errs, pg.errs); await ctx.close()
 
-    # Tryby: Enter wlacza przelacznik raz, edytor: Enter otwiera, Esc wraca; (d) PageDown/PageUp
+    # Modes: Enter turns the switch on once, editor: Enter opens, Esc goes back; (d) PageDown/PageUp
     ctx, pg = await deck_page(b, 'modes'); await pg.wait_for_selector('.mode-card'); await pg.wait_for_timeout(300)
     await pg.evaluate("document.getElementById('gate-modes').focus()")
     c0 = await pg.evaluate("document.activeElement.getAttribute('aria-checked')"); await pg.keyboard.press('Enter'); await pg.wait_for_timeout(150)
@@ -900,7 +900,7 @@ async def pad_tests(b):
     await pg.keyboard.press('Enter'); await pg.keyboard.type('Q'); await pg.keyboard.press('Escape')
     r = await pg.evaluate("[!!document.querySelector('.header-left'), document.activeElement.value]")
     check('pad: Esc w edytowanym polu edytora konczy edycje, edytor zostaje', r[0] and r[1].endswith('Q'), r)
-    # lista wyboru zamiast natywnego selecta
+    # a choice list instead of the native select
     await pg.evaluate("[...document.querySelectorAll('.deck-paged select')][0].focus()"); styles['lista wyboru'] = await pg.evaluate(FOCUS_STYLE)
     v0 = await pg.evaluate("document.activeElement.value"); await pg.keyboard.press('ArrowDown')
     r = await pg.evaluate("[document.querySelector('select').value, document.activeElement.tagName]")
@@ -918,7 +918,7 @@ async def pad_tests(b):
     check('pad: Esc w edytorze trybu (na przycisku Wstecz) wraca do listy', r == [False, True], r)
     check('pad: brak bledow JS (Tryby)', not pg.errs, pg.errs); await ctx.close()
 
-    # Ustawienia: zakladki (wybor za fokusem), fokus widoczny na zakladce, segmencie, przycisku pagera
+    # Settings: tabs (selection follows focus), focus visible on a tab, a segment, a pager button
     ctx, pg = await deck_page(b, 'settings'); await pg.wait_for_selector('.deck-tab'); await pg.wait_for_timeout(300)
     r = await pg.evaluate("[document.activeElement.classList.contains('deck-tab'), document.activeElement.getAttribute('aria-selected')]")
     check('pad: Ustawienia - fokus startowy na wybranej zakladce', r == [True, 'true'], r)
@@ -942,7 +942,7 @@ async def pad_tests(b):
     bad = {k: v for k, v in styles.items() if not v['outline']}
     check('pad: widoczny fokus (obrys >= 4 px) na kazdym typie elementu (%d typow)' % len(styles), not bad and len(styles) >= 12, bad or list(styles))
 
-    # (e) Gamepad API: d-pad/drazek/A/B/L1/R1/L2/R2 = te same efekty; View/Menu/Steam/L3/R3 nic
+    # (e) Gamepad API: d-pad/stick/A/B/L1/R1/L2/R2 = the same effects; View/Menu/Steam/L3/R3 nothing
     ctx, pg = await deck_page(b, 'start', init=FAKE_PAD); await pg.wait_for_selector('#rec-btn'); await pg.wait_for_timeout(300)
     await pg.evaluate("window.dispatchEvent(new Event('gamepadconnected'))"); await pg.wait_for_timeout(150)
     r = await pg.evaluate("[PadNav.state.looping, PadNav.state.polls > 0, document.documentElement.dataset.pad]")
@@ -975,7 +975,7 @@ async def pad_tests(b):
     check('pad API: R2/L2 = nastepna/poprzednia strona', h1 != h0 and h2 == h0, (h0, h1, h2))
     await pad_press(pg, 5); await pg.wait_for_timeout(200); s1 = await pg.evaluate("location.hash"); await pad_press(pg, 4); await pg.wait_for_timeout(200)
     s2 = await pg.evaluate("location.hash"); check('pad API: R1/L1 = nastepny/poprzedni ekran', (s1, s2) == ('#modes', '#history'), (s1, s2))
-    # klawiatura ekranowa (TASK-66, wspolna nakladka): A na polu otwiera, A wpisuje, X usuwa, Y spacja, L1 Shift, R1 cyfry, B zamyka
+    # on-screen keyboard (TASK-66, shared overlay): A on a field opens, A types, X deletes, Y space, L1 Shift, R1 digits, B closes
     await pg.evaluate("(() => { const e = document.getElementById('hist-search'); e.value = ''; e.focus(); window.__chg = 0; window.__inp = 0; e.addEventListener('change', () => window.__chg++); e.addEventListener('input', () => window.__inp++); })()")
     await pad_press(pg, 0)
     r = await pg.evaluate("[Keyboard.isOpen(), document.activeElement.classList.contains('kbd-key'), !!document.activeElement.closest('.kbd-dock'), document.getElementById('hist-search').classList.contains('pad-editing'), !!document.querySelector('.kbd-hints')]")
@@ -1021,7 +1021,7 @@ async def pad_tests(b):
     check('pad API: okno ukryte = petla stoi', n1[0] == n0 and n1[1] is False, (n0, n1))
     check('pad API: brak bledow JS', not pg.errs, pg.errs); await ctx.close()
 
-    # (g) desktop bez flagi: brak legendy, brak petli pada, strzalki jak dotad (app.js)
+    # (g) desktop without the flag: no legend, no gamepad loop, arrows as before (app.js)
     ctx, pg = await deck_page(b, 'start', query='', init=FAKE_PAD); await pg.wait_for_selector('#rec-btn')
     await pg.evaluate("window.dispatchEvent(new Event('gamepadconnected'))"); await pg.wait_for_timeout(200)
     await pg.evaluate("document.getElementById('rec-btn').focus()"); await pg.keyboard.press('ArrowLeft')
@@ -1029,7 +1029,7 @@ async def pad_tests(b):
     check('pad: desktop bez zmian (brak legendy i petli pada, strzalki z app.js)', r == [False, False, 0, 0, True, False], r)
     await ctx.close()
 
-# ---------- Fidbek z oknem (TASK-66.6; popup TASK-90): osobna strona fidbek.html, wlasna petla pada, wspolna klawiatura ekranowa ----------
+# ---------- Feedback with a window (TASK-66.6; popup TASK-90): a separate page fidbek.html, its own gamepad loop, shared on-screen keyboard ----------
 FB_SHOTS = os.environ.get('DIKTILO_FB_SHOTS')
 FB_TRACK = """(() => { window.__closed = 0; window.__sent = [];
   const c = Bridge.fidbekClose; Bridge.fidbekClose = () => { window.__closed++; return c(); };
@@ -1062,7 +1062,7 @@ async def fb_hold(pg, btn, ms):
     await pg.evaluate(f"window.__pad.buttons[{btn}] = {{ pressed: true, touched: true, value: 1 }}"); await pg.wait_for_timeout(ms)
     await pg.evaluate(f"window.__pad.buttons[{btn}] = {{ pressed: false, touched: false, value: 0 }}"); await pg.wait_for_timeout(60)
 
-# przyciski pada; w trybie Deck WebKitGTK zgłasza X i Y odwrotnie niż standard (TASK-72): X = indeks 3, Y = indeks 2; View = 8, Menu = 9
+# gamepad buttons; in Deck mode WebKitGTK reports X and Y swapped relative to the standard (TASK-72): X = index 3, Y = index 2; View = 8, Menu = 9
 PB_A, PB_B, PB_X, PB_Y, PB_L1, PB_R1, PB_UP, PB_DOWN, PB_LEFT, PB_RIGHT = 0, 1, 3, 2, 4, 5, 12, 13, 14, 15
 PB_VIEW, PB_MENU = 8, 9
 
@@ -1070,14 +1070,14 @@ async def pad_chord(pg, btns, ms=120):
     await pg.evaluate("(bs) => bs.forEach(b => window.__pad.buttons[b] = { pressed: true, touched: true, value: 1 })", btns); await pg.wait_for_timeout(ms)
     await pg.evaluate("(bs) => bs.forEach(b => window.__pad.buttons[b] = { pressed: false, touched: false, value: 0 })", btns); await pg.wait_for_timeout(80)
 
-async def fb_shot_off(pg):   # zrzut „nie”: Y otwiera podglad, A przelacza, B zamyka
+async def fb_shot_off(pg):   # screenshot "nie" (no): Y opens the preview, A toggles, B closes
     await pad_press(pg, PB_Y); await pad_press(pg, PB_A); await pad_press(pg, PB_B)
 
 async def fidbek_tests(b):
     problems = []
     st = lambda pg: pg.evaluate(FB_STATE)
 
-    # ---- popup (Deck, TASK-90): karta 920 px na srodku, na przyciemnionym zrzucie aplikacji; cztery przyciski, zrzut i sesja jako przelaczniki ----
+    # ---- popup (Deck, TASK-90): a 920 px card in the center, over a dimmed screenshot of the app; four buttons, the screenshot and session as toggles ----
     ctx, pg = await fb_page(b)
     s = await st(pg)
     g = await pg.evaluate("""() => { const q = (s) => document.querySelector(s), r = (s) => q(s).getBoundingClientRect(), card = r('#fb'), shot = r('#fb-shot'), bar = r('#fb-bar'), act = r('#fb-actions'), tx = r('#fb-text'), se = r('#fb-session'), hint = q('#fb-hint');
@@ -1102,7 +1102,7 @@ async def fidbek_tests(b):
     check('fidbek: odznaka View+≡ szersza od okraglych odznak pojedynczych przyciskow', kb[1] > 50 and kb[0] == 34 and kb[2] == 34, kb)
     await deck_fit(pg, 'fidbek-formularz', problems); await fb_shot(pg, '1-formularz')
 
-    # D-pad: rzedy pole tekstowe → zrzut (miniatura + przelacznik) → sesja → przyciski; na boki w obrebie rzedu
+    # D-pad: rows text field → screenshot (thumbnail + toggle) → session → buttons; sideways within a row
     await pad_press(pg, PB_DOWN); s = await st(pg)
     check('fidbek pad: D-pad w dol z pola schodzi na miniature zrzutu', s['focus'] == 'fb-shot', s['focus'])
     await pad_press(pg, PB_RIGHT); s = await st(pg)
@@ -1117,7 +1117,7 @@ async def fidbek_tests(b):
     f = await pg.evaluate(FB_FOCUS)
     check('fidbek pad: D-pad w gore wraca do pola tekstowego (obrys 4 px)', s['focus'] == 'fb-text' and f['w'] == '4px' and f['off'] == '2px', (s['focus'], f))
 
-    # podglad zrzutu: Y otwiera (z dowolnego miejsca) na caly ekran, A przelacza zalaczanie, B / Y zamyka i oddaje fokus miniaturze; reszta pada w podgladzie nic nie robi
+    # screenshot preview: Y opens (from anywhere) full-screen, A toggles attaching, B / Y closes and returns focus to the thumbnail; the rest of the pad does nothing in the preview
     await pad_press(pg, PB_Y)
     pv = await pg.evaluate("""() => { const p = document.getElementById('fb-preview'), i = document.getElementById('fb-preview-img'), r = p.getBoundingClientRect(), ir = i.getBoundingClientRect();
       return { shown: !p.hidden && p.getClientRects().length > 0, w: Math.round(r.width), h: Math.round(r.height), src: i.src.slice(0, 22), imgW: Math.round(ir.width), imgH: Math.round(ir.height), hint: p.querySelector('.fb-preview-hint').textContent }; }""")
@@ -1140,7 +1140,7 @@ async def fidbek_tests(b):
     check('fidbek pad: lewo/prawo miedzy przyciskami z zatrzymaniem na brzegu', rs == ['fb-rec', 'fb-send', 'fb-cancel', 'fb-cancel', 'fb-send'], rs)
     await pg.evaluate("document.getElementById('fb-text').focus()")
 
-    # View+≡ = dyktowanie (przelacznik): tekst na zywo szara kursywa w polu, po drugim akordzie zwykle pismo + dopisany tekst, fokus w polu; akord NIE wysyla uwagi
+    # View+≡ = dictation (toggle): live text in grey italics in the field, after the second chord ordinary type + appended text, focus in the field; the chord does NOT send the note
     await pad_chord(pg, [PB_VIEW, PB_MENU])
     ok = await until(pg, "document.getElementById('fb').dataset.live === 'on' && document.getElementById('fb-ghost-live').textContent.indexOf('jest') >= 0")
     g = await pg.evaluate("""() => { const gl = document.getElementById('fb-ghost-live'), t = document.getElementById('fb-text'), lab = getComputedStyle(document.getElementById('fb-hint')).color, r = gl.getBoundingClientRect(), f = document.getElementById('fb-text').getBoundingClientRect();
@@ -1153,13 +1153,13 @@ async def fidbek_tests(b):
     g = await pg.evaluate("""() => { const t = document.getElementById('fb-text'), cs = getComputedStyle(t); return { value: t.value, color: cs.color, focus: document.activeElement.id, ghost: document.getElementById('fb-ghost').textContent, label: document.getElementById('fb-rec-label').textContent }; }""")
     s = await st(pg)
     check('fidbek: po wyniku tekst wraca do zwyklego pisma i jest dopisany do pola, fokus w polu, akord nic nie wyslal', ok and g['color'] != 'rgba(0, 0, 0, 0)' and g['ghost'] == '' and g['focus'] == 'fb-text' and s['sent'] == [] and s['state'] == 'form', (g, s['sent']))
-    await pg.wait_for_timeout(3000)   # mock: stan wraca do idle po ~2,8 s
+    await pg.wait_for_timeout(3000)   # mock: the state returns to idle after ~2.8 s
     check('fidbek: przycisk wraca do "Dyktuj"', await pg.evaluate("document.getElementById('fb-rec-label').textContent") == 'Dyktuj')
     await pad_press(pg, PB_VIEW); s = await st(pg)
     check('fidbek pad: samo View nic nie robi (ani nagrywania, ani wysylki)', s['live'] != 'on' and s['sent'] == [] and s['state'] == 'form', s)
     await ctx.close()
 
-    # Menu nacisniete PRZED View (kolejnosc akordu odwrotna) tez nie wysyla, tylko dyktuje
+    # Menu pressed BEFORE View (reverse chord order) does not send either, it only dictates
     ctx, pg = await fb_page(b)
     await pg.fill('#fb-text', 'Tekst, ktory nie moze zostac wyslany przez akord')
     await pg.evaluate("window.__pad.buttons[9] = { pressed: true, touched: true, value: 1 }"); await pg.wait_for_timeout(80)
@@ -1170,7 +1170,7 @@ async def fidbek_tests(b):
     check('fidbek pad: Menu przed View i puszczone pierwsze = dyktowanie, bez wysylki', ok and s['sent'] == [] and s['state'] == 'form', s)
     await ctx.close()
 
-    # ---- klawiatura ekranowa: X (albo A w polu) otwiera wspolna nakladke, karta idzie do gory i nic nie zaslania ----
+    # ---- on-screen keyboard: X (or A in the field) opens the shared overlay, the card moves up and nothing is covered ----
     ctx, pg = await fb_page(b)
     await pad_press(pg, PB_X)
     ok = await until(pg, "Keyboard.isOpen()")
@@ -1218,18 +1218,18 @@ async def fidbek_tests(b):
     check('fidbek: Esc bez klawiatury = Anuluj', s['closed'] == 1, s)
     await ctx.close()
 
-    # dotyk/mysz na klawiszu klawiatury wpisuje znak
+    # touch/mouse on a keyboard key types the character
     ctx, pg = await fb_page(b)
     await pg.evaluate("document.getElementById('fb-text').focus()"); await pad_press(pg, PB_A); await pg.wait_for_timeout(100)
     await pg.evaluate("[...document.querySelectorAll('.kbd-key')].find(k => k.textContent === 'q').click()")
     check('fidbek klawiatura: dotyk na klawiszu wpisuje znak', await pg.evaluate("document.getElementById('fb-text').value") == 'q')
     await ctx.close()
 
-    # ---- wysylka w tle: ≡ oddaje uwage, okno od razu sie zamyka (wynik pokaze demon w powiadomieniu) ----
+    # ---- background sending: ≡ hands the note over, the window closes at once (the daemon will show the result in a notification) ----
     ctx, pg = await fb_page(b)
     await pad_press(pg, PB_MENU); s = await st(pg)
     check('fidbek: ≡ przy pustej uwadze nie wysyla (komunikat), formularz zostaje', s['state'] == 'form' and 'za krótka' in s['msg'] and s['msgKind'] == 'error' and s['sent'] == [], s)
-    await pg.fill('#fb-text', 'Przykładowa uwaga do fidbeku'); await fb_shot_off(pg)   # zrzut: nie
+    await pg.fill('#fb-text', 'Przykładowa uwaga do fidbeku'); await fb_shot_off(pg)   # screenshot: no
     await pad_press(pg, PB_MENU)
     ok = await until(pg, "document.getElementById('fb').dataset.state === 'sent'", 3000); s = await st(pg)
     ctr = await pg.evaluate("""() => { const t = document.getElementById('fb-result-title').getBoundingClientRect(); return { cx: Math.round((t.left + t.right) / 2), form: document.getElementById('fb-form').getClientRects().length, acts: document.getElementById('fb-actions').getClientRects().length }; }""")
@@ -1243,7 +1243,7 @@ async def fidbek_tests(b):
     check('fidbek wysylka: zamkniecie tylko raz', s['closed'] == 1, s['closed'])
     check('fidbek: brak bledow JS (wysylka)', not pg.errs, pg.errs); await ctx.close()
 
-    # pole "uruchom sesje": prosba niesie sesja = true; B w stanie "Wyslano" nie zamyka drugi raz
+    # the "uruchom sesje" (start session) field: the request carries sesja = true; B in the "Wyslano" (Sent) state does not close a second time
     ctx, pg = await fb_page(b)
     await pg.fill('#fb-text', 'Uwaga, ktora od razu idzie do sesji'); await pg.click('#fb-session'); await pg.click('#fb-send')
     ok = await until(pg, "document.getElementById('fb').dataset.state === 'sent'", 3000); s = await st(pg)
@@ -1252,7 +1252,7 @@ async def fidbek_tests(b):
     check('fidbek wysylka: B po wysylce zamyka od razu, ale tylko raz', s['closed'] == 1, s['closed'])
     await ctx.close()
 
-    # blad zapisu prosby (brak folderu biblioteki): komunikat w oknie, tekst zostaje, B wychodzi
+    # request write error (no library folder): a message in the window, the text stays, B leaves
     ctx, pg = await fb_page(b, '?ui=deck&fidbek=nolib')
     await pg.fill('#fb-text', 'Uwaga, ktorej nie da sie zapisac'); await pad_press(pg, PB_MENU)
     ok = await until(pg, "document.getElementById('fb-msg').textContent.indexOf('folderu') >= 0", 3000); await pg.wait_for_timeout(1300); s = await st(pg)
@@ -1262,7 +1262,7 @@ async def fidbek_tests(b):
     check('fidbek wysylka: po bledzie B zamyka okno', s['closed'] == 1, s['closed'])
     await ctx.close()
 
-    # ---- przeglad ostatnich tiketow (przytrzymanie skrotu): bez formularza, od razu propozycje; ≡ zatwierdza, B odrzuca ----
+    # ---- review of recent tickets (holding the shortcut): without the form, proposals right away; ≡ approves, B rejects ----
     PROP_TRACK = """(() => { window.__approved = []; const a = Bridge.fidbekApprove; Bridge.fidbekApprove = (id, c, se) => { window.__approved.push([id, c, !!se]); return a(id, c, se); }; })()"""
     PROP_STATE = """() => { const q = (s) => document.querySelector(s), vis = (el) => !!el && el.getClientRects().length > 0, rows = [...document.querySelectorAll('.fb-prop')];
       return { state: q('#fb').dataset.state, rows: rows.map(r => r.getAttribute('aria-checked') === 'true'), titles: rows.map(r => r.querySelector('.fb-prop-title').textContent), kinds: rows.map(r => r.querySelector('.fb-prop-kind').textContent),
@@ -1308,7 +1308,7 @@ async def fidbek_tests(b):
     check('fidbek przeglad: B odrzuca uwage (fidbek_dismiss) i zamyka okno', p11['dismissed'] == ['1794150000-deck-aa11bb'] and p11['closed'] == 1 and p11['approved'] == [], p11)
     await ctx.close()
 
-    # ---- brak zrzutu: przelacznik wylaczony, wysylka bez zrzutu dziala tak samo ----
+    # ---- no screenshot: the toggle is disabled, sending without a screenshot works the same ----
     ctx, pg = await fb_page(b, '?ui=deck&fidbek=noshot')
     await pad_press(pg, PB_Y)
     g = await pg.evaluate("[document.getElementById('fb-shot-toggle').disabled, document.getElementById('fb-shot-toggle').getAttribute('aria-checked'), document.getElementById('fb-shot-none').textContent, document.getElementById('fb-bg').getAttribute('src')]")
@@ -1321,7 +1321,7 @@ async def fidbek_tests(b):
     check('fidbek: bez zrzutu wysylka dziala tak samo (zrzut "nie"), okno sie zamyka', ok and s['sent'] == [['Uwaga bez zrzutu ekranu', False, False]], s['sent'])
     await ctx.close()
 
-    # ---- pulpit (bez ?ui=deck): okno samo jest popupem 900x640 — karta wypelnia je bez tla; skroty z klawiatury zostaja ----
+    # ---- desktop (without ?ui=deck): the window itself is a 900x640 popup — the card fills it with no background; keyboard shortcuts stay ----
     ctx = await b.new_context(viewport={'width': 900, 'height': 640})
     await ctx.add_init_script(FAKE_PAD)
     pg = await ctx.new_page(); pg.errs = []
@@ -1345,7 +1345,7 @@ async def fidbek_tests(b):
     check('fidbek pulpit: brak bledow JS', not pg.errs, pg.errs)
     await ctx.close()
 
-    # ---- stan "brak oczekujacej uwagi" (Tauri z atrapa): wysrodkowany, samozamykajacy ----
+    # ---- the "no pending note" state (Tauri with a stub): centered, self-closing ----
     ctx, pg = await fb_page(b, '?ui=deck', init="window.__TAURI__ = { core: { invoke: async (cmd) => cmd === 'fidbek_pending' ? { active: false } : null }, event: { listen: async () => () => {} } };", ready='inactive')
     s = await st(pg)
     check('fidbek: brak oczekujacej uwagi = wysrodkowany stan z Zamknij, bez formularza i klawiatury', s['title'] == 'Brak oczekującej uwagi' and s['btns'] == ['B Zamknij'] and s['ctx'] is None, s)
@@ -1354,8 +1354,8 @@ async def fidbek_tests(b):
 
     check('fidbek: kazdy stan miesci sie w 1280x800 bez przewijania i bez uciętych elementow', not problems, problems)
 
-    # ---- klawiatura ekranowa: style z osobnego css/keyboard.css (deck.css ich juz nie ma), glowna aplikacja bez zmian ----
-    ctx, pg = await deck_page(b, 'history'); await pg.wait_for_selector('.hrow')   # klawiatura otwierana wprost API (pad w glownej aplikacji testuje pad_tests)
+    # ---- on-screen keyboard: styles from a separate css/keyboard.css (deck.css no longer has them), the main app unchanged ----
+    ctx, pg = await deck_page(b, 'history'); await pg.wait_for_selector('.hrow')   # keyboard opened directly via the API (the gamepad in the main app is tested by pad_tests)
     ln = await pg.evaluate("""async () => ({ links: [...document.querySelectorAll('link[rel=stylesheet]')].map(l => l.getAttribute('href')), deck: (await (await fetch('css/deck.css')).text()).includes('.kbd-'), kb: (await (await fetch('css/keyboard.css')).text()).includes('.kbd-dock') })""")
     check('klawiatura: style .kbd-* w css/keyboard.css ladowanym przez index.html i fidbek.html, nie w deck.css', 'css/keyboard.css' in ln['links'] and not ln['deck'] and ln['kb'], ln)
     await pg.evaluate("Keyboard.open(document.getElementById('hist-search'))"); await pg.wait_for_timeout(150)
@@ -1364,7 +1364,7 @@ async def fidbek_tests(b):
     check('klawiatura: glowna aplikacja wyglada jak dotad po przeniesieniu CSS (nakladka dolna, klawisze 56 px, przyciski pada na klawiszach)', dock['fixed'] == 'fixed' and dock['bottom'] == 800 and dock['keyH'] == '56px' and dock['radius'] == '16px' and dock['pk'], dock)
     await ctx.close()
 
-# ---------- Slownik i zamiany (TASK-59.9, wybor/slownik-linux 66.8) ----------
+# ---------- Vocabulary and replacements (TASK-59.9, choice/slownik-linux 66.8) ----------
 DSHOTS = '/tmp/claude-1000/shots_slownik'
 async def dcfg(pg, key):
     return await pg.evaluate("Bridge.getConfig().then(c => c['%s'])" % key)
@@ -1381,7 +1381,7 @@ async def dict_err(pg, sel='.dict-add'):
 
 async def deck_dict_tests(b, problems):
     ctx, pg = await deck_page(b, 'modes'); await pg.wait_for_selector('.mode-tile')
-    # (1) trzecia zakladka, strzalki
+    # (1) the third tab, arrows
     names = await pg.evaluate("[...document.querySelectorAll('.modes-head .deck-tab')].map(x => x.textContent)")
     await pg.evaluate("document.querySelector('.deck-tab[aria-selected=true]').focus()")
     await pg.keyboard.press('ArrowRight'); await pg.wait_for_timeout(250); await pg.keyboard.press('ArrowRight'); await pg.wait_for_timeout(300)
@@ -1395,7 +1395,7 @@ async def deck_dict_tests(b, problems):
           names == ['Tryby', 'Cele zapisu', 'Słownik'] and r['foc'] == 'Słownik' and r['sel'] == ['false', 'false', 'true'] and r['hidden'] == [True, True, False] and r['dict']
           and r3 == 'Cele zapisu', (names, r, r2, r3))
     await dict_open(pg)
-    # (2) jedna lista z odznakami
+    # (2) one list with badges
     r = await pg.evaluate("""() => { const q = (s) => [...document.querySelectorAll('.dict ' + s)], first = document.querySelector('.dict-list > li');
       return { lists: q('ul.dict-list').length, kinds: q('.dict-row .dict-kind').map(x => x.textContent), first: first.classList.contains('dict-add'), heads: q('.dict-list .section-title, .dict-list h2, .dict-list h3').length,
         inputs: [...first.querySelectorAll('input')].map(x => x.placeholder), addBtn: document.getElementById('dict-add-btn').textContent.trim(), search: document.getElementById('dict-search').getAttribute('aria-label'),
@@ -1404,11 +1404,11 @@ async def deck_dict_tests(b, problems):
         gate: document.getElementById('gate-dict').getAttribute('aria-checked'), flag: localStorage.getItem('diktilo.feature.dictionary') }; }""")
     check('slownik deck: JEDNA lista z odznakami zamiana/termin, bez naglowkow sekcji; pierwszy wiersz = pola dodawania; zamiana "oryginal → zamiennik ✎", termin z ✕; brak paska ostrzezenia (sa tryby z LLM)',
           r['lists'] == 1 and r['kinds'] == ['zamiana', 'zamiana', 'termin', 'termin', 'termin'] and r['first'] and r['heads'] == 0 and r['inputs'] == ['Oryginał lub termin', 'Zamiennik (puste = termin)'] and r['addBtn'] == 'Dodaj termin'
-          and r['search'] == 'Szukaj w słowniku' and r['rep'] == ['Edytuj zamianę: kopiuj, kopi uj na Kopiuj', 'Edytuj zamianę: myvps chaldun na Ibn Chaldūn'] and r['repX'] == 0 and r['repEdit'] == 2
+          and r['search'] == 'Szukaj w słowniku' and r['rep'] == ['Edytuj zamianę: kopiuj, kopi uj na Kopiuj', 'Edytuj zamianę: ibn chaldun na Ibn Chaldūn'] and r['repX'] == 0 and r['repEdit'] == 2
           and r['termX'] == ['Usuń termin: Herdr', 'Usuń termin: KOReader', 'Usuń termin: Syncthing'] and r['warn'] == 0 and r['count'] == 'Razem: 5' and r['gate'] == 'true' and r['flag'] == '1', r)
     await pg.screenshot(path=DSHOTS + '/deck-lista.png')
     await deck_pages(pg, 'slownik-lista', problems, '.deck-tabpanel:not([hidden])')
-    # (3) wiersz pol: zamiennik pusty = termin, niepusty = zamiana
+    # (3) a row of fields: empty replacement = term, non-empty = replacement
     await pg.fill('#dict-add-orig', 'Tauri'); await pg.wait_for_timeout(60)
     lab1 = await pg.evaluate("document.getElementById('dict-add-btn').textContent.trim()")
     await pg.click('#dict-add-btn'); await pg.wait_for_timeout(200)
@@ -1421,16 +1421,16 @@ async def deck_dict_tests(b, problems):
     rp = await dcfg(pg, 'replacements')
     check('slownik deck: niepusty zamiennik = ZAMIANA (przycisk "Dodaj zamiane"): trafia do replacements, reszta configu (klucze API, hotkey) nietknieta',
           lab2 == 'Dodaj zamianę' and rp[-1] == ['ibm', 'IBM'] and len(rp) == 3 and (await pg.evaluate("Bridge.getConfig().then(c => [c.llm_api_key, c.hotkey, c.model])")) == ['***', 'Ctrl+Alt+Space', 'Systran/faster-whisper-small'], (lab2, rp))
-    # (4) edycja w miejscu
+    # (4) in-place editing
     await dclick(pg, '#dict-repl-1'); await pg.wait_for_timeout(150)
     r = await pg.evaluate("""() => { const e = document.querySelector('.dict-edit'); return { vals: [...e.querySelectorAll('input')].map(x => x.value), foc: document.activeElement === e.querySelector('input'), btns: [...e.querySelectorAll('button')].map(x => x.textContent.trim()),
       inPlace: [...document.querySelectorAll('.dict-list > li')].indexOf(e), rows: document.querySelectorAll('.dict-row').length }; }""")
     await pg.screenshot(path=DSHOTS + '/deck-edycja-pola.png')
-    check('slownik deck: klik/A na wierszu zamiany = edycja W MIEJSCU (dwa pola z wartosciami, fokus na pierwszym, Zapisz / Anuluj / Usun), reszta wierszy zostaje', r['vals'] == ['myvps chaldun', 'Ibn Chaldūn'] and r['foc'] and r['btns'] == ['Zapisz', 'Anuluj', 'Usuń'] and r['inPlace'] == 2 and r['rows'] == 6, r)
+    check('slownik deck: klik/A na wierszu zamiany = edycja W MIEJSCU (dwa pola z wartosciami, fokus na pierwszym, Zapisz / Anuluj / Usun), reszta wierszy zostaje', r['vals'] == ['ibn chaldun', 'Ibn Chaldūn'] and r['foc'] and r['btns'] == ['Zapisz', 'Anuluj', 'Usuń'] and r['inPlace'] == 2 and r['rows'] == 6, r)
     await pg.fill('.dict-edit input >> nth=1', 'Ibn Chaldūn al-Hadrami'); await pg.click('.dict-edit .btn-primary'); await pg.wait_for_timeout(200)
     rp = await dcfg(pg, 'replacements')
     r = await pg.evaluate("[document.activeElement.id, document.querySelector('#dict-repl-1 .dict-to').textContent, document.querySelectorAll('.dict-edit').length]")
-    check('slownik deck: Zapisz w edycji zmienia zamiane w configu, wiersz wraca do widoku z nowym zamiennikiem, fokus na wierszu', rp[1] == ['myvps chaldun', 'Ibn Chaldūn al-Hadrami'] and r == ['dict-repl-1', 'Ibn Chaldūn al-Hadrami', 0], (rp, r))
+    check('slownik deck: Zapisz w edycji zmienia zamiane w configu, wiersz wraca do widoku z nowym zamiennikiem, fokus na wierszu', rp[1] == ['ibn chaldun', 'Ibn Chaldūn al-Hadrami'] and r == ['dict-repl-1', 'Ibn Chaldūn al-Hadrami', 0], (rp, r))
     await pg.evaluate("document.getElementById('dict-term-0').focus()"); await pg.evaluate("PadNav.dispatch('activate', 'test')"); await pg.wait_for_timeout(200)
     r = await pg.evaluate("[document.querySelectorAll('.dict-edit input').length, document.querySelector('.dict-edit input').value, document.activeElement === document.querySelector('.dict-edit input')]")
     await pg.fill('.dict-edit input', 'Herdr 2'); await pg.click('.dict-edit .btn-primary'); await pg.wait_for_timeout(200)
@@ -1439,7 +1439,7 @@ async def deck_dict_tests(b, problems):
     await dclick(pg, '#dict-term-0'); await pg.fill('.dict-edit input', 'zmiana'); await pg.click('.dict-edit .btn >> text=Anuluj'); await pg.wait_for_timeout(150)
     v0 = (await dcfg(pg, 'vocabulary'))[0]; ae = await pg.evaluate("document.activeElement.id || document.activeElement.className")
     check('slownik deck: Anuluj porzuca edycje (config bez zmian, fokus na wierszu)', v0 == 'Herdr 2' and ae == 'dict-term-0', (v0, ae))
-    # (5) usuwanie
+    # (5) deleting
     n0 = len(await dcfg(pg, 'vocabulary'))
     await dclick(pg, '#dict-x-1'); await pg.wait_for_timeout(200)
     v = await dcfg(pg, 'vocabulary')
@@ -1448,7 +1448,7 @@ async def deck_dict_tests(b, problems):
     await dclick(pg, '#dict-repl-2'); await dclick(pg, '.dict-edit .btn-danger'); await pg.wait_for_timeout(200)
     rp = await dcfg(pg, 'replacements')
     check('slownik deck: "Usun" w edycji zamiany usuwa ja z configu', len(rp) == 2 and ['ibm', 'IBM'] not in rp and await pg.evaluate("document.querySelectorAll('.dict-edit').length") == 0, rp)
-    # (6) szukanie (bez wielkosci liter i diakrytykow)
+    # (6) search (ignoring case and diacritics)
     await pg.fill('#dict-add-orig', 'Żółć'); await pg.click('#dict-add-btn'); await pg.wait_for_timeout(200)
     async def found(q):
         await pg.fill('#dict-search', q); await pg.wait_for_timeout(300)
@@ -1460,7 +1460,7 @@ async def deck_dict_tests(b, problems):
     allr = await pg.evaluate("[document.getElementById('dict-search').value, document.querySelectorAll('.dict-row').length]")
     check('slownik deck: szukanie bez wielkosci liter i diakrytykow (zolc / ŻÓŁĆ → termin "Żółć"; IBN → zamiana; fraza w oryginale), licznik "Pokazano n z m", pusty wynik z komunikatem, wiersz dodawania zostaje, Esc czysci',
           a[0] == 1 and bq[0] == 1 and c[0] == 1 and d[0] == 1 and a[1].startswith('Pokazano 1 z ') and e[0] == 0 and 'Brak wyników' in noRes and e[2] and allr == ['', 6], (a, bq, c, d, e, noRes, allr))
-    # (7) walidacja przy polu
+    # (7) validation at the field
     async def bad(orig, to, expect, fld='dict-add-orig'):
         await pg.fill('#dict-add-orig', orig); await pg.fill('#dict-add-to', to); await pg.click('#dict-add-btn'); await pg.wait_for_timeout(120)
         err = await dict_err(pg); inv = await pg.evaluate("[...document.querySelectorAll('.dict-add [aria-invalid=true]')].map(x => x.id)")
@@ -1476,14 +1476,14 @@ async def deck_dict_tests(b, problems):
     await pg.fill('#dict-add-orig', 'poprawka'); await pg.wait_for_timeout(80)
     check('slownik deck: pisanie w polu zdejmuje komunikat bledu', await dict_err(pg) is None)
     await pg.fill('#dict-add-orig', ''); await pg.fill('#dict-add-to', '')
-    # blad z rdzenia (set_config odrzuca) pokazany w tym samym wierszu, lista sie cofa
+    # an error from the core (set_config rejects) shown in the same row, the list rolls back
     await pg.evaluate("window.__sc = Bridge.setConfig; Bridge.setConfig = () => Promise.resolve({ ok: false, errors: [{ field: 'vocabulary', message: 'słownik: max 2000 terminów (rdzeń)' }], message: 'x' }); 0")
     await pg.fill('#dict-add-orig', 'Rdzen'); await pg.click('#dict-add-btn'); await pg.wait_for_timeout(150)
     err = await dict_err(pg); v = await dcfg(pg, 'vocabulary')
     await pg.evaluate("Bridge.setConfig = window.__sc; 0")
     check('slownik deck: blad z rdzenia (set_config) trafia do wiersza dodawania, pozycja nie zostaje na liscie', err == 'słownik: max 2000 terminów (rdzeń)' and v == v0 and await pg.evaluate("document.querySelectorAll('.dict-row[data-kind=term]').length") == len(v0), (err, v))
     await pg.fill('#dict-add-orig', '')
-    # (8) slowa wypelniajace
+    # (8) filler words
     await pg.locator('#dict-fill-word').focus(); await pg.wait_for_timeout(150)
     r = await pg.evaluate("""() => ({ title: document.querySelector('.dict-sub').textContent, chips: [...document.querySelectorAll('.dict-chip')].map(x => x.textContent.trim()), aria: document.querySelector('.dict-chip').getAttribute('aria-label') })""")
     check('slownik deck: sekcja "Slowa wypelniajace" pod lista (chipy z ✕, dodawanie)', r['title'] == 'Słowa wypełniające' and r['chips'] == ['yyy', 'eee', 'no więc', 'znaczy'] and r['aria'] == 'Usuń słowo wypełniające: yyy', r)
@@ -1499,7 +1499,7 @@ async def deck_dict_tests(b, problems):
     check('slownik deck: wypelniacze - dodanie do filler_words, bledy przy polu (puste, 101 znakow, duplikat), usuniecie chipem',
           fw[-1] == 'ehm' and len(fw) == 5 and all(x[0] for x in fr) and fw2 == fw[1:], (fw, fr, fw2))
     check('slownik deck: wypelniacze nie zmieniaja zamian ani terminow', await dcfg(pg, 'replacements') == r0 and await dcfg(pg, 'vocabulary') == v0)
-    # (9) bramka (featureGate): wylacznik, opis, ustawienia zachowane
+    # (9) the gate (featureGate): the switch, description, settings preserved
     await pg.locator('#gate-dict').focus(); await pg.wait_for_timeout(150)
     await dclick(pg, '#gate-dict'); await pg.wait_for_timeout(250)
     r = await pg.evaluate("""() => ({ checked: document.getElementById('gate-dict').getAttribute('aria-checked'), flag: localStorage.getItem('diktilo.feature.dictionary'), body: document.querySelector('#gate-dict').closest('.feature-gate').querySelector('.feature-body').hidden,
@@ -1510,7 +1510,7 @@ async def deck_dict_tests(b, problems):
     await pg.screenshot(path=DSHOTS + '/deck-wylaczony.png')
     await dclick(pg, '#gate-dict'); await pg.wait_for_selector('.dict-add'); await pg.wait_for_timeout(200)
     check('slownik deck: ponowne wlaczenie przywraca liste', await pg.evaluate("document.querySelectorAll('.dict-row').length") == 6 and await pg.evaluate("localStorage.getItem('diktilo.feature.dictionary')") == '1')
-    # (10) klawiatura ekranowa: pole dodawania laduje u gory
+    # (10) on-screen keyboard: the add field lands at the top
     await pg.locator('#dict-add-orig').focus(); await pg.wait_for_timeout(150)
     await pg.focus('#dict-add-orig'); await pg.evaluate("PadNav.dispatch('activate', 'test')"); await pg.wait_for_timeout(300)
     r = await pg.evaluate("""() => { const f = document.getElementById('dict-add-orig').getBoundingClientRect(), k = document.querySelector('.kbd-dock').getBoundingClientRect(), d = document.querySelector('.dict'),
@@ -1538,13 +1538,13 @@ async def deck_dict_tests(b, problems):
     r = await pg.evaluate("""() => ({ typing: document.querySelector('.dict').dataset.typing, list: document.querySelectorAll('.dict-row').length, add: getComputedStyle(document.querySelector('.dict-add')).display })""")
     await pg.evaluate("PadNav.dispatch('back', 'test')"); await pg.wait_for_timeout(200)
     check('slownik deck: klawiatura na polu szukania - pole i wyniki widoczne nad klawiatura (wiersz dodawania schowany)', r['typing'] == 'search' and r['list'] == 6 and r['add'] == 'none', r)
-    # (11) osiagalnosc padem
+    # (11) gamepad reachability
     await pg.evaluate("document.querySelector('.deck-tab[aria-selected=true]').focus()")
     rb = await pg.evaluate(PAD_BFS, 4000)
     check('slownik deck: kazda kontrolka (pola, Dodaj, wiersze, ✕, chipy, szukanie) osiagalna strzalkami', 'error' not in rb and not rb['missing'] and rb['targets'] >= 14, rb)
     check('slownik deck: brak bledow JS', not pg.errs, pg.errs); await ctx.close()
 
-    # wiele pozycji: strony, fokus na ostatnim wierszu przelacza strone; limity liczby pozycji
+    # many entries: pages, focus on the last row switches the page; entry-count limits
     ctx, pg = await deck_page(b, 'modes'); await pg.wait_for_selector('.mode-tile')
     await pg.evaluate("Bridge.setConfig({ vocabulary: Array.from({ length: 40 }, (_, i) => 'Termin ' + i) }).then(() => App.show('modes', false))"); await pg.wait_for_selector('.mode-tile'); await pg.wait_for_timeout(300)
     await dict_open(pg)
@@ -1563,7 +1563,7 @@ async def deck_dict_tests(b, problems):
     check('slownik deck: limity liczby pozycji przy polu (2000 terminow, 1000 zamian, 1000 wypelniaczy)', e1 and 'max 2000 terminów' in e1 and e2 and 'max 1000 pozycji' in e2 and e3 and 'max 1000 słów' in e3, (e1, e2, e3))
     check('slownik deck: wiele pozycji - brak bledow JS', not pg.errs, pg.errs); await ctx.close()
 
-    # pasek ostrzezenia: tylko gdy zaden tryb nie ma LLM; "Otworz Tryby" przechodzi do zakladki Tryby
+    # warning bar: only when no mode has an LLM; "Otworz Tryby" (Open Modes) goes to the Modes tab
     ctx, pg = await deck_page(b, 'modes'); await pg.wait_for_selector('.mode-tile')
     await pg.evaluate("""Bridge.listModes().then(async f => { for (const m of f.modes) await Bridge.updateMode(Object.assign({}, m, { enhance: false })); App.show('modes', false); })""")
     await pg.wait_for_selector('.mode-tile'); await pg.wait_for_timeout(300); await dict_open(pg)
@@ -1580,7 +1580,7 @@ async def deck_dict_tests(b, problems):
     check('slownik deck: wlaczenie LLM w jednym trybie zdejmuje pasek ostrzezenia', await pg.evaluate("document.querySelectorAll('.dict-warn').length") == 0)
     check('slownik deck (ostrzezenie): brak bledow JS', not pg.errs, pg.errs); await ctx.close()
 
-    # pusty slownik: stan pusty, wypelniacze domyslne; wylaczony przy swiezym profilu (bez zamian i terminow)
+    # empty vocabulary: empty state, default fillers; disabled on a fresh profile (without replacements and terms)
     ctx, pg = await deck_page(b, 'modes', init="try{localStorage.setItem('diktilo.feature.dictionary','1')}catch(e){}")
     await pg.wait_for_selector('.mode-tile')
     await pg.evaluate("Bridge.setConfig({ replacements: [], vocabulary: [], filler_words: [] }).then(() => App.show('modes', false))"); await pg.wait_for_selector('.mode-tile'); await pg.wait_for_timeout(300); await dict_open(pg)
@@ -1663,7 +1663,7 @@ async def dict_tests(b):
     check('slownik deck: kazda strona kazdego stanu miesci sie w 1280x800 (bez przewijania i uciętych elementow)', not problems, problems)
     await desktop_dict_tests(b)
 
-# ---------- aplikacja Tikety (TASK-86): tikety.html na makiecie ----------
+# ---------- the Tikety (Tickets) app (TASK-86): tikety.html on the mock ----------
 TK_STATE = """() => { const S = Tikety.state(), q = (s) => [...document.querySelectorAll(s)];
   const vis = (el) => el && el.getClientRects().length > 0;
   return { screen: S.screen, i: S.i, e: S.e, n: S.items.length, ids: S.items.map(x => x.id), src: document.getElementById('tk-src').textContent,
@@ -1723,7 +1723,7 @@ async def sciag_tests(b):
     check('sciagawka deck: bez legendy i stanu pada; w prawym dolnym rogu tylko „≡ przytrzymane: skróty”, nie zaslania kontrolek',
           h['text'] == '≡ przytrzymane: skróty' and not h['legend'] and h['inside'] and h['corner'] and h['under'], h)
     f0 = await act(pg)
-    # ≡ krotko = nic; View + ≡ (akord dyktowania uslugi) = nic; ≡ przytrzymane 400+ ms = sciagawka
+    # ≡ short = nothing; View + ≡ (the service's dictation chord) = nothing; ≡ held 400+ ms = cheat sheet
     await pad_press(pg, 9, 150); r1 = await pg.evaluate("Sciagawka.isOpen()")
     await pg.evaluate("window.__pad.buttons[9] = window.__pad.buttons[8] = { pressed: true, touched: true, value: 1 }"); await pg.wait_for_timeout(650)
     await pg.evaluate("window.__pad.buttons[9] = window.__pad.buttons[8] = { pressed: false, touched: false, value: 0 }"); await pg.wait_for_timeout(100)
@@ -1745,13 +1745,13 @@ async def sciag_tests(b):
     check('sciagawka deck: L1 wstecz (Historia -> Start), Wszedzie ma fidbek L4 + R4 i sama sciagawke', s['tab'] == 'Historia · tu jesteś' and s2['tab'] == 'Start', (s['tab'], s2['tab']))
     await pg.evaluate("document.getElementById('sciag-tab-all').click()"); s3 = await pg.evaluate(SCIAG_STATE)
     check('sciagawka deck: Wszedzie: ✛, A, B, L1 R1, L2 R2, ≡ przytrzymane, L4 + R4', all(x in s3['rows'] for x in ['Wstecz=B', 'Poprzedni / następny ekran=L1 R1', 'Ta ściągawka=≡ przytrzymane', 'Uwaga głosowa (zrzut i nagranie)=L4 + R4 przytrzymane']), s3['rows'])
-    # akcje pada nie przeciekaja pod spod; B zamyka i oddaje fokus
+    # gamepad actions do not leak underneath; B closes and returns focus
     await pad_press(pg, 7); await pad_press(pg, 0); await pad_press(pg, 1); await pg.wait_for_timeout(100)
     s4 = await pg.evaluate(SCIAG_STATE); f1 = await act(pg)
     check('sciagawka deck: R2/A przy otwartej nic nie robia pod spodem; B zamyka i oddaje fokus', not s4['open'] and f1 == f0 and await pg.evaluate("location.hash") == '#history', (s4, f0, f1))
     await pad_hold(pg, 9, 650); await pad_hold(pg, 9, 650)
     check('sciagawka deck: drugie przytrzymanie ≡ zamyka', not await pg.evaluate("Sciagawka.isOpen()"))
-    # klawiatura ekranowa: przyciski pada na klawiszach, sciagawka otwiera sie na „Klawiatura”, B zamyka tylko sciagawke
+    # on-screen keyboard: gamepad buttons on the keys, the cheat sheet opens on "Klawiatura" (Keyboard), B closes only the cheat sheet
     await pg.evaluate("document.getElementById('hist-search').focus()"); await pad_press(pg, 0)
     kb = await pg.evaluate("[Keyboard.isOpen(), !!document.querySelector('.kbd-hints'), [...document.querySelectorAll('.kbd-key .kbd-pad')].map((e) => e.textContent).join(' '), [...document.querySelectorAll('.kbd-key')].map((k) => k.getAttribute('aria-label')).filter((x) => /Kursor/.test(x || ''))]")
     await pad_hold(pg, 9, 650); s5 = await pg.evaluate(SCIAG_STATE)
@@ -1762,11 +1762,11 @@ async def sciag_tests(b):
     check('sciagawka deck: przy klawiaturze otwiera „Klawiatura · tu jestes”; B zamyka sciagawke, klawiatura zostaje',
           s5['tab'] == 'Klawiatura · tu jesteś' and 'Usuń znak=X' in s5['rows'] and r5 == [False, True], (s5, r5))
     await pg.evaluate("Keyboard.close && Keyboard.close(false)")
-    # klawiatura fizyczna na Decku: F1 otwiera i zamyka
+    # physical keyboard on the Deck: F1 opens and closes
     await pg.keyboard.press('F1'); o1 = await pg.evaluate("Sciagawka.isOpen()"); await pg.keyboard.press('Escape'); o2 = await pg.evaluate("Sciagawka.isOpen()")
     check('sciagawka deck: F1 otwiera, Esc zamyka, bez bledow JS', o1 and not o2 and not pg.errs, (o1, o2, pg.errs))
     await ctx.close()
-    # komputer: wejscie w pasku bocznym, klawisze zamiast pada, bez zakladki Klawiatura
+    # computer: an entry in the sidebar, keys instead of the gamepad, no Keyboard tab
     ctx, pg = await deck_page(b, 'history', query='?ui=desktop'); await pg.wait_for_selector('.hrow')
     hd = await pg.evaluate("(() => { const e = document.querySelector('.sciag-hint'); return [e && e.textContent, !!e && !!e.closest('.sidebar')]; })()")
     await pg.keyboard.press('F1'); d = await pg.evaluate(SCIAG_STATE)
@@ -1797,7 +1797,7 @@ async def tikety_tests(b):
     check('tikety: dolna linia: B przytrzymaj = wyjscie, ≡ odrzuc, View odswiez', 'przytrzymaj: wyjście' in s['hint'] and '≡odrzuć' in s['hint'] and 'Viewodśwież' in s['hint'], s['hint'])
     check('tikety: podpowiedzi bez sasiadujacych chipow: L1 / R1 z jawnym znakiem, A i X kazdy z wlasnym opisem', 'L1/R1uwaga' in s['hint'] and 'A' not in await pg.evaluate("[...document.querySelectorAll('#tk-hint span')].filter(x => x.querySelectorAll('kbd').length > 1 && !x.querySelector('.tk-sep')).map(x => x.textContent).join('')"), s['hint'])
     check('tikety: puls dla straznika w Rust', s['pulses'] >= 1, s['pulses'])
-    # R1 (F8) -> uwaga z propozycjami: trzy zaznaczone
+    # R1 (F8) -> a note with proposals: three selected
     await tk_key(pg, 'F8'); s = await st(pg)
     check('tikety: F8 (R1) = nastepna uwaga, propozycje zaznaczone', s['i'] == 1 and s['cur'] == 'Do zatwierdzenia (3)' and [e['checked'] for e in s['entries']] == ['true'] * 3, (s['i'], s['cur'], s['entries']))
     check('tikety: miniatura zrzutu w podgladzie uwagi', s['shotImg'], s)
@@ -1807,10 +1807,10 @@ async def tikety_tests(b):
     check('tikety: Y zamyka podglad', not s['preview'])
     await tk_key(pg, 'F6'); await tk_key(pg, 'Escape'); s = await st(pg)
     check('tikety: stuniecie B w podgladzie zamyka podglad i NIE wychodzi', not s['preview'] and s['exited'] == 0 and not s['bye'], (s['preview'], s['exited']))
-    # D-pad w dol + R2: odznacz druga propozycje
+    # D-pad down + R2: deselect the second proposal
     await tk_key(pg, 'ArrowDown'); await tk_key(pg, 'F9'); s = await st(pg)
     check('tikety: strzalka = wpis, F9 (R2) odznacza propozycje', s['e'] == 1 and [e['checked'] for e in s['entries']] == ['true', 'false', 'true'], s['entries'])
-    # edycja pierwszej propozycji: X (F4), nowy tytul, zachowaj (F10)
+    # editing the first proposal: X (F4), new title, keep (F10)
     await tk_key(pg, 'ArrowUp'); await tk_key(pg, 'F4'); s = await st(pg)
     check('tikety: F4 (X) otwiera edycje propozycji z jej tytulem', s['screen'] == 'edit' and s['title'] == 'Przycisk Pobierz jest za mały', (s['screen'], s['title']))
     fit = await pg.evaluate(TK_FIT)
@@ -1822,14 +1822,14 @@ async def tikety_tests(b):
     await pg.fill('#tk-e-title', '  Większy przycisk Pobierz.  ')
     await tk_key(pg, 'F10'); s = await st(pg)
     check('tikety: F10 (≡) zachowuje poprawke propozycji i wraca do listy', s['screen'] == 'list' and 'poprawiona' in s['entries'][0]['text'] and 'Większy przycisk Pobierz' in s['entries'][0]['text'], s['entries'][0])
-    # A (Enter) zaklada zaznaczone z poprawka
+    # A (Enter) creates the selected ones with the correction
     await tk_key(pg, 'Enter')
     ok = await until(pg, "document.getElementById('tk-msg').textContent.startsWith('✓ Założono')", 4000); s = await st(pg)
     zat = [r for r in s['reqs'] if r['body']['typ'] == 'fidbek_zatwierdz']
     check('tikety: Enter (A) zaklada zaznaczone (0 i 2) z poprawionym tytulem', ok and zat and zat[0]['id'].endswith('-zatw') and zat[0]['body']['wybrane'] == [0, 2]
           and zat[0]['body'].get('zmiany') == [{'nr': 0, 'tytul': 'Większy przycisk Pobierz'}], (s['msg'], zat))
     check('tikety: po zalozeniu uwaga pokazuje tikety (numery)', s['cur'] == 'Założone: 2' and s['entries'][0]['text'].startswith('TASK-90'), (s['cur'], s['entries']))
-    # poprawka zalozonego tiketu (ludilo, TASK-41): opis
+    # correction of a created ticket (ludilo, TASK-41): description
     await tk_key(pg, 'F8'); s = await st(pg)
     await tk_key(pg, 'Enter'); s = await st(pg)
     check('tikety: A na zalozonym tikecie = popraw', s['screen'] == 'edit' and s['title'] == 'Licznik czasu znika po pauzie', (s['screen'], s['title']))
@@ -1840,13 +1840,13 @@ async def tikety_tests(b):
     check('tikety: zapis poprawki = fidbek_popraw z samym opisem', ok and pop and pop[0]['body'].get('tiket') == 'TASK-41' and pop[0]['body'].get('app') == 'ludilo'
           and pop[0]['body'].get('opis') == 'Po wznowieniu filmu licznik nie wraca.' and 'tytul' not in pop[0]['body'], (s['msg'], pop))
     check('tikety: po zapisie powrot do listy z nowym opisem', s['screen'] == 'list' and 'licznik nie wraca' in s['entries'][0]['text'], s['entries'])
-    # dyktowanie L2 (F2): edycja + nagranie, wynik dopisany do opisu
+    # dictation L2 (F2): editing + recording, the result appended to the description
     await tk_key(pg, 'F2', 300); s = await st(pg)
     check('tikety: F2 (L2) otwiera edycje i zaczyna dyktowanie', s['screen'] == 'edit' and 'Zakończ' in await pg.text_content('#tk-rec'), s['screen'])
     await tk_key(pg, 'F2', 200)
     ok = await until(pg, "document.getElementById('tk-e-desc').value.length > 'Po wznowieniu filmu licznik nie wraca.'.length", 6000); s = await st(pg)
     check('tikety: wynik dyktowania dopisany do opisu', ok, s['desc'])
-    # klawiatura ekranowa: X otwiera; B (Escape) i tak wychodzi z aplikacji
+    # on-screen keyboard: X opens; B (Escape) leaves the app anyway
     await tk_key(pg, 'F4'); s = await st(pg)
     check('tikety: X w edycji otwiera klawiature ekranowa (Gotowe = View)', s['kbd'] and 'View' in await pg.text_content('.kbd-hints') and 'Zamknij' in await pg.text_content('.kbd-hints'), s['kbd'])
     hfit = await pg.evaluate("() => { const h = document.querySelector('.kbd-hints'), l = h.lastElementChild.getBoundingClientRect(); return l.right <= innerWidth && h.scrollWidth <= h.clientWidth + 1; }")
@@ -1865,7 +1865,7 @@ async def tikety_tests(b):
     check('tikety: bez bledow strony', not pg.errs, pg.errs)
     await ctx.close()
 
-    # pad (Gamepad API): R1 nastepna, B wychodzi od razu, takze w trakcie wysylki (?tikety=wolno)
+    # gamepad (Gamepad API): R1 next, B leaves at once, also during sending (?tikety=wolno)
     ctx, pg = await tk_page(b, '?ui=deck&tikety=wolno')
     await pad_press(pg, 5); s = await st(pg)
     check('tikety pad: R1 = nastepna uwaga', s['i'] == 1, s['i'])
@@ -1877,7 +1877,7 @@ async def tikety_tests(b):
     check('tikety pad: przytrzymanie B w trakcie wysylki wychodzi z aplikacji', s['exited'] == 1 and s['bye'], (s['exited'], s['bye']))
     await ctx.close()
 
-    # blad serwera: lista lokalna zostaje, B nadal wychodzi
+    # server error: the local list stays, B still leaves
     ctx, pg = await tk_page(b, '?ui=deck&tikety=blad')
     ok = await until(pg, "document.getElementById('tk').dataset.src === 'error'", 4000); s = await st(pg)
     check('tikety: blad serwera listy = komunikat, lista lokalna zostaje', ok and s['n'] == 5 and 'odmówił' in s['src'], s['src'])
@@ -1887,7 +1887,7 @@ async def tikety_tests(b):
     check('tikety: przytrzymanie B po bledzie wychodzi', s['exited'] == 1)
     await ctx.close()
 
-    # odrzucanie blednie nagranej uwagi: ≡ -> pytanie -> A (z tiketami: fidbek_anuluj) / View, B = nie
+    # rejecting a mis-recorded note: ≡ -> question -> A (with tickets: fidbek_anuluj) / View, B = no
     ctx, pg = await tk_page(b, '?ui=deck')
     await until(pg, "document.getElementById('tk-src').textContent.startsWith('Z serwera')", 4000)
     await tk_key(pg, 'F10'); s = await st(pg)
@@ -1910,20 +1910,20 @@ async def tikety_tests(b):
     ok = await until(pg, "Tikety.state().items.length === 3", 4000); s = await st(pg)
     anul = [r for r in s['reqs'] if r['body']['typ'] == 'fidbek_anuluj']
     check('tikety: A = fidbek_anuluj dla kazdego tiketu uwagi, potem odrzucenie', ok and anul and anul[0]['body'].get('tiket') == 'TASK-41' and anul[0]['body'].get('app') == 'ludilo' and len(s['dismissed']) == 2, (anul, s['dismissed']))
-    # odswiezenie listy z serwera nie przywraca odrzuconych
+    # refreshing the list from the server does not restore rejected ones
     await tk_key(pg, 'F5')
     await until(pg, "document.getElementById('tk-src').textContent.startsWith('Z serwera')", 4000); await pg.wait_for_timeout(200); s = await st(pg)
     check('tikety: odrzucone uwagi nie wracaja po odswiezeniu z serwera', s['n'] == 3 and not set(s['dismissed']) & set(s['ids']), (s['n'], s['ids']))
     check('tikety: bez bledow strony (odrzucanie)', not pg.errs, pg.errs)
     await ctx.close()
 
-    # odrzucanie: blad zapisu znacznika zostawia uwage na liscie z komunikatem
+    # rejecting: a marker write error leaves the note on the list with a message
     ctx, pg = await tk_page(b, '?ui=deck&tikety=odrzuc-blad')
     await tk_key(pg, 'F10'); await tk_key(pg, 'Enter', 400); s = await st(pg)
     check('tikety: blad odrzucenia = komunikat, uwaga zostaje, pytanie zamkniete', not s['confirm'] and s['n'] == 5 and 'brak miejsca' in s['msg'] and 'zostaje na liście' in s['msg'], (s['n'], s['msg']))
     await ctx.close()
 
-    # przytrzymanie B pokazuje pasek i po czasie wychodzi (klawisz Escape z ukladu Steam Input)
+    # holding B shows the bar and leaves after the time (the Escape key from the Steam Input layout)
     ctx, pg = await tk_page(b, '?ui=deck')
     await pg.keyboard.down('Escape'); await pg.wait_for_timeout(400); s = await st(pg)
     check('tikety: po chwili trzymania B pojawia sie pasek wyjscia (jeszcze nie wyszlo)', s['hold'] and s['exited'] == 0 and s['holdScale'].startswith('scaleX(0.'), (s['hold'], s['exited'], s['holdScale']))
@@ -1933,7 +1933,7 @@ async def tikety_tests(b):
     check('tikety: puszczenie B po wyjsciu nie robi dodatkowego kroku ani drugiego wyjscia', s['exited'] == 1, s['exited'])
     await ctx.close()
 
-    # pad: szybkie stuniecie B na liscie nie wychodzi; przytrzymanie wychodzi
+    # gamepad: a quick tap of B on the list does not leave; holding leaves
     ctx, pg = await tk_page(b, '?ui=deck')
     await pad_press(pg, 1); s = await st(pg)
     check('tikety pad: stuniecie B na liscie nie wychodzi i podpowiada jak wyjsc', s['exited'] == 0 and not s['bye'] and 'przytrzymaj B' in s['msg'], (s['exited'], s['msg']))
@@ -1941,7 +1941,7 @@ async def tikety_tests(b):
     check('tikety pad: przytrzymanie B wychodzi z aplikacji', s['exited'] == 1 and s['bye'], (s['exited'], s['bye']))
     await ctx.close()
 
-    # pusta lista
+    # empty list
     ctx, pg = await tk_page(b, '?ui=deck&tikety=pusto')
     s = await st(pg)
     check('tikety: pusta lista = podpowiedz o skrocie fidbeku', s['n'] == 0 and 'L4 + R4' in await pg.text_content('#tk-empty') and not await pg.evaluate(TK_FIT))
@@ -1949,25 +1949,25 @@ async def tikety_tests(b):
 
 async def run():
     async with async_playwright() as p:
-        # CHROMIUM_PATH: wlasna przegladarka, gdy playwright nie ma pobranego chromium (np. /snap/bin/chromium)
+        # CHROMIUM_PATH: your own browser, when playwright has no downloaded chromium (e.g. /snap/bin/chromium)
         b = await p.chromium.launch(executable_path=os.environ.get('CHROMIUM_PATH') or None, args=['--no-sandbox'] if os.environ.get('CHROMIUM_PATH') else [])
-        if os.environ.get('DIKTILO_UI_ONLY') == 'deck':   # sekcje okna po testach desktopu (usluga, skrot, Deck, Start, pad, sciagawka)
+        if os.environ.get('DIKTILO_UI_ONLY') == 'deck':   # window sections after the desktop tests (service, shortcut, Deck, Start, pad, cheat sheet)
             for fn in [service_tests, shortcut_tests, history_refresh_tests, deck_tests, start_deck_tests, sciag_tests, pad_tests, dict_tests]: await fn(b)
             await b.close(); return
-        if os.environ.get('DIKTILO_UI_ONLY') == 'sciag':   # szybki przebieg samych testow sciagawki skrotow
+        if os.environ.get('DIKTILO_UI_ONLY') == 'sciag':   # a quick run of only the shortcut cheat sheet tests
             await sciag_tests(b); await b.close(); return
-        if os.environ.get('DIKTILO_UI_ONLY') == 'pad':   # szybki przebieg samych testow pada
+        if os.environ.get('DIKTILO_UI_ONLY') == 'pad':   # a quick run of only the gamepad tests
             await pad_tests(b); await deck_tests(b); await b.close(); return
-        if os.environ.get('DIKTILO_UI_ONLY') == 'dict':   # szybki przebieg samych testow Slownika (+ Tryby Deck, bo dzielą zakladki)
+        if os.environ.get('DIKTILO_UI_ONLY') == 'dict':   # a quick run of only the Vocabulary tests (+ Deck Modes, because they share tabs)
             pr = []; await deck_modes_tests(b, pr); check('tryby deck: kazda strona miesci sie w 1280x800', not pr, pr); await dict_tests(b); await b.close(); return
-        if os.environ.get('DIKTILO_UI_ONLY') == 'fidbek':   # szybki przebieg samych testow Fidbeka
+        if os.environ.get('DIKTILO_UI_ONLY') == 'fidbek':   # a quick run of only the Feedback tests
             await fidbek_tests(b); await b.close(); return
-        if os.environ.get('DIKTILO_UI_ONLY') == 'tikety':   # szybki przebieg samych testow aplikacji Tikety (TASK-86)
+        if os.environ.get('DIKTILO_UI_ONLY') == 'tikety':   # a quick run of only the Tikety app tests (TASK-86)
             await tikety_tests(b); await b.close(); return
-        if os.environ.get('DIKTILO_UI_ONLY') == 'settings':   # szybki przebieg samych testow Ustawien (Deck + desktop)
+        if os.environ.get('DIKTILO_UI_ONLY') == 'settings':   # a quick run of only the Settings tests (Deck + desktop)
             pr = []; await deck_settings_tests(b, pr); check('ustawienia deck: kazda strona miesci sie w 1280x800', not pr, pr); await b.close(); return
         pg = await fresh(b)
-        # ---------- logika walidacji ----------
+        # ---------- validation logic ----------
         r = await pg.evaluate("""() => {
           const V = Validate, base = {speaches_url:'http://x:1', model:'m', llm_endpoint:'', hotkey:'F9', hotkey_mode:'toggle', hotkey_backend:'auto',
             hotkey_max_recording_secs:120, hotkey_debounce_ms:30, paste_mode:'type', paste_shortcut:'ctrl_v', language:null, audio_device:null};
@@ -1997,7 +1997,7 @@ async def run():
         check('render_filename', r['fn'] == '2026-10-07_14-05-09-dzien-dobry.md' and r['fn2'] == 'n.txt', (r['fn'], r['fn2']))
         check('tryb: wymaga celu / nie uzywa / zly rodzaj', r['mode'] == ['save_target'] and r['mode2'] == ['save_target'] and r['mode3'] == ['save_target'], (r['mode'], r['mode2'], r['mode3']))
 
-        # ---------- mock + mapowanie bridge (komendy Rust) ----------
+        # ---------- mock + bridge mapping (Rust commands) ----------
         r = await pg.evaluate("""async () => {
           const out = {}, inv = (c, a) => MockBackend.invoke(c, a).then(v => ({v}), e => ({e}));
           let cfg = (await inv('get_config')).v; out.keyMasked = cfg.llm_api_key; out.keyNull = cfg.speaches_api_key; out.leak = JSON.stringify(cfg).includes('mock-secret');
@@ -2006,7 +2006,7 @@ async def run():
           res = await Bridge.setConfig({speaches_api_key: 'abc'}); cfg = await Bridge.getConfig(); out.newKey = cfg.speaches_api_key; out.leak3 = JSON.stringify(cfg).includes('abc');
           res = await Bridge.setConfig({speaches_api_key: null}); cfg = await Bridge.getConfig(); out.clearedKey = cfg.speaches_api_key;
           res = await Bridge.setConfig({llm_api_key: '***'}); out.starOk = res.ok;
-          // tryby
+          // modes
           let f = await Bridge.listModes(); out.modes0 = f.modes.length; out.def = f.default_mode;
           res = await Bridge.addMode({id: 'test1', name: 'Test', icon: '', output: 'paste', enhance: true}); out.add = res.ok && res.file.modes.length === out.modes0 + 1;
           res = await Bridge.addMode({id: 'test1', name: 'Dup', output: 'paste', enhance: false}); out.dup = res.errors.map(e => e.field + ':' + e.message);
@@ -2021,7 +2021,7 @@ async def run():
           res = await Bridge.addTarget({id: 'tg', name: 'T', type: 'url', template: 'https://a/b'}); out.tAdd = res.ok;
           res = await Bridge.removeTarget('tg'); out.tDel = res.ok && !res.file.targets.some(t => t.id === 'tg');
           res = await Bridge.reorderModes(['dziennik', 'esperanto', 'email', 'notatki', 'schowek', 'wklej']); out.order = res.file.modes.map(m => m.id).join(',');
-          // historia
+          // history
           out.count = await Bridge.historyCount(''); let p = await Bridge.historyList({offset: 0, limit: 5}); out.page = p.items.length; out.total = p.total; out.fields = Object.keys(p.items[0]).sort().join(',');
           p = await Bridge.historyList({query: 'ŻEBY ODPISAĆ', limit: 3}); out.foldHit = p.total > 0 && /żeby odpisać/i.test(p.items[0].final_text);
           p = await Bridge.historyList({query: 'zeby odpisac', limit: 3}); out.foldHit2 = p.total;
@@ -2042,7 +2042,7 @@ async def run():
         check('historia: szukanie bez wielkosci liter i diakrytykow', r['foldHit'] and r['foldHit2'] > 0 and r['cq'] == r['foldHit2'], r['foldHit2'])
         check('historia: usuniecie + not_found', r['afterHdel'] == 4999 and r['delNF'] == 'not_found')
 
-        # ---------- Ustawienia: UI ----------
+        # ---------- Settings: UI ----------
         pg = await fresh(b, 'settings')
         check('ustawienia: pola hasel typu password, puste', await pg.evaluate("[...document.querySelectorAll('input[type=password]')].every(i => i.value === '') && document.querySelectorAll('input[type=password]').length === 2"))
         n_inputs = await pg.evaluate("document.querySelectorAll('#main input, #main select, #main textarea, #main [role=switch]').length")
@@ -2061,17 +2061,17 @@ async def run():
         html = await pg.content()
         check('klucz: po zapisie pole puste, chip/placeholder "ustawiony", sekretu nie ma w DOM', 'sekretny-klucz-123' not in html and await key.input_value() == '' and 'Zapisany' in (await key.get_attribute('placeholder')))
         check('klucz: backend zwraca ***', await pg.evaluate("Bridge.getConfig().then(c => c.speaches_api_key)") == '***')
-        # przechwycenie skrotu
+        # capturing the shortcut
         await pg.get_by_role('button', name='Przechwyć').click(); await pg.keyboard.press('Control+Shift+KeyK'); await pg.wait_for_timeout(200)
         check('skrot: przechwycony i zapisany', await pg.evaluate("Bridge.getConfig().then(c => c.hotkey)") == 'Ctrl+Shift+K', await pg.evaluate("Bridge.getConfig().then(c => c.hotkey)"))
-        # zamiany
+        # replacements
         await pg.get_by_role('button', name='Dodaj zamianę').click()
         await pg.get_by_label('Oryginał 3').fill('foo'); await pg.get_by_label('Zamiennik 3').fill('Bar'); await pg.get_by_label('Zamiennik 3').dispatch_event('change'); await pg.wait_for_timeout(150)
         check('zamiany: dodana', await pg.evaluate("Bridge.getConfig().then(c => JSON.stringify(c.replacements[2]))") == '["foo","Bar"]')
-        # wklejanie: skrot nieaktywny poza ctrl_v
+        # pasting: the shortcut inactive except for ctrl_v
         dis = await pg.get_by_label('Skrót wklejania', exact=True).is_disabled()
         check('paste_shortcut wylaczony przy paste_mode=type', dis)
-        # F1 (TASK-57): pole wskazujace program (local_server_path) tylko do odczytu, mock odrzuca zmiane
+        # F1 (TASK-57): the field pointing to a program (local_server_path) read-only, the mock rejects a change
         srv = pg.locator('[data-field=local_server_path] input')
         check('chronione: local_server_path tylko do odczytu z wyjasnieniem',
               await srv.count() == 1 and await srv.get_attribute('readonly') is not None
@@ -2087,8 +2087,8 @@ async def run():
         check('chronione: mock odrzuca zmiane local_server_path (jak rdzen), nic nie zapisuje',
               r['ok'] is False and r['f'] == ['local_server_path'] and 'config.toml' in (r['msg'] or '') and r['after'] == r['before'] and r['engine'] == 'speaches', r)
         check('chronione: niezmieniona sciezka + przelaczenie silnika OK', r['sameOk'] and r['engine2'] == 'local', r)
-        # Audyt po TASK-57 (A1): audio_device -> `arecord -D`; ciagi ALSA tee/file wykonuja polecenia / nadpisuja pliki.
-        # Mock odrzuca je tym samym komunikatem co rdzen (config::AUDIO_DEVICE_MESSAGE), nic nie zapisuje.
+        # Audit after TASK-57 (A1): audio_device -> `arecord -D`; the ALSA tee/file strings execute commands / overwrite files.
+        # The mock rejects them with the same message as the core (config::AUDIO_DEVICE_MESSAGE), saves nothing.
         r = await pg.evaluate("""async () => {
           const before = (await Bridge.getConfig()).audio_device;
           const out = [];
@@ -2112,14 +2112,14 @@ async def run():
         eng = pg.locator('[data-field=engine] select')
         check('silnik: wybor speaches/local (select), lokalne pola edytowalne', await eng.count() == 1
               and await pg.locator('[data-field=local_model] input').get_attribute('readonly') is None)
-        # nieznane pole (nowszy rdzen) -> tylko do odczytu, bez edycji
+        # unknown field (a newer core) -> read-only, no editing
         await pg.evaluate("Bridge.setConfig({nowe_pole: 'x'}).then(() => App.show('settings'))")
         await pg.wait_for_selector('[data-field=nowe_pole]', timeout=5000)
         unk = pg.locator('[data-field=nowe_pole] input')
         check('nieznane pole: tylko do odczytu', await unk.count() == 1 and await unk.get_attribute('readonly') is not None, await unk.count())
         check('ustawienia: 0 bledow konsoli', pg.errs == [], pg.errs)
 
-        # ---------- Tryby: UI ----------
+        # ---------- Modes: UI ----------
         pg = await fresh(b, 'modes')
         check('tryby: 6 kart i 3 cele', await pg.locator('.mode-card').count() == 6 and await pg.locator('ul.list > li').count() == 3)
         await pg.get_by_role('button', name='Nowy tryb').first.click(); await pg.wait_for_timeout(150)
@@ -2137,7 +2137,7 @@ async def run():
         await pg.get_by_role('button', name='Usuń tryb').click(); check('usuwanie wymaga potwierdzenia', await pg.get_by_role('button', name='Potwierdź usunięcie').count() == 1)
         await pg.get_by_role('button', name='Potwierdź usunięcie').click(); await pg.wait_for_selector('.mode-card'); await pg.wait_for_timeout(100)
         check('tryb: usuniety, domyslny wraca', await pg.locator('.mode-card').count() == 6 and await pg.evaluate("Bridge.listModes().then(f => f.default_mode)") == 'wklej')
-        # cel zapisu
+        # save target
         await pg.get_by_role('button', name='Nowy cel zapisu').click(); await pg.wait_for_timeout(100)
         await pg.get_by_label('Nazwa', exact=True).fill('Test cel'); await pg.get_by_label('Szablon nazwy pliku').fill('{foo}')
         await pg.get_by_role('button', name='Zapisz', exact=True).click(); await pg.wait_for_timeout(100)
@@ -2148,12 +2148,12 @@ async def run():
         await pg.get_by_label('Katalog').fill('~/Dokumenty/diktilo')
         await pg.get_by_role('button', name='Zapisz', exact=True).click(); await pg.wait_for_selector('.mode-card'); await pg.wait_for_timeout(100)
         check('cel: dodany', await pg.locator('ul.list > li').count() == 4)
-        # usuniecie uzywanego celu -> komunikat
+        # deleting a used target -> a message
         await pg.locator('#edit-t-obsidian-inbox').click(); await pg.get_by_role('button', name='Usuń cel').click(); await pg.get_by_role('button', name='Potwierdź usunięcie').click(); await pg.wait_for_timeout(150)
         check('cel uzywany: komunikat z backendu', 'używany' in (await pg.locator('.form-error').inner_text()))
         check('tryby: 0 bledow konsoli', pg.errs == [], pg.errs)
 
-        # ---------- funkcje schowane (TASK-63.11): detektory, komponent, ekran Tryby ----------
+        # ---------- hidden features (TASK-63.11): detectors, component, the Modes screen ----------
         pg = await fresh(b)
         r = await pg.evaluate("""() => {
           const F = Features, D = F.detectors, mk = (o) => Object.assign({id:'a', name:'A', icon:'', output:'paste', enhance:true}, o);
@@ -2169,17 +2169,17 @@ async def run():
             nullSafe: [D.modes(null), D.saveTargets(undefined)]
           };
           F.reset(); out.def = [F.isEnabled('modes'), F.isEnabled('saveTargets'), F.hasExplicit('modes')];
-          out.mig1 = F.runMigrationOnce(file([mk(), mk({id:'b'})]), D);                     // modes tak, saveTargets nie
+          out.mig1 = F.runMigrationOnce(file([mk(), mk({id:'b'})]), D);                     // modes yes, saveTargets no
           out.afterMig = [F.isEnabled('modes'), F.isEnabled('saveTargets')];
           out.mig2 = F.runMigrationOnce(file([mk()], [{id:'t', type:'url', template:'https://x'}]), D);   // migracja tylko raz
           out.afterMig2 = F.isEnabled('saveTargets');
-          F.reset(); F.setEnabled('modes', false);                                           // jawna wartosc nie jest nadpisywana
+          F.reset(); F.setEnabled('modes', false);                                           // an explicit value is not overwritten
           out.mig3 = F.runMigrationOnce(file([mk(), mk({id:'b'})], [{id:'t', type:'file'}]), D);
           out.afterMig3 = [F.isEnabled('modes'), F.hasExplicit('modes'), F.isEnabled('saveTargets')];
           const ls = Object.keys(localStorage).filter(k => k.startsWith('diktilo.feature')).sort();
           out.keys = ls;
           F.reset();
-          // localStorage rzuca -> zapas w pamieci
+          // localStorage throws -> a fallback in memory
           const orig = Storage.prototype.setItem, origG = Storage.prototype.getItem;
           Storage.prototype.setItem = function () { throw new Error('zablokowane'); }; Storage.prototype.getItem = function () { throw new Error('zablokowane'); };
           try { F.setEnabled('modes', true); out.memFallback = F.isEnabled('modes') && F.hasExplicit('modes'); }
@@ -2194,7 +2194,7 @@ async def run():
               and r['keys'] == ['diktilo.feature.modes', 'diktilo.feature.saveTargets', 'diktilo.features.migrated.v1'], (r['mig3'], r['afterMig3'], r['keys']))
         check('features: localStorage rzuca -> zapas w pamieci', r['memFallback'])
 
-        # komponent: toggle (tresc leniwa, notka), collapsible (aria-expanded)
+        # component: toggle (lazy content, note), collapsible (aria-expanded)
         r = await pg.evaluate("""() => {
           const out = {}; let built = 0, toggled = [], changed = [];
           const g = UI.featureGate({ mode: 'toggle', title: 'Funkcja X', summary: 'Opis X', info: 'Info X', checked: false,
@@ -2236,18 +2236,18 @@ async def run():
         check('featureGate collapsible: expanded=true od razu', r['c3'] == ['true', True], r['c3'])
         check('featureGate: 0 bledow konsoli', pg.errs == [], pg.errs)
 
-        # ekran Tryby: swiezy profil + mock (6 trybow, 3 cele) -> migracja wlacza obie funkcje
+        # Modes screen: fresh profile + mock (6 modes, 3 targets) -> migration enables both features
         pg = await fresh(b, 'modes'); await pg.wait_for_selector('.mode-card')
         check('tryby: swiezy profil -> migracja wlacza Tryby i Cele zapisu', await pg.evaluate("[Features.isEnabled('modes'), Features.isEnabled('saveTargets'), localStorage.getItem('diktilo.features.migrated.v1')]") == [True, True, '1'])
         check('tryby: bramki pokazuja stan wlaczony', await pg.locator('#gate-modes').get_attribute('aria-checked') == 'true' and await pg.locator('#gate-targets').get_attribute('aria-checked') == 'true')
-        # reczne wylaczenie Celow zapisu: sekcja znika, dane zostaja (PC-005)
+        # manual disabling of Save targets: the section disappears, data stays (PC-005)
         await pg.locator('#gate-targets').click(); await pg.wait_for_timeout(100)
         check('cele zapisu: wylaczone -> lista ukryta, notka, tryby nadal widoczne',
               not await pg.locator('ul.list').is_visible() and 'Wyłączone — ustawienia zachowane' in await pg.locator('.feature-note:visible').inner_text() and await pg.locator('.mode-card').count() == 6)
         check('cele zapisu: dane w pliku zostaja, flaga zapisana', await pg.evaluate("Bridge.listModes().then(f => f.targets.length)") == 3 and await pg.evaluate("localStorage.getItem('diktilo.feature.saveTargets')") == '0')
         await pg.locator('#gate-targets').click(); await pg.wait_for_timeout(100)
         check('cele zapisu: ponowne wlaczenie przywraca liste (3)', await pg.locator('ul.list > li').count() == 3)
-        # wylaczenie Trybow: karta z opisem i przelacznik, brak listy; edytor trybu niezalezny
+        # disabling Modes: a card with a description and a switch, no list; the mode editor independent
         await pg.locator('#gate-modes').click(); await pg.wait_for_timeout(150)
         check('tryby: wylaczone -> brak kart i celow, karta z opisem i przelacznikiem',
               await pg.locator('.mode-card').count() == 0 and await pg.locator('#gate-targets').count() == 0 and 'skrót klawiszowy' in await pg.locator('.feature-summary').inner_text()
@@ -2257,11 +2257,11 @@ async def run():
               and await pg.evaluate("Bridge.listModes().then(f => f.modes.length + ',' + f.targets.length)") == '6,3')
         await pg.locator('#gate-modes').click(); await pg.wait_for_selector('.mode-card'); await pg.wait_for_timeout(100)
         check('tryby: ponowne wlaczenie przywraca widok (6 kart, 3 cele)', await pg.locator('.mode-card').count() == 6 and await pg.locator('ul.list > li').count() == 3)
-        # edytor trybu dziala niezaleznie od bramek
+        # the mode editor works independently of the gates
         await pg.evaluate("Features.setEnabled('saveTargets', false)")
         await pg.locator('#edit-notatki').click(); await pg.wait_for_timeout(100)
         check('edytor trybu: dziala przy wylaczonych Celach zapisu (lista celow w selekcie)', await pg.get_by_label('Cel zapisu', exact=True).locator('option').count() >= 2)
-        # swiezy profil + plik z jednym czystym trybem: obie funkcje zostaja wylaczone (domyslne jak macOS)
+        # fresh profile + a file with a single clean mode: both features stay disabled (default as macOS)
         pg2 = await fresh(b, 'start')
         await pg2.evaluate("""() => { Bridge.listModes = () => Promise.resolve({default_mode: 'wklej', modes: [{id: 'wklej', name: 'Wklej', icon: '📋', output: 'paste', enhance: true}], targets: []}); }""")
         await pg2.evaluate("App.show('modes', false)"); await pg2.wait_for_selector('#gate-modes'); await pg2.wait_for_timeout(100)
@@ -2270,19 +2270,19 @@ async def run():
         await pg2.locator('#gate-modes').click(); await pg2.wait_for_selector('.mode-card'); await pg2.wait_for_timeout(100)
         check('tryby: wlaczone recznie -> jeden tryb, Cele zapisu nadal wylaczone (notka)', await pg2.locator('.mode-card').count() == 1 and await pg2.locator('#gate-targets').get_attribute('aria-checked') == 'false'
               and await pg2.locator('ul.list').count() == 0)
-        # nawigacja klawiatura: przelacznik osiagalny strzalkami/Tab i przelaczany Spacja
+        # keyboard navigation: the switch reachable with arrows/Tab and toggled with Space
         await pg2.locator('#gate-targets').focus(); await pg2.keyboard.press('Space'); await pg2.wait_for_timeout(100)
         check('bramka: Spacja przelacza (klawiatura/pad), lista celow sie odslania', await pg2.locator('#gate-targets').get_attribute('aria-checked') == 'true' and await pg2.locator('ul.list').is_visible())
         check('funkcje schowane (ekran Tryby): 0 bledow konsoli', pg.errs == [] and pg2.errs == [], (pg.errs, pg2.errs))
 
-        # ---------- Historia: UI + wydajnosc ----------
+        # ---------- History: UI + performance ----------
         pg = await fresh(b, 'history'); await pg.wait_for_selector('.hrow')
         first_ms = await pg.evaluate("document.querySelector('.screen.hist').dataset.firstRenderMs")
         nodes = await pg.evaluate("document.querySelectorAll('.hist-spacer > *').length")
         check('historia: pierwszy render', int(first_ms) < 300, first_ms + ' ms')
         check('historia: wirtualizacja (malo wezlow DOM)', nodes < 60, nodes)
         check('historia: licznik 5000', '5000' in await pg.locator('.screen-header .chip').inner_text())
-        # przewijanie: pomiar klatek
+        # scrolling: frame measurement
         perf = await pg.evaluate("""async () => {
           const sc = document.querySelector('.hist-scroll'), frames = []; let last = performance.now(), run = true, maxNodes = 0;
           const tick = () => { const n = performance.now(); frames.push(n - last); last = n; maxNodes = Math.max(maxNodes, document.querySelectorAll('.hist-spacer > *').length); if (run) requestAnimationFrame(tick); };
@@ -2295,14 +2295,14 @@ async def run():
         print('PERF przewijanie 600 klatek:', json.dumps(perf))
         check('historia: przewijanie bez zacinan (p95 < 34 ms, max < 120 ms)', perf['p95'] < 34 and perf['max'] < 120, perf)
         check('historia: DOM nadal maly po przewijaniu', perf['maxNodes'] < 70, perf['maxNodes'])
-        # doczytanie do konca
+        # loading through to the end
         await pg.evaluate("document.querySelector('.hist-scroll').scrollTop = 1e9"); 
         for _ in range(40):
             await pg.wait_for_timeout(100)
             if await pg.evaluate("document.querySelector('.hist-foot').textContent === ''"): break
             await pg.evaluate("document.querySelector('.hist-scroll').scrollTop = 1e9")
         check('historia: doczytanie wszystkich 5000 przy przewijaniu', await pg.evaluate("document.querySelector('.hist-foot').textContent === ''"), await pg.evaluate("document.querySelector('.hist-foot').textContent"))
-        # klawiatura
+        # keyboard
         await pg.evaluate("document.querySelector('.hist-scroll').scrollTop = 0"); await pg.wait_for_timeout(100)
         await pg.locator('.hrow').first.focus(); await pg.keyboard.press('ArrowDown'); await pg.keyboard.press('ArrowDown'); await pg.wait_for_timeout(100)
         check('historia: strzalki zmieniaja wybor (posinset 3)', await pg.evaluate("document.activeElement.getAttribute('aria-posinset')") == '3' and await pg.evaluate("document.activeElement.getAttribute('aria-selected')") == 'true')
@@ -2310,7 +2310,7 @@ async def run():
         check('historia: End -> ostatni wczytany wiersz', int(await pg.evaluate("document.activeElement.getAttribute('aria-posinset')")) >= 200)
         await pg.keyboard.press('Home'); await pg.wait_for_timeout(100)
         check('historia: Home -> pierwszy', await pg.evaluate("document.activeElement.getAttribute('aria-posinset')") == '1')
-        # szukanie
+        # search
         t0 = await pg.evaluate("performance.now()")
         await pg.fill('#hist-search', 'ŻEBY ODPISAC'); await until(pg, "document.querySelector('.screen-header .chip').textContent.includes('Znaleziono')")
         dt = await pg.evaluate("performance.now()") - t0
@@ -2320,12 +2320,12 @@ async def run():
         await pg.fill('#hist-search', 'zzzzqqxx'); await pg.wait_for_selector('.hist-empty:not([hidden])')
         check('historia: pusty wynik', 'Brak wyników' in await pg.locator('.hist-empty').inner_text())
         await pg.fill('#hist-search', ''); await pg.wait_for_selector('.hrow')
-        # podglad, kopiuj, usun
+        # preview, copy, delete
         await pg.locator('.hrow').nth(1).click(); await pg.wait_for_timeout(100)
         txt = await pg.locator('.hist-text').inner_text(); await pg.get_by_role('radio', name='Surowy').click()
         check('podglad: surowy rozni sie od koncowego', (await pg.locator('.hist-text').inner_text()) != txt)
-        # F8: UI.copy pokazuje toast dopiero po (od)rzuceniu clipboard.writeText (mikrozadanie) —
-        # uprawnienie clipboard-write dla kontekstu + czekanie na element zamiast natychmiastowego sprawdzenia
+        # F8: UI.copy shows the toast only after clipboard.writeText is (re)solved (a microtask) —
+        # the clipboard-write permission for the context + waiting for the element instead of an immediate check
         await pg.get_by_role('button', name='Kopiuj tekst').click()
         try: await pg.wait_for_selector('.toast', state='attached', timeout=5000); toast_ok = True
         except Exception: toast_ok = False
@@ -2333,13 +2333,13 @@ async def run():
         await pg.get_by_role('button', name='Usuń wpis').click(); await pg.get_by_role('button', name='Potwierdź usunięcie').click(); await pg.wait_for_timeout(300)
         check('usun: licznik 4999 (po dotychczasowym 5000)', '4999' in await pg.locator('.screen-header .chip').inner_text() or '4 999' in await pg.locator('.screen-header .chip').inner_text(), await pg.locator('.screen-header .chip').inner_text())
         check('historia: 0 bledow konsoli', pg.errs == [], pg.errs)
-        # waski ekran: bez poziomego scrolla
+        # narrow screen: no horizontal scroll
         await pg.set_viewport_size({'width': 820, 'height': 700}); await pg.wait_for_timeout(200)
         check('waskie okno 820: brak poziomego scrolla', await pg.evaluate("document.documentElement.scrollWidth <= window.innerWidth"))
         for v in ['settings', 'modes', 'start']:
             await pg.goto(U + '#' + v); await pg.reload(); await pg.wait_for_timeout(400)
             check(f'{v} 1280x800/820: brak poziomego scrolla', await pg.evaluate("document.documentElement.scrollWidth <= window.innerWidth"))
-        # mapowanie bridge -> komendy Rust w trybie Tauri (atrapa window.__TAURI__)
+        # bridge mapping -> Rust commands in Tauri mode (a window.__TAURI__ stub)
         ctx = await b.new_context(); pg = await ctx.new_page()
         await pg.add_init_script('''window.__calls = []; window.__TAURI__ = { core: { invoke: async (cmd, args) => { window.__calls.push([cmd, args]);
           if (cmd === 'get_config') return { speaches_url: 'http://a', model: 'm', llm_api_key: '***', speaches_api_key: null, hotkey: 'F9' };
@@ -2366,7 +2366,7 @@ async def run():
         check('tauri: not_found -> komunikat', r['rm']['ok'] is False and r['rm']['message'] == 'cel zapisu x')
         check('tauri: historia z query -> history_search', calls['history_search'] == {'query': 'q', 'offset': 5, 'limit': 10} and r['cnt'] == 7)
         await ctx.close()
-        # prefers-reduced-motion: brak przejsc
+        # prefers-reduced-motion: no transitions
         ctx = await b.new_context(viewport={'width': 1280, 'height': 800}, reduced_motion='reduce'); pg = await ctx.new_page()
         await pg.goto(U + '#modes'); await pg.wait_for_selector('.mode-card')
         td = await pg.evaluate("[getComputedStyle(document.querySelector('.btn')).transitionDuration, getComputedStyle(document.querySelector('.switch')).transitionDuration]")

@@ -1,4 +1,4 @@
-//! Rdzeń Diktilo dla Linuksa (`diktilo-core`): moduły demona + API dla GUI (TASK-47).
+//! Diktilo core for Linux (`diktilo-core`): daemon modules + API for the GUI (TASK-47).
 
 pub mod api;
 pub mod app;
@@ -13,6 +13,7 @@ pub mod fidbek_okno;
 pub mod focus;
 pub mod history;
 pub mod hotkey;
+pub mod lang;
 pub mod local_engine;
 pub mod longform;
 pub mod media;
@@ -21,10 +22,13 @@ pub mod modes;
 pub mod overlay;
 pub mod paste;
 pub mod paths;
+pub mod pole;
 pub mod realtime;
 pub mod recordings;
 pub mod remote;
+pub mod setup;
 pub mod spawn_util;
 pub mod stato;
+pub mod tiketilo;
 pub mod util;
 pub mod vocabulary;

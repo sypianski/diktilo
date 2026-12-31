@@ -1,6 +1,6 @@
-// Backend MOCK: dane przykladowe i symulowany strumien zdarzen. Uzywany, gdy brak window.__TAURI__.
+// MOCK backend: sample data and a simulated event stream. Used when there is no window.__TAURI__.
 (function () {
-  if (window.__TAURI__ && window.__TAURI__.core && window.__TAURI__.event) return;   // w Tauri dane daje rdzen; MOCK nie generuje nic
+  if (window.__TAURI__ && window.__TAURI__.core && window.__TAURI__.event) return;   // in Tauri the core supplies the data; MOCK generates nothing
   var seed = 42;
   function rnd() { seed = (seed * 1664525 + 1013904223) % 4294967296; return seed / 4294967296; }
   function pick(a) { return a[Math.floor(rnd() * a.length)]; }
@@ -17,7 +17,7 @@
     'Nowa wersja klienta działa stabilnie, zostały drobne poprawki w interfejsie.',
     'Notatka z lektury: autor przesuwa akcent z kolekcji na praktykę kopistów.'
   ];
-  // ---- dane w ksztalcie rdzenia Rust (modes.rs, history.rs, config.rs) ----
+  // ---- data shaped like the Rust core (modes.rs, history.rs, config.rs) ----
   var HOME = '/home/deck';
   var MODES_FILE = {
     default_mode: 'wklej',
@@ -38,7 +38,7 @@
   var SECRETS = { llm_api_key: 'sk-or-v1-mock-secret', speaches_api_key: null };
 
   var now = Date.now();
-  var HISTORY = [], HCOUNT = 5000;   // od najnowszych; 5000 wpisow do testu wydajnosci
+  var HISTORY = [], HCOUNT = 5000;   // newest first; 5000 entries for the performance test
   var MODE_IDS = MODES_FILE.modes.map(function (m) { return m.id; });
   var t0 = now;
   for (var i = 0; i < HCOUNT; i++) {
@@ -54,26 +54,26 @@
     });
   }
 
-  // Config 1:1 z config.rs (Option -> null); *_api_key maskowane. version/finish_chips to dodatki UI (poza Config; w Tauri z osobnej komendy).
+  // Config 1:1 with config.rs (Option -> null); *_api_key masked. version/finish_chips are UI additions (outside Config; in Tauri from a separate command).
   var CONFIG = {
     speaches_url: 'http://100.64.0.10:8000', model: 'Systran/faster-whisper-small',
     llm_endpoint: 'https://openrouter.ai/api/v1', llm_model: 'openai/gpt-4o-mini', llm_api_key: '***', speaches_api_key: null,
     hotkey: 'Ctrl+Alt+Space', hotkey_mode: 'push_to_talk', hotkey_backend: 'auto', hotkey_max_recording_secs: 120, hotkey_debounce_ms: 30,
     prewarm_enabled: true, audio_device: null, llm_system_prompt: null,
-    filler_words: ['yyy', 'eee', 'no więc', 'znaczy'], text_formatting: true, replacements: [['kopiuj, kopi uj', 'Kopiuj'], ['myvps chaldun', 'Ibn Chaldūn']],
-    vocabulary: ['Herdr', 'KOReader', 'Syncthing'],   // TASK-59.9.1 (vocabulary_file jest chronione, mock go nie ma)
+    filler_words: ['yyy', 'eee', 'no więc', 'znaczy'], text_formatting: true, replacements: [['kopiuj, kopi uj', 'Kopiuj'], ['ibn chaldun', 'Ibn Chaldūn']],
+    vocabulary: ['Herdr', 'KOReader', 'Syncthing'],   // TASK-59.9.1 (vocabulary_file is protected, the mock does not have it)
     paste_mode: 'type', paste_shortcut: 'ctrl_v', language: 'pl',
-    feedback: 'notify',   // pole z TASK-50 (opcjonalne dla UI)
+    feedback: 'notify',   // field from TASK-50 (optional for the UI)
     pad_buttons_file: null,   // TASK-49
     engine: 'speaches', local_server_path: '/home/linuxbrew/.linuxbrew/bin/whisper-server', local_model: '~/.local/share/diktilo/ggml-large-v3-turbo-q5_0.bin',
     local_threads: 6, local_port: 18080, local_idle_secs: 300, silence_peak: 600   // TASK-48
   };
-  // Pola chronione (config::PROTECTED_FIELDS, F1/TASK-57): wskazuja program do uruchomienia — rdzen odrzuca kazda zmiane z GUI.
+  // Protected fields (config::PROTECTED_FIELDS, F1/TASK-57): they point to a program to run — the core rejects every change from the GUI.
   var PROTECTED = ['local_server_path', 'vocabulary_file', 'app_bridge_dir'];
   var PROTECTED_MSG = 'to pole wskazuje program albo plik czytany przez demona — zmień je ręcznie w ~/.config/diktilo/config.toml';
   var UI_EXTRAS = {
     version: '0.2.2',
-    // zakonczenia nagrania pokazywane w panelu (chipy); icon = nazwa symbolu SVG, keys = etykiety Ctrl/Alt/Super
+    // recording endings shown in the panel (chips); icon = SVG symbol name, keys = Ctrl/Alt/Super labels
     finish_chips: [
       { id: 'copy', icon: 'copy', keys: 'Ctrl+Alt+C', label: 'Kopiuj do schowka' },
       { id: 'paste', icon: 'paste', keys: 'Ctrl+Alt+V', label: 'Wklej w aktywnym oknie' },
@@ -90,7 +90,7 @@
   function setState(s) { state = s; emit('state', { state: s }); svcFollow(s); }
   function clearTimers() { timers.forEach(clearInterval); timers.forEach(clearTimeout); timers = []; }
 
-  // ---- usluga diktilo.service (TASK-65.1/65.4): ?service=stopped|running|recording|nobridge|waiting; brak = okno z wlasnym demonem (desktop jak dotad) ----
+  // ---- the diktilo.service service (TASK-65.1/65.4): ?service=stopped|running|recording|nobridge|waiting; none = a window with its own daemon (desktop as before) ----
   var SVC_MODE = (function () { try { return new URLSearchParams(location.search).get('service'); } catch (e) { return null; } })();
   var SERVICE = SVC_MODE ? {
     interface: true, forced: true, running: SVC_MODE !== 'stopped', starting: false, pid: SVC_MODE === 'stopped' ? null : 4242,
@@ -100,7 +100,7 @@
   var svcTimer = null, ACT = { idle: 'idle', recording: 'recording', processing: 'processing', done: 'done', error: 'error' };
   function svc(patch) { Object.keys(patch || {}).forEach(function (k) { SERVICE[k] = patch[k]; }); emit('service', clone(SERVICE)); }
   function svcBusy() { return SERVICE.activity === 'recording' || SERVICE.activity === 'processing'; }
-  // jak ApplyMachine w glue: restart dopiero, gdy usluga nie nagrywa i nie rozpoznaje
+  // like ApplyMachine in glue: restart only when the service is neither recording nor recognizing
   function svcTryApply() {
     if (SERVICE.apply !== 'waiting' || !SERVICE.running || svcBusy() || svcTimer) return;
     svcTimer = setTimeout(function () {
@@ -128,14 +128,14 @@
       var rec = { id: '01J' + String(Date.now()).padStart(10, '0') + 'LIVE', time: new Date().toISOString(), raw_text: final.toLowerCase().replace(/[.,]/g, ''), final_text: final,
         mode: mode, duration_secs: 4.2, language: 'pl', source: 'realtime' };
       HISTORY.unshift(rec);
-      // zdarzenie 'result' zostaje w ksztalcie z TASK-52 (raw/final/duration_s); mapowanie z Event::Result rdzenia robi bridge (TASK-46/55)
+      // the 'result' event keeps the shape from TASK-52 (raw/final/duration_s); the mapping from the core's Event::Result is done by the bridge (TASK-46/55)
       emit('result', { raw: rec.raw_text, final: final, source: 'realtime', duration_s: 4.2, mode: mode });
       setState('done');
-      timers.push(setTimeout(function () { setState('idle'); }, 2800));   // panel pokazuje podglad ok. 2,8 s
+      timers.push(setTimeout(function () { setState('idle'); }, 2800));   // the panel shows the preview for about 2.8 s
     }, 1400));
   }
   var ERROR_MSG = 'Nie udało się połączyć z serwerem rozpoznawania mowy. Sprawdź połączenie z siecią i spróbuj ponownie.';
-  // Symulacja pelnych cykli dla panelu/ekranu Start: 'cycle' (idle>recording>processing>done>idle), 'error'.
+  // Simulation of full cycles for the panel/Start screen: 'cycle' (idle>recording>processing>done>idle), 'error'.
   function simulate(kind) {
     startRec();
     if (kind === 'error') {
@@ -149,11 +149,11 @@
   }
   function cancelRec() { clearTimers(); emit('level', { rms: 0 }); setState('idle'); }
 
-  // ---- komendy w ksztalcie API rdzenia Rust (Core::*); bledy jak CommandError {kind, detail} ----
+  // ---- commands shaped like the Rust core API (Core::*); errors like CommandError {kind, detail} ----
   function clone(x) { return JSON.parse(JSON.stringify(x)); }
   function invalid(errs) { var e = { kind: 'invalid', detail: errs }; throw e; }
   function notFound(what) { throw { kind: 'not_found', detail: what }; }
-  // jak hotkey::label::hotkey_label w rdzeniu (TASK-65.3): pad -> przyciski pada (przykladowy przyciski.json z Decka), inaczej skrot z configu
+  // like hotkey::label::hotkey_label in the core (TASK-65.3): pad -> gamepad buttons (a sample przyciski.json from the Deck), otherwise the shortcut from the config
   function hotkeyLabel(c) {
     if (c.hotkey_backend === 'pad') return { kind: 'pad', label: 'View + Menu na padzie' };
     var h = (c.hotkey || '').trim();
@@ -165,7 +165,7 @@
     var hk = hotkeyLabel(c); c.hotkey_kind = hk.kind; c.hotkey_label = hk.label;
     return c;
   }
-  // zapis ModesFile z walidacja calosci (jak ModesStore::modify); przy bledzie nic sie nie zmienia
+  // saving ModesFile with validation of the whole (like ModesStore::modify); on error nothing changes
   function modify(fn) {
     var draft = clone(MODES_FILE); fn(draft);
     var errs = Validate.validateModesFile(draft, HOME); if (errs.length) invalid(errs);
@@ -182,13 +182,13 @@
     return { items: clone(all.slice(offset || 0, (offset || 0) + (limit || 50))), total: all.length };
   }
 
-  // fidbek z oknem: zaślepka miniatury (szare tło z ukośną linią) i stan wysyłki
-  // ?fidbek=noshot (brak zrzutu) | nolib (fidbek_send zawodzi: brak folderu biblioteki) | przeglad (tryb przeglądu) | propozycje / fail / slow (odpowiedzi
-  // serwera — dziś tylko w przeglądzie: popup z TASK-90 po wysyłce się zamyka); ?clipboard=fail (komenda kopiowania zawodzi)
+  // feedback with a window: a thumbnail placeholder (a grey background with a diagonal line) and the sending state
+  // ?fidbek=noshot (no screenshot) | nolib (fidbek_send fails: no library folder) | przeglad (review mode) | propozycje / fail / slow (server
+  // replies — today only in the review: the TASK-90 popup closes after sending); ?clipboard=fail (the copy command fails)
   var FB_MODE = (function () { try { return new URLSearchParams(location.search).get('fidbek'); } catch (e) { return null; } })();
   var CLIP_FAIL = (function () { try { return new URLSearchParams(location.search).get('clipboard') === 'fail'; } catch (e) { return false; } })();
   var FIDBEK_SENT = null;
-  // ?fidbek=propozycje: serwer odpowiada propozycjami tiketów (3), a po fidbek_approve zakłada wybrane; bez niego jeden tiket od razu (stary serwer)
+  // ?fidbek=propozycje: the server replies with ticket proposals (3), and after fidbek_approve creates the chosen ones; without it a single ticket right away (old server)
   var FB_PROPOSALS = [
     { title: 'Przycisk Pobierz jest za mały', description: 'Na ekranie Pobieranie przycisk jest trudny do trafienia palcem na Decku.', kind: 'blad' },
     { title: 'Dodać filtr po kanale', description: 'Lista filmów powinna dać się zawęzić do jednego kanału.', kind: 'pomysl' },
@@ -196,12 +196,12 @@
   var FIDBEK = { active: true, id: '1794150000-deck-aa11bb', app: 'steamdeck', widok: 'Konsole', zrzut: true,
     podglad: 'data:image/svg+xml;utf8,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="320" height="200"><rect width="320" height="200" fill="#8a8378"/><path d="M0 200L320 0" stroke="#fbf4e8" stroke-width="6"/></svg>') };
   if (FB_MODE === 'noshot') { FIDBEK.zrzut = false; FIDBEK.podglad = null; }
-  // ?fidbek=przeglad: tryb przeglądu (przytrzymanie skrótu) — uwaga już wysłana przez demona, okno od razu czeka na jej propozycje
+  // ?fidbek=przeglad: review mode (holding the shortcut) — the note was already sent by the daemon, the window immediately waits for its proposals
   var FB_PROP = FB_MODE === 'propozycje' || FB_MODE === 'przeglad';
   window.__fbDismissed = []; window.__fbMarkers = [];
   if (FB_MODE === 'przeglad') { FIDBEK.zrzut = false; FIDBEK.podglad = null; FIDBEK.widok = ''; FIDBEK.tryb = 'przeglad'; FIDBEK_SENT = { id: FIDBEK.id, text: '', with_shot: false, polls: 0 }; }
 
-  // --- aplikacja Tikety (tikety.html, TASK-86): lista uwag z fidbeku; ?tikety=pusto | blad | wolno ---
+  // --- the Tikety (Tickets) app (tikety.html, TASK-86): a list of notes from feedback; ?tikety=pusto | blad | wolno ---
   var TK_MODE = (function () { try { return new URLSearchParams(location.search).get('tikety'); } catch (e) { return null; } })();
   var TK_NOW = 1794150000;
   var TK_SHOT = 'data:image/svg+xml;utf8,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="800"><rect width="1280" height="800" fill="#2b2a28"/><rect x="60" y="60" width="1160" height="80" fill="#8a8378"/><rect x="60" y="180" width="560" height="560" fill="#4a4741"/><path d="M0 800L1280 0" stroke="#fbf4e8" stroke-width="8"/></svg>');
@@ -227,8 +227,8 @@
   var TK_SHOTS = {}; TK.forEach(function (f) { if (f.zrzut) TK_SHOTS[f.id] = TK_SHOT; });
   var TK_REQ = {}; var TK_SEQ = 0;
   window.__tkRequests = [];
-  var TK_HIDDEN = []; window.__tkDismissed = TK_HIDDEN;   // odrzucone uwagi (jak znaczniki odrzucone-<id> w katalogu stanu)
-  function tkLocal() {   // lista lokalna: bez transkrypcji i statusów (jak tikety::list_local)
+  var TK_HIDDEN = []; window.__tkDismissed = TK_HIDDEN;   // rejected notes (like the odrzucone-<id> markers in the state directory)
+  function tkLocal() {   // local list: without transcription and statuses (like tikety::list_local)
     return { lokalne: true, odrzucone: TK_HIDDEN.slice(), fidbeki: TK.filter(function (f) { return TK_HIDDEN.indexOf(f.id) < 0; }).sort(function (a, b) { return b.t - a.t; }).map(function (f) {
       var c = clone(f); delete c.tekst; delete c.widok; delete c.zrzut; c.lokalne = true;
       c.tikety = c.tikety.map(function (t) { delete t.status; delete t.edytowalny; return t; }); return c; }) };
@@ -250,19 +250,19 @@
       return commands.get_service();
     },
     get_state: function () { return { state: state }; },
-    // TASK-80: podgląd „Auto” na Decku w przeglądarce: ?ui=deck&term=dark|light; bez parametru = nie wiadomo (jak demon bez Konsole)
+    // TASK-80: the "Auto" preview on the Deck in a browser: ?ui=deck&term=dark|light; no parameter = unknown (like the daemon without Konsole)
     terminal_theme: function () {
-      var q = null; try { q = new URLSearchParams(location.search).get('term'); } catch (e) { /* stary silnik */ }
+      var q = null; try { q = new URLSearchParams(location.search).get('term'); } catch (e) { /* old engine */ }
       return { dark: q === 'dark' ? true : q === 'light' ? false : null };
     },
     get_config: function () { return maskedConfig(); },
     set_config: function (a) {
       var cfg = clone(a.config || {}), errs;
-      // jak Core::set_config: zmiana pola chronionego -> blad pola, nic nie jest zapisywane
+      // like Core::set_config: a change of a protected field -> a field error, nothing is saved
       errs = PROTECTED.filter(function (k) { return k in cfg && JSON.stringify(cfg[k]) !== JSON.stringify(CONFIG[k]); })
         .map(function (k) { return { field: k, message: PROTECTED_MSG }; });
       if (errs.length) invalid(errs);
-      Object.keys(SECRETS).forEach(function (k) {   // Config::unmask_from: "***" = zachowaj zapisany
+      Object.keys(SECRETS).forEach(function (k) {   // Config::unmask_from: "***" = keep the saved one
         if (cfg[k] === '***') cfg[k] = SECRETS[k]; else if (cfg[k] === '') cfg[k] = null;
       });
       errs = Validate.validateConfig(cfg, { strictMask: true });
@@ -292,7 +292,7 @@
       });
     },
     set_default_mode: function (a) { return modify(function (f) { if (!f.modes.some(function (m) { return m.id === a.id; })) notFound('tryb ' + a.id); f.default_mode = a.id; }); },
-    // tylko MOCK: Rust nie ma jeszcze komendy zmiany kolejnosci (patrz README: Bridge.caps.reorder)
+    // MOCK only: Rust does not have a reorder command yet (see README: Bridge.caps.reorder)
     reorder_modes: function (a) {
       return modify(function (f) { f.modes = a.ids.map(function (id) { return f.modes.filter(function (m) { return m.id === id; })[0]; }).filter(Boolean); });
     },
@@ -322,14 +322,14 @@
       var i = HISTORY.findIndex(function (h) { return h.id === a.id; }); if (i < 0) notFound('wpis historii ' + a.id);
       HISTORY.splice(i, 1); return null;
     },
-    // fidbek z oknem (fidbek.html): w MOCK zawsze czeka jeden fidbek z miniaturą-zaślepką
+    // feedback with a window (fidbek.html): in MOCK one feedback with a placeholder thumbnail is always waiting
     fidbek_pending: function () { return FIDBEK ? clone(FIDBEK) : { active: false }; },
     fidbek_send: function (a) {
       if (!FIDBEK) throw { kind: 'failed', detail: 'brak oczekującego fidbeku (wygasł albo już wysłany)' };
       if (String(a.text || '').trim().length < 3) throw { kind: 'invalid', detail: [{ field: 'text', message: 'uwaga musi mieć co najmniej 3 znaki' }] };
       if (FB_MODE === 'nolib') throw { kind: 'failed', detail: 'brak folderu biblioteki /home/deck/video/YouTube/.spektilo' };
       var id = FIDBEK.id; FIDBEK_SENT = { id: id, text: a.text, with_shot: a.with_shot, sesja: !!a.sesja, polls: 0 }; FIDBEK = null;
-      window.__fbMarkers.push(id);   // Rust zostawia znacznik fidbek-okno-wyslane-<id> dla demona (wynik w powiadomieniu)
+      window.__fbMarkers.push(id);   // Rust leaves the marker fidbek-okno-wyslane-<id> for the daemon (the result goes in a notification)
       return { id: id };
     },
     fidbek_approve: function (a) {
@@ -352,7 +352,7 @@
     },
     fidbek_dismiss: function (a) { window.__fbDismissed.push(a.id); return null; },
     fidbek_close: function () { FIDBEK = null; return null; },
-    // aplikacja Tikety (TASK-86); odpowiedzi po 2 odpytaniach, ?tikety=wolno = nigdy, ?tikety=blad = błąd serwera
+    // the Tikety app (TASK-86); replies after 2 polls, ?tikety=wolno = never, ?tikety=blad = a server error
     tikety_lista: function () { return tkLocal(); },
     tikety_odswiez: function () { return tkRequest({ typ: 'fidbek_lista', limit: 30 }); },
     tikety_odpowiedz: function (a) {
@@ -360,7 +360,7 @@
       if (TK_MODE === 'wolno' || ++r.polls < 2) return { state: 'pending' };
       if (TK_MODE === 'blad') return { state: 'failed', opis: 'serwer zwrócił błąd', kod: 'blad' };
       var b = r.body;
-      if (b.typ === 'fidbek_anuluj') {   // serwer archiwizuje tiket: znika z backlogu, uwaga zostaje (bez tiketu)
+      if (b.typ === 'fidbek_anuluj') {   // the server archives the ticket: it disappears from the backlog, the note stays (without a ticket)
         var hitA = null; TK.forEach(function (x) { if (x.app === b.app) x.tikety.forEach(function (t) { if (t.tiket === b.tiket) hitA = { f: x, t: t }; }); });
         if (!hitA) return { state: 'failed', opis: 'nie ma tiketu ' + b.tiket, kod: 'brak' };
         hitA.f.tikety = hitA.f.tikety.filter(function (t) { return t !== hitA.t; });
@@ -413,18 +413,18 @@
     tikety_zrzut: function (a) { return TK_SHOTS[a.id] ? { available: true, podglad: TK_SHOTS[a.id] } : { available: false }; },
     tikety_puls: function () { window.MockBackend.pulses = (window.MockBackend.pulses || 0) + 1; return null; },
     tikety_wyjdz: function () { window.MockBackend.exited = (window.MockBackend.exited || 0) + 1; return null; },
-    // tylko MOCK: "Kopiuj tekst" (rdzen nie ma jeszcze komendy; Bridge.caps.clipboard). Zapamietuje tekst w MockBackend.lastClipboard
-    // (testy) i probuje tez prawdziwego schowka; ?clipboard=fail udaje blad komendy (UI wraca wtedy do navigator.clipboard).
+    // MOCK only: "Kopiuj tekst" (Copy text) (the core has no command for it yet; Bridge.caps.clipboard). Remembers the text in MockBackend.lastClipboard
+    // (tests) and also tries the real clipboard; ?clipboard=fail simulates a command error (the UI then falls back to navigator.clipboard).
     copy_to_clipboard: function (a) {
       if (CLIP_FAIL) throw { kind: 'failed', detail: 'schowek niedostępny' };
       window.MockBackend.lastClipboard = String(a.text || '');
-      try { if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(a.text).catch(function () {}); } catch (e) { /* bez schowka systemowego */ }
+      try { if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(a.text).catch(function () {}); } catch (e) { /* without the system clipboard */ }
       return null;
     },
-    // tylko MOCK: "wklej ponownie" (rdzen nie ma jeszcze takiej komendy; Bridge.caps.paste)
+    // MOCK only: "wklej ponownie" (paste again) (the core has no such command yet; Bridge.caps.paste)
     paste_text: function () { return null; },
-    // tylko MOCK: lista urzadzen i test mikrofonu (rdzen nie ma jeszcze takich komend; Bridge.caps.audio).
-    // Test = ~2,5 s symulowanego sygnalu: zdarzenia `level` jak z nagrania, wynik {ok, peak}; urzadzenie 'cichy' (hw:CARD=Cichy) daje cisze.
+    // MOCK only: device list and microphone test (the core has no such commands yet; Bridge.caps.audio).
+    // The test = ~2.5 s of a simulated signal: `level` events as from a recording, result {ok, peak}; the device 'cichy' (hw:CARD=Cichy) gives silence.
     list_audio_devices: function () {
       return [{ id: 'alsa_input.pci-0000_04_00.5-platform-acp5x_mach.0.HiFi__Internal_Mic__source', name: 'Wbudowany mikrofon' },
         { id: 'alsa_input.usb-Blue_Snowball.analog-stereo', name: 'Blue Snowball (USB)' }, { id: 'hw:CARD=Headset,DEV=0', name: 'Zestaw słuchawkowy' }, { id: 'hw:CARD=Cichy,DEV=0', name: 'Mikrofon bez sygnału' }];
@@ -446,7 +446,7 @@
 
   window.MockBackend = {
     simulate: simulate,
-    service: svc,   // testy: MockBackend.service({running:false, ...}) -> zdarzenie 'service'
+    service: svc,   // tests: MockBackend.service({running:false, ...}) -> the 'service' event
     invoke: function (cmd, args) {
       return new Promise(function (res, rej) {
         setTimeout(function () {

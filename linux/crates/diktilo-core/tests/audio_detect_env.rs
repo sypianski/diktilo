@@ -1,7 +1,7 @@
-//! Test wykrywania narzędzia przechwytywania (zmienia `PATH` i `DIKTILO_AUDIO_TOOL`).
-//! Celowo w OSOBNEJ binarce testowej (= osobny proces): `set_var` w binarce
-//! wielowątkowej to wyścig danych, a podmieniony `PATH` psuł inne testy spawnujące `sh`
-//! (B10). Tu jest dokładnie jeden test, więc nic nie działa równolegle.
+//! Test of capture tool detection (changes `PATH` and `DIKTILO_AUDIO_TOOL`).
+//! Deliberately in a SEPARATE test binary (= a separate process): `set_var` in a
+//! multithreaded binary is a data race, and a swapped `PATH` broke other tests spawning `sh`
+//! (B10). There is exactly one test here, so nothing runs in parallel.
 
 use diktilo_core::audio::Recorder;
 
@@ -30,7 +30,7 @@ async fn detect_uses_env_override_and_reports_missing_tools() {
     assert_eq!(all, vec![1, 2]);
     std::env::remove_var("DIKTILO_AUDIO_TOOL");
 
-    // Pusty PATH → czytelny błąd.
+    // Empty PATH → a readable error.
     let old = std::env::var_os("PATH");
     std::env::set_var("PATH", &dir);
     let err = Recorder::start(Some("jakies-urzadzenie"))

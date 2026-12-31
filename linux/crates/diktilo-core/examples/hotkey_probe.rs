@@ -1,12 +1,12 @@
-//! Sonda globalnego skrótu (TASK-41): wybiera backend jak aplikacja i wypisuje surowe
-//! zdarzenia Pressed/Released oraz akcje maszyny push-to-talk (Start/Stop).
+//! Global shortcut probe (TASK-41): picks a backend like the app does and prints the raw
+//! Pressed/Released events and the push-to-talk machine actions (Start/Stop).
 //!
 //! ```bash
-//! cargo run --example hotkey_probe                         # skrót/tryb/backend z configu
+//! cargo run --example hotkey_probe                         # shortcut/mode/backend from the config
 //! cargo run --example hotkey_probe -- --backend evdev F9
 //! cargo run --example hotkey_probe -- --backend portal --mode toggle "Ctrl+Alt+Space"
 //! ```
-//! Ctrl+C kończy. `RUST_LOG=debug` pokazuje szczegóły wyboru backendu.
+//! Ctrl+C quits. `RUST_LOG=debug` shows the details of the backend choice.
 
 use std::sync::Arc;
 use std::time::Instant;

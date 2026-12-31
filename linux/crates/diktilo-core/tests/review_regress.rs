@@ -1,5 +1,5 @@
-//! Regresje z przeglądu TASK-57 (F1 — pola wykonywalne configu; pozostałe znaleziska
-//! w osobnych sekcjach). Wszystko w katalogach tymczasowych — bez `$HOME`.
+//! Regressions from the TASK-57 review (F1 — executable config fields; other findings
+//! in separate sections). Everything in temporary directories — no `$HOME`.
 
 use std::path::PathBuf;
 
@@ -29,9 +29,9 @@ fn fields_of(errs: &[FieldError]) -> Vec<&str> {
     f
 }
 
-/// Przegląd po TASK-59.9.1: `vocabulary_file` wskazuje plik, którego linie jadą do promptu LLM /
-/// transkrypcji. Skompromitowany WebView nie może przez `set_config` wskazać cudzego pliku
-/// (np. klucza SSH) ani zmienić jej razem z adresem LLM. Plik configu zostaje bajt w bajt.
+/// Review after TASK-59.9.1: `vocabulary_file` points to a file whose lines go into the LLM prompt /
+/// transcription. A compromised WebView must not use `set_config` to point it at someone else's file
+/// (e.g. an SSH key) or change it together with the LLM address. The config file stays byte for byte.
 #[tokio::test]
 async fn set_config_rejects_vocabulary_file_change_and_keeps_file() {
     let dir = tmp("vocab-file");
@@ -50,7 +50,7 @@ async fn set_config_rejects_vocabulary_file_change_and_keeps_file() {
         "config bajt w bajt niezmieniony"
     );
 
-    // Ręcznie wpisany w pliku `vocabulary_file` zostaje: niezmieniona wartość przechodzi.
+    // A value typed by hand in the `vocabulary_file` file stays: an unchanged value passes.
     let manual = Config {
         vocabulary_file: Some("~/.config/diktilo/slownik.txt".into()),
         ..Config::default()
@@ -65,8 +65,8 @@ async fn set_config_rejects_vocabulary_file_change_and_keeps_file() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Most dla aplikacji (TASK-56): `app_bridge_dir` wskazuje katalog, w którym demon tworzy FIFO i
-/// zapisuje wyniki dyktowania — okno nie może go włączyć ani przekierować.
+/// App bridge (TASK-56): `app_bridge_dir` points to the directory where the daemon creates the FIFO and
+/// writes dictation results — the window must not enable or redirect it.
 #[tokio::test]
 async fn set_config_rejects_app_bridge_dir_change_and_keeps_file() {
     let dir = tmp("bridge-dir");
@@ -80,7 +80,7 @@ async fn set_config_rejects_app_bridge_dir_change_and_keeps_file() {
     assert!(fields_of(&errs).contains(&"app_bridge_dir"), "{errs:?}");
     assert_eq!(std::fs::read(&core.paths().config).unwrap(), before);
 
-    // ręcznie wpisany w pliku zostaje: niezmieniona wartość przechodzi
+    // typed by hand in the file stays: an unchanged value passes
     let manual = Config {
         app_bridge_dir: Some("~/.local/state/diktilo".into()),
         ..Config::default()
@@ -94,8 +94,8 @@ async fn set_config_rejects_app_bridge_dir_change_and_keeps_file() {
 
 // ---------------------------------------------------------------- F1
 
-/// F1: skompromitowany WebView nie może przez `set_config` wskazać programu do uruchomienia
-/// (`engine = "local"` + `local_server_path` = dowolny plik). Plik configu zostaje bajt w bajt.
+/// F1: a compromised WebView must not use `set_config` to point at a program to run
+/// (`engine = "local"` + `local_server_path` = any file). The config file stays byte for byte.
 #[tokio::test]
 async fn f1_set_config_rejects_local_server_path_change_and_keeps_file() {
     let dir = tmp("f1-exec");
@@ -119,7 +119,7 @@ async fn f1_set_config_rejects_local_server_path_change_and_keeps_file() {
         "config bajt w bajt niezmieniony"
     );
 
-    // Bez pliku configu (zapisany = domyślny) — tak samo, plik nie powstaje.
+    // Without a config file (saved = default) — the same, the file is not created.
     let dir2 = tmp("f1-exec-nofile");
     let core2 = Core::new(CorePaths::in_dir(&dir2));
     let evil = Config {
@@ -135,12 +135,12 @@ async fn f1_set_config_rejects_local_server_path_change_and_keeps_file() {
     let _ = std::fs::remove_dir_all(&dir2);
 }
 
-/// F1: niezmieniony `local_server_path` przechodzi; `engine` da się przełączać z GUI.
+/// F1: an unchanged `local_server_path` passes; `engine` can be switched from the GUI.
 #[tokio::test]
 async fn f1_unchanged_server_path_ok_and_engine_switchable() {
     let dir = tmp("f1-ok");
     let core = Core::new(CorePaths::in_dir(&dir));
-    // Ręcznie ustawiona ścieżka w pliku (jak użytkownik w edytorze).
+    // Path set by hand in the file (like a user in an editor).
     std::fs::write(
         &core.paths().config,
         "local_server_path = \"~/bin/whisper-server\"\n",
@@ -163,8 +163,8 @@ async fn f1_unchanged_server_path_ok_and_engine_switchable() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// F1: eksperyment z przeglądu — teraz `validate()` nie jest pusta dla złych ścieżek/portu,
-/// a złe formaty ścieżek są odrzucane.
+/// F1: experiment from the review — now `validate()` is not empty for bad paths/port,
+/// and bad path formats are rejected.
 #[test]
 fn f1_validate_exec_paths_and_port() {
     let e = |toml: &str| {
@@ -176,7 +176,7 @@ fn f1_validate_exec_paths_and_port() {
             .collect::<Vec<_>>()
     };
     let none: Vec<String> = Vec::new();
-    // poprawne
+    // valid
     assert_eq!(e("local_server_path = \"whisper-server\"\n"), none);
     assert_eq!(e("local_server_path = \"/opt/w/whisper-server\"\n"), none);
     assert_eq!(e("local_server_path = \"~/bin/whisper-server\"\n"), none);
@@ -185,7 +185,7 @@ fn f1_validate_exec_paths_and_port() {
     assert_eq!(e("pad_buttons_file = \"\"\n"), none);
     assert_eq!(e("local_port = 1024\n"), none);
     assert_eq!(e("local_port = 65535\n"), none);
-    // ścieżka względna z ukośnikiem, `..`, znaki sterujące
+    // relative path with a slash, `..`, control characters
     for bad in [
         "bin/whisper-server",
         "./whisper-server",
@@ -209,12 +209,12 @@ fn f1_validate_exec_paths_and_port() {
     for bad in [0u32, 80, 1023, 8177] {
         assert_eq!(e(&format!("local_port = {bad}\n")), ["local_port"], "{bad}");
     }
-    // argument danych (audio_device → `--target`/`-D`) nie może udawać opcji
+    // a data argument (audio_device → `--target`/`-D`) must not pose as an option
     assert_eq!(e("audio_device = \"-x\"\n"), ["audio_device"]);
     assert_eq!(e("audio_device = \"alsa_input.usb-1\"\n"), none);
 }
 
-/// Napis TOML w cudzysłowie (znaki sterujące jako `\uXXXX`).
+/// A quoted TOML string (control characters as `\uXXXX`).
 fn toml_str(s: &str) -> String {
     let mut out = String::from("\"");
     for ch in s.chars() {
@@ -231,7 +231,7 @@ fn toml_str(s: &str) -> String {
 
 // ---------------------------------------------------------------- F9
 
-/// F9: dwa demony (CLI + okno) — drugi nie dostaje blokady `daemon.lock`, błąd po polsku z pid.
+/// F9: two daemons (CLI + window) — the second does not get the `daemon.lock` lock, an error in Polish with the pid.
 #[test]
 fn f9_second_daemon_lock_rejected_until_released() {
     use diktilo_core::daemon_lock::{DaemonLock, DaemonLockError, DAEMON_LOCK_FILE};
@@ -261,7 +261,7 @@ fn f9_second_daemon_lock_rejected_until_released() {
     let _ = std::fs::remove_dir_all(dir.parent().unwrap());
 }
 
-/// F9: stary/uszkodzony plik blokady (po awarii, bez flock) nie blokuje startu.
+/// F9: an old/corrupted lock file (after a crash, without flock) does not block startup.
 #[test]
 fn f9_stale_or_garbage_lock_file_does_not_block() {
     use diktilo_core::daemon_lock::{DaemonLock, DAEMON_LOCK_FILE};
@@ -274,7 +274,7 @@ fn f9_stale_or_garbage_lock_file_does_not_block() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// F9: blokada nie trafia do katalogu starej usługi Python (`~/.local/state/diktilo`).
+/// F9: the lock does not go to the old Python service's directory (`~/.local/state/diktilo`).
 #[test]
 fn f9_lock_refuses_legacy_state_dir() {
     use diktilo_core::daemon_lock::DaemonLock;
@@ -298,8 +298,8 @@ fn hrec(text: &str) -> diktilo_core::history::HistoryRecord {
     )
 }
 
-/// F3: ENOSPC/awaria w trakcie dopisu zostawia ułamek linii bez `\n` — następny rekord nie
-/// może się do niego przykleić (inaczej przepadają oba).
+/// F3: ENOSPC/a failure during an append leaves a fragment of a line without `\n` — the next record must
+/// not stick to it (otherwise both are lost).
 #[test]
 fn f3_append_after_torn_line_keeps_next_record() {
     use diktilo_core::history::HistoryStore;
@@ -308,7 +308,7 @@ fn f3_append_after_torn_line_keeps_next_record() {
     let h = HistoryStore::new(&path);
     h.append(&hrec("pierwszy")).unwrap();
     h.append(&hrec("drugi")).unwrap();
-    // symulacja przerwanego zapisu: obcięcie w połowie drugiego rekordu
+    // simulating an interrupted write: truncation in the middle of the second record
     let full = std::fs::read(&path).unwrap();
     let first_end = full.iter().position(|&b| b == b'\n').unwrap() + 1;
     let cut = first_end + (full.len() - first_end) / 2;
@@ -331,7 +331,7 @@ fn f3_append_after_torn_line_keeps_next_record() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// F3: pusty plik i plik kończący się `\n` — bez dodatkowych separatorów.
+/// F3: an empty file and a file ending with `\n` — no extra separators.
 #[test]
 fn f3_append_to_empty_and_clean_file_no_extra_newlines() {
     use diktilo_core::history::HistoryStore;
@@ -355,8 +355,8 @@ fn f3_append_to_empty_and_clean_file_no_extra_newlines() {
 
 // ---------------------------------------------------------------- F2
 
-/// Serwer HTTP jednym strzałem: na każde połączenie odpowiada `resp`; zlicza połączenia
-/// i zapamiętuje, czy przyszedł nagłówek `Authorization`.
+/// One-shot HTTP server: answers every connection with `resp`; counts connections
+/// and remembers whether an `Authorization` header arrived.
 async fn one_shot_server(
     resp: String,
 ) -> (
@@ -376,7 +376,7 @@ async fn one_shot_server(
             h.fetch_add(1, Ordering::SeqCst);
             let mut buf = vec![0u8; 64 * 1024];
             let mut got = Vec::new();
-            // nagłówki wystarczą (ciało nieistotne)
+            // headers are enough (the body does not matter)
             while !got.windows(4).any(|w| w == b"\r\n\r\n") {
                 match tokio::time::timeout(std::time::Duration::from_secs(2), s.read(&mut buf))
                     .await
@@ -404,8 +404,8 @@ fn redirect_to(location: &str) -> String {
     )
 }
 
-/// F2: speaches batch i LLM nie podążają za przekierowaniem (307 na inny port) — drugi serwer
-/// nie widzi żadnego żądania (ani klucza API); błąd HTTP po polsku.
+/// F2: speaches batch and the LLM do not follow a redirect (307 to another port) — the second server
+/// sees no request (nor the API key); the HTTP error is in Polish.
 #[tokio::test]
 async fn f2_api_clients_do_not_follow_redirects_with_key() {
     use std::sync::atomic::Ordering;
@@ -457,9 +457,9 @@ async fn f2_api_clients_do_not_follow_redirects_with_key() {
 
 // ---------------------------------------------------------------- F5
 
-/// F5: cel `command` to argv bez powłoki (pierwszy token = program, tekst na stdin) —
-/// walidacja strukturalna: niepusty, bez znaków sterujących (nowa linia nie przemyci drugiego
-/// polecenia, gdyby ktoś kiedyś przekazał go do powłoki).
+/// F5: the `command` target is an argv without a shell (first token = program, text on stdin) —
+/// structural validation: non-empty, without control characters (a newline must not smuggle in a second
+/// command, should someone ever pass it to a shell).
 #[test]
 fn f5_command_target_structural_validation() {
     use diktilo_core::modes::{validate_target, SaveTarget, SaveTargetKind};
@@ -490,8 +490,8 @@ fn f5_command_target_structural_validation() {
 
 // ---------------------------------------------------------------- F6
 
-/// F6: błąd `przyciski.json` (np. `pad_buttons_file` wskazuje cudzy plik) nie niesie treści
-/// pliku — tylko rodzaj błędu i pozycję (to trafia do logu).
+/// F6: an error from `przyciski.json` (e.g. `pad_buttons_file` points to someone else's file) does not carry the file's
+/// content — only the kind of error and the position (this goes to the log).
 #[test]
 fn f6_pad_buttons_error_does_not_leak_file_content() {
     use diktilo_core::hotkey::pad::ButtonMap;

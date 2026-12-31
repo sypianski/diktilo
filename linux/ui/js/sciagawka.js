@@ -1,16 +1,16 @@
-// Ściągawka skrótów okna (konstytucja UI Decka §2a/§2b; wybór usera w serii elektilo „diktilo-sciagawka-ux”, 2026-11-24).
-// Zastępuje legendę przycisków na dole okna (§2a pkt 3a: bez legend na ekranie). Na ekranie zostaje jedno wejście:
-// podpis „≡ przytrzymane: skróty” w rogu (Deck) albo „F1: skróty” w pasku bocznym (komputer).
-// Wybrane warianty: karta na przyciemnionym tle; zakładki według ekranów okna (+ Klawiatura na Decku, + Wszędzie);
-// otwiera się na zakładce bieżącego ekranu (albo klawiatury ekranowej) oznaczonej „· tu jesteś”; bez paska podstaw i bez stopki
-// (świadomy wyjątek od §2b pkt 4, decyzja usera); na Decku przyciski pada, na komputerze klawisze.
-// Sterowanie: otwiera i zamyka ≡ przytrzymane (padnav.js, przycisk 9 bez View przez 400 ms) albo F1 / ?; B, Esc i Backspace zamykają;
-// L1/R1 (klawisze [ ] Q E) i ← → zmieniają zakładkę. Treść jest tabelą SKROTY poniżej; zmieniając obsługę pada albo klawiatury,
-// popraw ją tutaj (tests/ui_tests.py, sciag_tests, sprawdza wybrane wiersze z działaniem pada i klawiatury ekranowej).
+// Window shortcut cheat sheet (Deck UI constitution §2a/§2b; the user's choice in the elektilo series „diktilo-sciagawka-ux”, 2026-11-24).
+// Replaces the button legend at the bottom of the window (§2a point 3a: no legends on screen). A single entry point stays on screen:
+// the caption „≡ przytrzymane: skróty” (≡ held: shortcuts) in the corner (Deck) or „F1: skróty” (F1: shortcuts) in the sidebar (computer).
+// Chosen variants: a card on a dimmed background; tabs by window screens (+ Keyboard on the Deck, + Everywhere);
+// it opens on the tab of the current screen (or the on-screen keyboard) marked „· tu jesteś” (· you are here); without a basics bar and without a footer
+// (a deliberate exception to §2b point 4, the user's decision); on the Deck gamepad buttons, on the computer keys.
+// Control: opened and closed by a ≡ hold (padnav.js, button 9 without View for 400 ms) or F1 / ?; B, Esc and Backspace close;
+// L1/R1 (keys [ ] Q E) and ← → change the tab. The content is the SKROTY (shortcuts) table below; when changing gamepad or keyboard handling,
+// fix it here (tests/ui_tests.py, sciag_tests, checks selected rows against the gamepad and on-screen keyboard behaviour).
 (function () {
   var h = UI.h, t = I18n.t;
   var deck = document.documentElement.classList.contains('deck');
-  // wiersz: [opis, pad (Deck), klawisze (komputer)]; null = nie dotyczy tego urządzenia (wiersz znika)
+  // row: [description, gamepad (Deck), keys (computer)]; null = does not apply to this device (the row disappears)
   var SKROTY = [
     { id: 'start', rows: [
       ['Nagrywaj: zacznij, drugi raz zakończ', 'A', 'Enter'],
@@ -69,7 +69,7 @@
     var b = document.querySelector('.nav-item[aria-selected="true"]');
     return (b && b.dataset.view) || 'start';
   }
-  // „L2 R2” = dwa przyciski obok siebie (jak w legendzie), „ / ” = alternatywa
+  // „L2 R2” = two buttons side by side (as in the legend), „ / ” = alternative
   function keys(s) {
     return h('span', { class: 'sciag-k' }, s.replace('{hotkey}', hotkey).split(' / ').map(function (part, i) {
       return [i ? h('span', { class: 'sciag-sep', text: '/' }) : null, h('kbd', { class: 'pad-key', text: part })];
@@ -120,8 +120,8 @@
     S = null; s.wrap.remove();
     if (s.prev && s.prev.isConnected && s.prev !== document.body) s.prev.focus({ preventScroll: true });
   }
-  // ≡ przytrzymane może przyjść dwiema drogami naraz: Gamepad API (padnav.js) i F1 z układu Steam Input (gdyby okno dostało
-  // with_sciagawka z ~/aparati/steamdeck/wspolne). Druga droga w ciągu 700 ms od pierwszej jest pomijana, inaczej ściągawka by mignęła.
+  // a ≡ hold can arrive by two routes at once: the Gamepad API (padnav.js) and F1 from the Steam Input layout (if the window got
+  // with_sciagawka from ~/aparati/steamdeck/wspolne). The second route within 700 ms of the first is skipped, otherwise the cheat sheet would flicker.
   var last = { src: null, at: 0 };
   function toggle(src) {
     var now = Date.now(); src = src || 'api';
@@ -129,7 +129,7 @@
     last = { src: src, at: now };
     if (S) close(); else open();
   }
-  // akcje pada (padnav.js dispatch) przy otwartej ściągawce: wszystko tutaj, nic nie przecieka do okna pod spodem
+  // gamepad actions (padnav.js dispatch) while the cheat sheet is open: everything here, nothing leaks to the window underneath
   function handle(action) {
     if (!S) return false;
     if (action === 'back') close();
@@ -138,7 +138,7 @@
     return true;
   }
   function isText(el) { return !!el && (el.tagName === 'TEXTAREA' || el.tagName === 'SELECT' || (el.tagName === 'INPUT' && !/^(button|checkbox|radio|range|submit)$/.test(el.type)) || el.isContentEditable); }
-  // przed padnav.js i widokami (faza przechwytywania): zwykła klawiatura i syntetyczne zdarzenia pada
+  // before padnav.js and the views (capture phase): a regular keyboard and synthetic gamepad events
   document.addEventListener('keydown', function (e) {
     if (e.altKey || e.ctrlKey || e.metaKey) return;
     if (S) {
@@ -155,10 +155,10 @@
     if (e.key === 'F1' || (e.key === '?' && !kb && !isText(document.activeElement))) { e.preventDefault(); e.stopPropagation(); toggle('key'); }
   }, true);
 
-  // jedno wejście na ekranie (§2a pkt 3a): Deck = podpis w prawym dolnym rogu treści, komputer = przycisk w pasku bocznym
+  // a single entry point on screen (§2a point 3a): Deck = a caption in the bottom right corner of the content, computer = a button in the sidebar
   function mountHint() {
     var b = h('button', { type: 'button', class: 'sciag-hint', tabindex: deck ? '-1' : null, onclick: open, 'data-i18n': deck ? 'sciag.hint.deck' : 'sciag.hint.desk' });
-    b.textContent = t(b.dataset.i18n);   // gdy teksty są już wczytane; inaczej uzupełni je I18n.apply() z app.js
+    b.textContent = t(b.dataset.i18n);   // when the texts are already loaded; otherwise I18n.apply() from app.js fills it in
     var side = document.querySelector('.sidebar .version');
     if (deck || !side) { var app = document.getElementById('app'); if (app) app.appendChild(b); }
     else side.parentNode.insertBefore(b, side);

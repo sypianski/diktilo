@@ -1,5 +1,5 @@
-//! TASK-45: testy regresyjne klienta realtime — A3 (wysyłka audio nie może czekać na
-//! zawieszoną sieć) i A8 (`speaches_api_key` → `Authorization: Bearer` w WS i batch).
+//! TASK-45: regression tests of the realtime client — A3 (sending audio must not wait for a
+//! hung network) and A8 (`speaches_api_key` → `Authorization: Bearer` in WS and batch).
 
 mod common;
 
@@ -14,8 +14,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
 
-/// Pełne zapytanie HTTP (nagłówki + ciało wg Content-Length albo do końca multipart),
-/// liniowo — ciała mają tu kilkanaście MB.
+/// A complete HTTP request (headers + body per Content-Length or to the end of the multipart),
+/// linearly — the bodies here are a dozen or so MB.
 async fn read_http(tcp: &mut TcpStream) -> (String, Vec<u8>) {
     let mut buf = Vec::new();
     let mut chunk = vec![0u8; 1 << 16];
@@ -56,7 +56,7 @@ async fn read_http(tcp: &mut TcpStream) -> (String, Vec<u8>) {
     (String::from_utf8_lossy(&buf).into_owned(), body)
 }
 
-/// Mock batch: jedno zapytanie POST → (nagłówki, ciało) przez kanał, odpowiedź `{"text": …}`.
+/// Batch mock: one POST request → (headers, body) through a channel, reply `{"text": …}`.
 async fn batch_server(reply: &'static str) -> (String, oneshot::Receiver<(String, Vec<u8>)>) {
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", l.local_addr().unwrap());
@@ -75,7 +75,7 @@ async fn batch_server(reply: &'static str) -> (String, oneshot::Receiver<(String
     (base, rx)
 }
 
-/// Liczba próbek w WAV osadzonym w ciele multipart (pole `data` nagłówka RIFF).
+/// Number of samples in the WAV embedded in the multipart body (the `data` field of the RIFF header).
 fn wav_samples_in(body: &[u8]) -> usize {
     let riff = body
         .windows(4)
@@ -89,16 +89,16 @@ fn ws_url(base: &str) -> String {
     format!("{}/v1/realtime?model=m", base.replacen("http", "ws", 1))
 }
 
-/// A3: serwer po handshake'u przestaje czytać (gniazdo otwarte). Klient pcha ~25 MB audio:
-/// `send_audio` musi wracać od razu (łącznie < 3 s), sesja przechodzi na batch, a batch
-/// dostaje CAŁE audio.
+/// A3: the server stops reading after the handshake (the socket stays open). The client pushes ~25 MB of audio:
+/// `send_audio` must return immediately (< 3 s in total), the session switches to batch, and batch
+/// receives ALL the audio.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stalled_socket_does_not_block_send_audio_and_batch_gets_all_audio() {
     let (ws_l, ws_base) = ws_listener().await;
     tokio::spawn(async move {
         let (_uri, mut ws) = accept(&ws_l).await.unwrap();
         greet(&mut ws).await;
-        tokio::time::sleep(Duration::from_secs(120)).await; // nie czytamy, nie zamykamy
+        tokio::time::sleep(Duration::from_secs(120)).await; // we neither read nor close
         drop(ws);
     });
     let (batch_base, req) = batch_server("tekst z batcha").await;
@@ -140,8 +140,8 @@ async fn stalled_socket_does_not_block_send_audio_and_batch_gets_all_audio() {
     assert_eq!(wav_samples_in(&body), CHUNKS * 4_800);
 }
 
-/// Serwer WS zapisujący nagłówek `Authorization` z handshake'u.
-#[allow(clippy::result_large_err)] // sygnatura callbacku narzucona przez tungstenite
+/// A WS server recording the `Authorization` header from the handshake.
+#[allow(clippy::result_large_err)] // callback signature imposed by tungstenite
 async fn ws_auth_server() -> (String, oneshot::Receiver<Option<String>>) {
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", l.local_addr().unwrap());
@@ -174,8 +174,8 @@ fn header(headers: &str, name: &str) -> Option<String> {
     })
 }
 
-/// A8: `speaches_api_key` z configu trafia do `RealtimeConfig` i jako Bearer do handshake'u
-/// WS i zapytania batch; pusty/brak → bez nagłówka. Klucz nie wycieka w `Debug`.
+/// A8: `speaches_api_key` from the config goes into `RealtimeConfig` and as a Bearer to the WS
+/// handshake and the batch request; empty/missing → no header. The key does not leak in `Debug`.
 #[tokio::test]
 async fn speaches_api_key_is_sent_as_bearer_only_when_set() {
     for (key, want) in [

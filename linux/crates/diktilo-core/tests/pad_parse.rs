@@ -1,5 +1,5 @@
-//! TASK-49 AC1: parser raportów hidraw kontrolera Decka i zdarzeń evdev DualSense na
-//! syntetycznych bajtach + toggle na zdarzeniach (bez sprzętu).
+//! TASK-49 AC1: parser of Deck controller hidraw reports and DualSense evdev events on
+//! synthetic bytes + toggle on events (without hardware).
 
 use std::collections::BTreeSet;
 
@@ -18,11 +18,11 @@ fn set(names: &[&str]) -> BTreeSet<u16> {
     names.iter().map(|n| c(n)).collect()
 }
 
-/// Raport stanu Decka (64 B) z ustawionymi bitami (bajt, bit).
+/// Deck state report (64 B) with the given bits set (byte, bit).
 fn deck_report(bits: &[(usize, u8)]) -> Vec<u8> {
     let mut r = vec![0u8; DECK_REPORT_LEN];
     r[..3].copy_from_slice(&[0x01, 0x00, 0x09]);
-    r[4] = 0x7f; // licznik sekwencji — nie wpływa na przyciski
+    r[4] = 0x7f; // sequence counter — does not affect buttons
     for &(byte, bit) in bits {
         r[byte] |= 1 << bit;
     }
@@ -79,7 +79,7 @@ fn deck_bits_every_button() {
         let raw = deck_report_buttons(&deck_report(&[bit])).unwrap();
         assert_eq!(deck_buttons_down(&raw), set(&[name]), "{bit:?}");
     }
-    // d-pad (bajt 9, bity 0–3) i nieużywane bity nie dają przycisków
+    // d-pad (byte 9, bits 0–3) and unused bits give no buttons
     let raw = deck_report_buttons(&deck_report(&[(9, 0), (9, 3), (12, 5)])).unwrap();
     assert!(deck_buttons_down(&raw).is_empty());
 }
@@ -87,29 +87,29 @@ fn deck_bits_every_button() {
 #[test]
 fn deck_report_header_and_length() {
     let mut r = deck_report(&[(8, 4)]);
-    r[2] = 0x0a; // inny typ raportu
+    r[2] = 0x0a; // another report type
     assert_eq!(deck_report_buttons(&r), None);
-    assert_eq!(deck_report_buttons(&[0x01, 0x00, 0x09, 0, 0]), None); // za krótki
+    assert_eq!(deck_report_buttons(&[0x01, 0x00, 0x09, 0, 0]), None); // too short
     assert!(deck_report_buttons(&deck_report(&[])).is_some());
 }
 
 #[test]
 fn deck_state_fresh_presses_and_combo_state() {
     let mut st = DeckState::default();
-    // L3 wciśnięte
+    // L3 pressed
     let out = st.feed(&deck_report(&[(10, 6)]));
     assert_eq!(out, vec![(c("BTN_THUMBL"), set(&["BTN_THUMBL"]))]);
-    // ten sam stan w kolejnych raportach (250/s) → nic
+    // the same state in consecutive reports (250/s) → nothing
     let mut many = deck_report(&[(10, 6)]);
     many.extend(deck_report(&[(10, 6)]));
     assert!(st.feed(&many).is_empty());
-    // dochodzi R3 → świeże tylko R3, stan = oba
+    // R3 joins → only R3 is fresh, state = both
     let out = st.feed(&deck_report(&[(10, 6), (11, 2)]));
     assert_eq!(
         out,
         vec![(c("BTN_THUMBR"), set(&["BTN_THUMBL", "BTN_THUMBR"]))]
     );
-    // puszczenie wszystkiego, potem dwa naraz w jednym raporcie → oba świeże
+    // releasing everything, then two at once in a single report → both fresh
     assert!(st.feed(&deck_report(&[])).is_empty());
     let out = st.feed(&deck_report(&[(8, 4), (13, 2)]));
     let codes: BTreeSet<u16> = out.iter().map(|(code, _)| *code).collect();
@@ -120,9 +120,9 @@ fn deck_state_fresh_presses_and_combo_state() {
 #[test]
 fn deck_state_skips_foreign_reports_and_partial_tail() {
     let mut st = DeckState::default();
-    let mut data = vec![0u8; DECK_REPORT_LEN]; // raport innego typu (zera)
+    let mut data = vec![0u8; DECK_REPORT_LEN]; // a report of another type (zeros)
     data.extend(deck_report(&[(8, 7)]));
-    data.extend([0x01, 0x00, 0x09]); // niepełna końcówka
+    data.extend([0x01, 0x00, 0x09]); // incomplete tail
     assert_eq!(st.feed(&data), vec![(c("BTN_SOUTH"), set(&["BTN_SOUTH"]))]);
 }
 
@@ -130,7 +130,7 @@ fn deck_state_skips_foreign_reports_and_partial_tail() {
 fn evdev_state_press_release_repeat() {
     let mut st = EvdevPadState::default();
     let mut data = key(c("BTN_THUMBL"), 1);
-    data.extend(key(c("BTN_THUMBL"), 2)); // auto-repeat — pomijany
+    data.extend(key(c("BTN_THUMBL"), 2)); // auto-repeat — skipped
     data.extend(
         InputEvent {
             type_: 0, // EV_SYN
@@ -146,11 +146,11 @@ fn evdev_state_press_release_repeat() {
             value: 1,
         }
         .to_bytes(),
-    ); // EV_ABS (gałka)
+    ); // EV_ABS (stick)
     data.extend(key(c("BTN_THUMBR"), 1));
     data.extend(key(c("BTN_THUMBL"), 0));
     data.extend(key(c("BTN_NORTH"), 1));
-    data.extend([1, 2, 3]); // niepełny rekord
+    data.extend([1, 2, 3]); // incomplete record
     let out = st.feed_bytes(&data);
     assert_eq!(
         out,
@@ -184,8 +184,8 @@ fn toggle_mode_is_tap() {
 
 #[test]
 fn matcher_toggle_on_deck_reports() {
-    // L3+R3 (tryb „trzymaj”, bez with_hold = wirtualnie trzymany klawisz): pierwsze domknięcie
-    // startuje, drugie kończy; samo L3 nic nie robi
+    // L3+R3 (mode „trzymaj” i.e. "hold", without with_hold = virtually held key): the first closing
+    // starts, the second ends; L3 alone does nothing
     let map = ButtonMap::from_json(
         r#"{"domyslnie": ["BTN_THUMBL", "BTN_THUMBR"], "tryb": {"domyslnie": "trzymaj"}}"#,
     )
@@ -207,8 +207,8 @@ fn matcher_toggle_on_deck_reports() {
     assert_eq!(events, vec![HotkeyEvent::Pressed, HotkeyEvent::Released]);
 }
 
-/// PC-020: wbudowane domyślne na raportach Decka — akord View + ≡ (w jednym raporcie i po kolei) nic nie robi,
-/// a stuknięcie View daje jeden `Tap` przy puszczeniu. (Do 2026-11-28 View + ≡ dawało `Tap`.)
+/// PC-020: built-in defaults on Deck reports — the View + ≡ chord (in one report and one after the other) does nothing,
+/// and tapping View gives a single `Tap` on release. (Until 2026-11-28 View + ≡ gave `Tap`.)
 #[test]
 fn matcher_view_tap_on_deck_reports() {
     let mut m = PadMatcher::new(ButtonMap::default(), HotkeyMode::PushToTalk).with_hold(true);
@@ -216,13 +216,13 @@ fn matcher_view_tap_on_deck_reports() {
     let mut events = Vec::new();
     let t0 = std::time::Instant::now();
     for (i, bits) in [
-        &[(9usize, 4u8), (9, 6)][..], // View + Menu w jednym raporcie
+        &[(9usize, 4u8), (9, 6)][..], // View + Menu in one report
         &[][..],
-        &[(9, 6)][..], // Menu, potem View w następnym raporcie
+        &[(9, 6)][..], // Menu, then View in the next report
         &[(9, 6), (9, 4)][..],
-        &[(9, 4)][..], // Menu puszczone, View jeszcze trzymane — to wciąż akord
+        &[(9, 4)][..], // Menu released, View still held — still a chord
         &[][..],
-        &[(9, 4)][..], // samo View, krótko
+        &[(9, 4)][..], // View alone, briefly
         &[][..],
     ]
     .into_iter()

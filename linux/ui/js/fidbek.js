@@ -1,19 +1,19 @@
-// Popup uwagi do tiketu (fidbek z oknem, TASK-90): karta na środku ekranu z polem tekstu (dyktowanie View+≡ albo klawiatura X),
-// przełącznikiem „załącz zrzut ekranu” i polem „od razu uruchom sesję w projekcie”. ≡ Wyślij oddaje uwagę i okno OD RAZU się zamyka:
-// wysyłka idzie w tle, a wynik (numer tiketu albo błąd) pokazuje demon jako krótkie powiadomienie (znacznik `fidbek-okno-wyslane-<id>`,
-// który zostawia Rust w `fidbek_send`). Błąd zapisu prośby (za krótka uwaga, brak folderu biblioteki) zostaje w oknie — można poprawić albo anulować.
-// Dane wyłącznie przez Bridge (fidbek_pending / fidbek_send / fidbek_close; w przeglądzie fidbek_reply / fidbek_approve / fidbek_dismiss)
-// i zdarzenia state / live_text / result / error. Ścieżek ani poleceń UI nie przekazuje: Rust sam liczy je z id. To osobna strona
-// (bez padnav.js/deck.js), więc ma własną pętlę Gamepad API.
-// Pad: A = to, co ma fokus (w polu otwiera WSPÓLNĄ klawiaturę ekranową js/keyboard.js, na przełączniku przełącza), B = anuluj (zawsze;
-// przy otwartej klawiaturze/podglądzie najpierw je zamyka), X = pisz, Y = podgląd zrzutu (w podglądzie A przełącza „załącz”, B/Y zamyka),
-// ≡ = wyślij (po PUSZCZENIU i tylko bez View w międzyczasie), View+≡ = dyktowanie (przełącznik). D-pad: pole → zrzut → sesja → przyciski.
-// Wyjście nie zależy tylko od tej strony: powłoka zamyka formularz także po przytrzymaniu B czytanym z pada w Rust i gdy oczekująca uwaga zniknie.
-// Tryb przeglądu (`tryb: "przeglad"`, przytrzymanie skrótu w trybie przełącznika): bez formularza, od razu propozycje uwagi wysłanej przez demona.
+// Feedback ticket popup (feedback with a window, TASK-90): a card in the middle of the screen with a text field (dictation View+≡ or keyboard X),
+// a „załącz zrzut ekranu” (attach a screenshot) toggle and a „od razu uruchom sesję w projekcie” (start a session in the project right away) field. ≡ Send hands the note over and the window closes IMMEDIATELY:
+// sending goes on in the background, and the result (ticket number or error) is shown by the daemon as a short notification (marker `fidbek-okno-wyslane-<id>`,
+// which Rust leaves in `fidbek_send`). A request write error (note too short, no library folder) stays in the window — it can be fixed or cancelled.
+// Data only through Bridge (fidbek_pending / fidbek_send / fidbek_close; in the review fidbek_reply / fidbek_approve / fidbek_dismiss)
+// and the state / live_text / result / error events. The UI passes neither paths nor commands: Rust computes them from the id. This is a separate page
+// (without padnav.js/deck.js), so it has its own Gamepad API loop.
+// Gamepad: A = whatever has focus (in the field it opens the SHARED on-screen keyboard js/keyboard.js, on a toggle it switches), B = cancel (always;
+// with the keyboard/preview open it closes them first), X = type, Y = screenshot preview (in the preview A toggles „załącz” (attach), B/Y closes),
+// ≡ = send (on RELEASE and only without View in the meantime), View+≡ = dictation (toggle). D-pad: field → screenshot → session → buttons.
+// Exit does not depend on this page alone: the shell also closes the form after a B hold read from the gamepad in Rust and when the pending note disappears.
+// Review mode (`tryb: "przeglad"`, a shortcut hold in toggle mode): no form, straight to the proposals of the note sent by the daemon.
 (function () {
   'use strict';
   var MIN_CHARS = 3, REPLY_EVERY_MS = 700, INACTIVE_CLOSE_MS = 4000, SENT_CLOSE_MS = 900;
-  // testy mogą skrócić czasy (init script); domyślnie 90 s oczekiwania na tiket i 6 s do zamknięcia po sukcesie (przegląd)
+  // tests can shorten the times (init script); by default 90 s of waiting for the ticket and 6 s until closing after success (review)
   var REPLY_TIMEOUT_MS = window.DIKTILO_FB_TIMEOUT_MS || 90000, CLOSE_AFTER_S = window.DIKTILO_FB_CLOSE_S || 6;
 
   function $(id) { return document.getElementById(id); }
@@ -31,9 +31,9 @@
   var state = 'loading', withShot = true, hasShot = false, session = false, recState = 'idle', myRec = false;
   var propItems = [], propRows = [], busy = false, sentId = null, pollTimer = 0, closeTimer = 0, countTimer = 0, lastBtn = null, closing = false;
   var isDeck = window.DIKTILO_UI === 'deck' || html.classList.contains('deck');
-  var reviewMode = false;   // tryb przeglądu: uwaga już poszła (demon), okno pokazuje tylko jej propozycje; B = odrzuć
+  var reviewMode = false;   // review mode: the note has already gone (daemon), the window shows only its proposals; B = reject
 
-  // teksty klawiatury ekranowej (kbd.*, pad.kbd*) z i18n/pl.json; otwarcie czeka na słownik
+  // on-screen keyboard texts (kbd.*, pad.kbd*) from i18n/pl.json; opening waits for the dictionary
   var i18nOk = false;
   var i18nReady = I18n.load('pl').then(function () { i18nOk = true; }, function () { i18nOk = true; });
 
@@ -52,7 +52,7 @@
     return String(m || (typeof e === 'string' ? e : 'Nie udało się wysłać uwagi.'));
   }
 
-  // ---------- zrzut ekranu i sesja ----------
+  // ---------- screenshot and session ----------
   function setShot(on) {
     if (!hasShot) on = false;
     withShot = on;
@@ -64,7 +64,7 @@
   function toggleShot() { if (state === 'form' && !busy) setShot(!withShot); }
   function setSession(on) { session = !!on; sessToggle.setAttribute('aria-checked', session ? 'true' : 'false'); root.dataset.session = session ? 'on' : 'off'; }
   function toggleSession() { if ((state === 'form' || state === 'proposals') && !busy) setSession(!session); }
-  // podgląd na całym ekranie (Y albo miniatura): w podglądzie A przełącza „załącz do uwagi”, B / Y / Esc / dotyk zamykają, reszta pada jest ignorowana
+  // full-screen preview (Y or the thumbnail): in the preview A toggles „załącz do uwagi” (attach to the note), B / Y / Esc / touch close, the rest of the gamepad is ignored
   function previewOpen() { return !preview.hidden; }
   function openPreview() {
     if (state !== 'form' || busy) return;
@@ -74,7 +74,7 @@
   }
   function closePreview() { preview.hidden = true; shotView.focus(); showFocus(); }
 
-  // ---------- dyktowanie ----------
+  // ---------- dictation ----------
   function append(t) {
     t = (t || '').trim(); if (!t) return;
     var cur = text.value;
@@ -83,7 +83,7 @@
     text.setSelectionRange(text.value.length, text.value.length);
     setMsg('', '');
   }
-  // tekst na żywo: szara kursywa za dotychczasowym tekstem pola (kopia pola .fb-ghost); po wyniku wraca zwykłe pismo
+  // live text: grey italics after the field's existing text (a copy of the field .fb-ghost); after the result the regular type returns
   function setLive(on, str) {
     root.dataset.live = on ? 'on' : 'off';
     if (!on) { ghostPre.textContent = ''; ghostLive.textContent = ''; return; }
@@ -95,7 +95,7 @@
   function renderRec() {
     var recording = recState === 'recording', processing = recState === 'processing';
     recBtn.setAttribute('aria-pressed', recording ? 'true' : 'false');
-    recBtn.setAttribute('aria-disabled', processing ? 'true' : 'false');   // nie disabled: przycisk zachowuje fokus pada
+    recBtn.setAttribute('aria-disabled', processing ? 'true' : 'false');   // not disabled: the button keeps the gamepad focus
     recLabel.textContent = recording ? 'Zakończ' : processing ? 'Rozpoznaję…' : 'Dyktuj';
     if (!recording && !processing) setLive(false);
     else if (myRec && !ghostLive.textContent) setLive(true);
@@ -114,14 +114,14 @@
   });
   Bridge.on('live_text', function (s) { if (myRec && recState === 'recording') setLive(true, s.text || ''); });
   Bridge.on('result', function (r) {
-    // Deck: wynik wraca zdarzeniem (nic się nie wkleja). Pulpit: tekst wkleił się do pola sam.
+    // Deck: the result returns as an event (nothing is pasted). Desktop: the text was pasted into the field by itself.
     setLive(false);
     if (isDeck && myRec && state === 'form') append(r.final || r.raw);
     myRec = false;
   });
   Bridge.on('error', function (e) { myRec = false; setLive(false); if (state === 'form') setMsg('error', e.message || 'Błąd rozpoznawania.'); });
 
-  // ---------- klawiatura ekranowa (wspólna, js/keyboard.js) ----------
+  // ---------- on-screen keyboard (shared, js/keyboard.js) ----------
   function openKeyboard() {
     if (state !== 'form' || busy || recState === 'recording' || recState === 'processing' || !window.Keyboard) return;
     if (!i18nOk) { i18nReady.then(openKeyboard); return; }
@@ -129,7 +129,7 @@
     Keyboard.open(text, { onClose: function () { root.dataset.kb = ''; showFocus(); } });
   }
 
-  // ---------- wysyłka: w tle, okno od razu się zamyka ----------
+  // ---------- sending: in the background, the window closes immediately ----------
   function send() {
     if (state !== 'form' || busy) return;
     if (kbOpen()) Keyboard.close(false);
@@ -143,12 +143,12 @@
       resTicket.hidden = true; resList.hidden = true; resDetail.hidden = false;
       resDetail.textContent = session ? 'Wynik przyjdzie w powiadomieniu, a sesja w projekcie ruszy po założeniu tiketu.' : 'Wynik przyjdzie w powiadomieniu.';
       setState('sent'); setMsg('', '');
-      closeTimer = setTimeout(close, SENT_CLOSE_MS);   // chwila na potwierdzenie; powłoka i tak wychodzi, gdy uwaga zniknie
+      closeTimer = setTimeout(close, SENT_CLOSE_MS);   // a moment for confirmation; the shell exits anyway when the note disappears
     }, function (e) {
       busy = false; setMsg('error', errText(e));
     });
   }
-  // odpowiedź serwera na prośbę `id` (przegląd: uwaga albo zatwierdzenie): propozycje -> ekran akceptacji, done -> tikety, failed/brak -> błąd
+  // server response to request `id` (review: a note or an approval): proposals -> approval screen, done -> tickets, failed/missing -> error
   function pollReply(id, t0) {
     pollTimer = setTimeout(function () {
       Bridge.fidbekReply(id).then(function (r) {
@@ -161,7 +161,7 @@
     }, REPLY_EVERY_MS);
   }
 
-  // ---------- przegląd: propozycje tiketów ----------
+  // ---------- review: ticket proposals ----------
   var KIND_LABEL = { blad: 'Błąd', pomysl: 'Pomysł', uwaga: 'Uwaga' };
   function chosenIdx() { var o = []; propRows.forEach(function (b, i) { if (b.getAttribute('aria-checked') === 'true') o.push(i); }); return o; }
   function renderApprove() {
@@ -201,7 +201,7 @@
     busy = false; setMsg('', ''); renderApprove();
     setState('proposals'); propRows[0].focus(); showFocus();
   }
-  // zatwierdzenie: serwer zakłada wybrane tikety; odpowiedź czytamy pod id prośby zatwierdzającej
+  // approval: the server creates the chosen tickets; we read the response under the id of the approving request
   function approve() {
     if (state !== 'proposals' || busy) return;
     var chosen = chosenIdx();
@@ -215,7 +215,7 @@
       pollReply(r.id, Date.now());
     }, function (e) { busy = false; setMsg('error', errText(e)); });
   }
-  // tiket gotowy (przegląd): przycisk "Zamknij · za N s" odlicza i zamyka okno
+  // ticket ready (review): the "Zamknij · za N s" (Close · in N s) button counts down and closes the window
   function done(str) {
     var lines = String(str).split('\n').map(function (l) { return l.trim(); }).filter(Boolean);
     var parsed = lines.map(function (l) { return /^(\S+-\d+(?:\.\d+)*)\s*[—–-]\s*(.+)$/.exec(l); });
@@ -239,28 +239,28 @@
     setState('error'); setMsg('', '');
   }
 
-  // ---------- zamknięcie ----------
+  // ---------- closing ----------
   function close() {
     if (closing) return;
     closing = true;
     clearTimeout(pollTimer); clearTimeout(closeTimer); clearInterval(countTimer);
     if (kbOpen()) Keyboard.close(false);
     if (recState === 'recording' || recState === 'processing') Bridge.cancelRecording().catch(function () {});
-    // powłoka okna (Rust) zamyka formularz po tej komendzie; w przeglądarce (MOCK) zostaje stan „closed”
+    // the window shell (Rust) closes the form after this command; in a browser (MOCK) the „closed” state remains
     Bridge.fidbekClose().then(function () { if (Bridge.kind !== 'tauri') root.dataset.closed = 'yes'; }, function () { closing = false; });
   }
   function cancel() {
-    // przegląd + propozycje: B odrzuca uwagę (znacznik w kolejce), inaczej wracałaby przy następnym przeglądzie
+    // review + proposals: B rejects the note (a marker in the queue), otherwise it would come back at the next review
     if (reviewMode && state === 'proposals' && sentId) { Bridge.fidbekDismiss(sentId).then(close, close); return; }
     close();
   }
 
-  // ---------- fokus pada ----------
+  // ---------- gamepad focus ----------
   function buttons() {
     return [typeBtn, recBtn, sendBtn, approveBtn, cancelBtn].filter(function (b) { return b.getClientRects().length > 0 && b.getAttribute('aria-disabled') !== 'true'; });
   }
   function showFocus() { root.dataset.focus = document.activeElement === text && state === 'form' ? 'text' : 'btn'; }
-  // rzędy: pole tekstowe, zrzut (miniatura + przełącznik; tylko gdy jest zrzut), sesja, przyciski; lewo/prawo działa w obrębie rzędu
+  // rows: text field, screenshot (thumbnail + toggle; only when there is a screenshot), session, buttons; left/right works within a row
   function shotRow() { return [shotView, shotToggle].filter(function (b) { return !b.disabled; }); }
   function rows() {
     var r = [];
@@ -291,22 +291,22 @@
     if (a === shotToggle || a === sessToggle || buttons().indexOf(a) >= 0) return a.click();
     var bs = buttons(); if (bs.length) bs[0].focus(); showFocus();
   }
-  // akcje abstrakcyjne jak w padnav.js: up/down/left/right, activate (A), back (B), delete (X), space (Y), prevScreen/nextScreen (L1/R1), prevPage/nextPage (L2/R2);
-  // dodatkowo menu (≡ puszczone bez View) i record (View+≡). Przy otwartej klawiaturze X/Y/A/B idą do klawiatury (usuń / spacja / wpisz / zamknij).
+  // abstract actions as in padnav.js: up/down/left/right, activate (A), back (B), delete (X), space (Y), prevScreen/nextScreen (L1/R1), prevPage/nextPage (L2/R2);
+  // additionally menu (≡ released without View) and record (View+≡). With the keyboard open X/Y/A/B go to the keyboard (delete / space / type / close).
   function dispatch(a) {
     html.classList.add('padnav');
-    if (a === 'record') { if (isDeck && !previewOpen()) toggleRecord(); return; }   // pulpit: dyktowanie z pada robi usługa (wkleja do pola)
+    if (a === 'record') { if (isDeck && !previewOpen()) toggleRecord(); return; }   // desktop: gamepad dictation is done by the service (it pastes into the field)
     if (previewOpen()) { if (a === 'back' || a === 'space') closePreview(); else if (a === 'activate') toggleShot(); return; }
     if (a === 'menu') { if (kbOpen()) return; if (state === 'proposals') approve(); else send(); return; }
     if (kbOpen()) { Keyboard.handle(a); return; }
-    if (a === 'back') { cancel(); return; }   // B: zawsze wyjście (także w trakcie wysyłki)
+    if (a === 'back') { cancel(); return; }   // B: always exit (also during sending)
     if (a === 'up' || a === 'down' || a === 'left' || a === 'right') moveFocus(a);
     else if (a === 'activate') activate();
-    else if (a === 'delete') openKeyboard();                                                   // X: pisz
-    else if (a === 'space') { if (state === 'proposals') toggleAllProps(); else openPreview(); }   // Y: podgląd zrzutu (propozycje: zaznacz wszystko)
+    else if (a === 'delete') openKeyboard();                                                   // X: type
+    else if (a === 'space') { if (state === 'proposals') toggleAllProps(); else openPreview(); }   // Y: screenshot preview (proposals: select all)
   }
 
-  // ---------- sterowanie ----------
+  // ---------- controls ----------
   typeBtn.addEventListener('click', openKeyboard);
   recBtn.addEventListener('click', toggleRecord);
   sendBtn.addEventListener('click', send);
@@ -323,16 +323,16 @@
     else if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); if (state === 'proposals') approve(); else send(); }
     else if (e.key === 'F2') { e.preventDefault(); toggleRecord(); }
     else if (!kbOpen() && !e.ctrlKey && !e.altKey && !e.metaKey && /^Arrow(Up|Down|Left|Right)$/.test(e.key) && document.activeElement !== text) {
-      e.preventDefault(); html.classList.add('padnav'); moveFocus(e.key.slice(5).toLowerCase());   // strzałki poza polem: jak D-pad
+      e.preventDefault(); html.classList.add('padnav'); moveFocus(e.key.slice(5).toLowerCase());   // arrows outside the field: like the D-pad
     }
   });
 
-  // Pad przez Gamepad API (mapowanie standard: 0 A, 1 B, 2 X, 3 Y, 4 L1, 5 R1, 6 L2, 7 R2, 8 View/Back, 9 Menu/Start, 12-15 d-pad, lewy drążek jak d-pad).
-  // Zbocze narastające; kierunki i X (usuń w klawiaturze) powtarzają się po 400 ms co 120 ms; przycisk trzymany w chwili startu pętli nie odpala akcji.
-  // X i Y: WebKitGTK na Decku (libmanette + wirtualny pad Steama) zgłasza je odwrotnie niż standard W3C — przycisk opisany X przychodzi jako 3,
-  // Y jako 2 (obserwacja usera 2026-11-11, TASK-72; na pulpicie z Chrome zostaje standard). Zamiana dotyczy tylko trybu Deck.
-  // View (8) i Menu (9) nie idą tą tabelą: patrz padChord (Menu odpala po puszczeniu, View+Menu to dyktowanie). Indeksy 8/9 na Decku niesprawdzone —
-  // L3+R3 (10+11) pokazuje diagnostykę z numerami wciśniętych przycisków.
+  // Gamepad via the Gamepad API (standard mapping: 0 A, 1 B, 2 X, 3 Y, 4 L1, 5 R1, 6 L2, 7 R2, 8 View/Back, 9 Menu/Start, 12-15 d-pad, left stick like the d-pad).
+  // Rising edge; directions and X (delete in the keyboard) repeat after 400 ms every 120 ms; a button held when the loop starts does not fire an action.
+  // X and Y: WebKitGTK on the Deck (libmanette + Steam's virtual gamepad) reports them swapped relative to the W3C standard — the button labelled X arrives as 3,
+  // Y as 2 (the user's observation 2026-11-11, TASK-72; on desktop with Chrome the standard stays). The swap applies only to Deck mode.
+  // View (8) and Menu (9) do not go through this table: see padChord (Menu fires on release, View+Menu is dictation). Indices 8/9 on the Deck are unverified —
+  // L3+R3 (10+11) shows diagnostics with the numbers of the pressed buttons.
   var VIEW = 8, MENU = 9;
   var BTN = { 0: 'activate', 1: 'back', 4: 'prevScreen', 5: 'nextScreen', 6: 'prevPage', 7: 'nextPage' };
   BTN[isDeck ? 3 : 2] = 'delete'; BTN[isDeck ? 2 : 3] = 'space';
@@ -340,7 +340,7 @@
   var DEAD = 0.5, DELAY = 400, REPEAT = 120;
   var held = {}, repeatOk = {}, prime = true, menuWas = false, menuTainted = false, chordFired = false, diagOn = false, diagWas = false;
   function pressed(b) { return !!b && (b.pressed || b.value > 0.5); }
-  // View+Menu = dyktowanie; Menu samo = wyślij, ale dopiero po puszczeniu i tylko gdy View nie było wciśnięte w trakcie (inaczej akord dałby i nagranie, i wysyłkę)
+  // View+Menu = dictation; Menu alone = send, but only on release and only when View was not pressed in the meantime (otherwise the chord would give both a recording and a send)
   function padChord(view, menu) {
     if (view && menu) { menuTainted = true; if (!chordFired) { chordFired = true; dispatch('record'); } }
     if (menu && !menuWas && view) menuTainted = true;
@@ -348,7 +348,7 @@
     if (!view && !menu) chordFired = false;
     menuWas = menu;
   }
-  // diagnostyka pada (L3+R3 przełącza): numery wciśniętych przycisków — do sprawdzenia mapowania na Decku
+  // gamepad diagnostics (L3+R3 toggles): numbers of the pressed buttons — for checking the mapping on the Deck
   function padDiag(pads, on) {
     var el = $('fb-pad-diag');
     if (on !== diagWas && on) { diagOn = !diagOn; if (el) el.hidden = !diagOn; }
@@ -374,11 +374,11 @@
         });
       });
       padDiag(pads, sticks);
-      if (prime) { menuWas = menu; menuTainted = menu; chordFired = view && menu; }   // przycisk trzymany przy starcie pętli nie odpala akcji
+      if (prime) { menuWas = menu; menuTainted = menu; chordFired = view && menu; }   // a button held at loop start does not fire an action
       else padChord(view, menu);
       Object.keys(now).forEach(function (a) {
         if (prime) { held[a] = ts + DELAY; return; }
-        if (held[a] == null) { held[a] = ts + DELAY; repeatOk[a] = kbOpen(); dispatch(a); }   // X powtarza się tylko jako „usuń” w klawiaturze (nie po otwarciu jej tym X)
+        if (held[a] == null) { held[a] = ts + DELAY; repeatOk[a] = kbOpen(); dispatch(a); }   // X repeats only as „delete” in the keyboard (not after it was opened with that X)
         else if ((STICK[a] || (a === 'delete' && repeatOk[a])) && ts >= held[a]) { held[a] = ts + REPEAT; dispatch(a); }
       });
       Object.keys(held).forEach(function (a) { if (!now[a]) delete held[a]; });
@@ -397,7 +397,7 @@
     }
     if (p.app) sessLabel.textContent = 'Od razu uruchom sesję w projekcie ' + p.app;
     setSession(false);
-    if (p.podglad && isDeck) bg.src = p.podglad;   // tło popupu: aplikacja, z której wywołano uwagę
+    if (p.podglad && isDeck) bg.src = p.podglad;   // popup background: the application the note was invoked from
     if (p.tryb === 'przeglad') {
       reviewMode = true; sentId = p.id; text.readOnly = true;
       $('fb-session-sub').textContent = 'Claude zajmie się założonymi tiketami w repo aplikacji';
@@ -416,7 +416,7 @@
     shotView.disabled = !p.podglad; shotZoom.hidden = !p.podglad;
     setShot(hasShot);
     setState('form'); renderRec();
-    text.focus(); showFocus();   // fokus startowy: pole tekstowe (A albo X otwiera klawiaturę; View+≡ dyktuje, ≡ wysyła)
+    text.focus(); showFocus();   // initial focus: the text field (A or X opens the keyboard; View+≡ dictates, ≡ sends)
     Bridge.getState().then(function (s) { recState = s.state; renderRec(); }, function () {});
   }
   Bridge.fidbekPending().then(function (p) { init(p); }, function (e) { init(null, e); });

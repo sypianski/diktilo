@@ -1,9 +1,9 @@
-//! Sonda trybu Gaming na Steam Decku (TASK-50):
-//! `gamescope_probe [--delay SEK] [--beep] [TEKST]` (domyślnie 5 s, tekst „Test diktilo zażółć 😀”).
-//! Wypisuje wybrany wyświetlacz gamescope, klasę okna z fokusem i wpisuje tekst przez
-//! `xdotool` (schowek najpierw) dokładnie tak, jak demon w `paste_mode = "xdotool_gamescope"`.
-//! `--beep` dodatkowo gra trzy sygnały (start/stop/błąd). Na Decku w trybie Gaming
-//! uruchom z SSH / terminala w tle i w ciągu opóźnienia przełącz fokus na okno docelowe.
+//! Gaming mode probe on the Steam Deck (TASK-50):
+//! `gamescope_probe [--delay SEK] [--beep] [TEKST]` (default 5 s, text „Test diktilo zażółć 😀”).
+//! Prints the chosen gamescope display, the class of the focused window and types the text through
+//! `xdotool` (clipboard first) exactly as the daemon does in `paste_mode = "xdotool_gamescope"`.
+//! `--beep` additionally plays three signals (start/stop/error). On the Deck in Gaming mode
+//! run it from SSH / a terminal in the background and, within the delay, switch focus to the target window.
 
 use std::collections::HashMap;
 use std::time::Duration;

@@ -221,7 +221,7 @@ dependencies = [
 
 [[package]]
 name = "diktilo-cli"
-version = "0.2.50"
+version = "0.2.57"
 dependencies = [
  "anyhow",
  "diktilo-core",
@@ -232,7 +232,7 @@ dependencies = [
 
 [[package]]
 name = "diktilo-core"
-version = "0.2.50"
+version = "0.2.57"
 dependencies = [
  "ab_glyph",
  "anyhow",
@@ -257,7 +257,7 @@ dependencies = [
 
 [[package]]
 name = "diktilo-tauri-glue"
-version = "0.2.50"
+version = "0.2.57"
 dependencies = [
  "anyhow",
  "diktilo-core",

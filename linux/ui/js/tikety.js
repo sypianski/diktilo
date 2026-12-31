@@ -1,20 +1,20 @@
-// Aplikacja Tikety (TASK-86, decyzja PC-013): przegląd i poprawianie tiketów z fidbeku na Decku, osobny proces
-// `diktilo-okno --tikety` ze skrótem Steam. Dane wyłącznie przez Bridge (tikety_* i zdarzenia dyktowania state / live_text / result / error).
+// Tikety app (TASK-86, decision PC-013): review and correction of feedback tickets on the Deck, a separate process
+// `diktilo-okno --tikety` with a Steam shortcut. Data only through the Bridge (tikety_* and the dictation events state / live_text / result / error).
 //
-// Ekrany: lista uwag (lewa kolumna) z podglądem zaznaczonej (prawa: miniatura zrzutu, transkrypcja, propozycje albo założone tikety)
-// i edycja jednej propozycji (przed założeniem) albo założonego tiketu (prośba fidbek_popraw). Lista przychodzi od razu z plików
-// odpowiedzi serwera (tikety_lista), a po chwili z serwera (fidbek_lista: bieżące tytuły, opisy i statusy).
+// Screens: a list of notes (left column) with a preview of the selected one (right: screenshot thumbnail, transcription, proposals or created tickets)
+// and editing of a single proposal (before creating) or of a created ticket (a fidbek_popraw request). The list arrives immediately from the files
+// of the server's replies (tikety_lista), and after a moment from the server (fidbek_lista: current titles, descriptions and statuses).
 //
-// Sterowanie (proste przyciski, bez akordów; aplikacja jest na pierwszym planie):
-//   L1/R1 poprzednia/następna uwaga · D-pad ↑↓ wpis (na brzegu przechodzi do sąsiedniej uwagi) · R2 zaznacz propozycję
-//   A zatwierdź zaznaczone propozycje (przy założonym tikecie: popraw) · X popraw (edycja) · L2 dyktuj poprawkę · Y podgląd zrzutu
-//   View odśwież listę / wróć z edycji · ≡ na liście ODRZUĆ uwagę (pytanie: A tak, View/B nie), w edycji zapisz poprawkę
-//   B: stuknięcie = wstecz o jeden krok (klawiatura → podgląd → pytanie → edycja → lista; na liście tylko przypomnienie), PRZYTRZYMANIE 1,5 s
-//   = WYJŚCIE Z APLIKACJI na każdym ekranie, także przy otwartej klawiaturze, w trakcie wysyłki i po błędzie (szkic poprawki zostaje
-//   w localStorage). Do tego strażnik w Rust: przytrzymanie B 1,5 s (z pada, niezależnie od WebView), brak pulsu z tej strony przez 60 s
-//   i 15 min bezczynności kończą proces.
-// Wejście: Gamepad API (mapowanie standard, X/Y zamienione w trybie Deck jak w fidbek.js) ORAZ klawisze z układu Steam Input „Tikety”
-// (deck/tikety/tikety_deck.py): Enter = A, Escape = B (stuknięcie/przytrzymanie rozpoznajemy po keydown/keyup), F4 = X, F6 = Y, F7/F8 = L1/R1, F2 = L2, F9 = R2, F5 = View, F10 = ≡, strzałki = D-pad.
+// Controls (simple buttons, no chords; the app is in the foreground):
+//   L1/R1 previous/next note · D-pad ↑↓ entry (at the edge moves to the neighbouring note) · R2 select a proposal
+//   A approve the selected proposals (for a created ticket: correct) · X correct (edit) · L2 dictate a correction · Y screenshot preview
+//   View refresh the list / return from editing · ≡ on the list DISMISS the note (question: A yes, View/B no), in editing save the correction
+//   B: a tap = back one step (keyboard → preview → question → editing → list; on the list only a reminder), a HOLD of 1.5 s
+//   = EXIT THE APP on every screen, also with the keyboard open, during sending and after an error (the correction draft stays
+//   in localStorage). Plus a guard in Rust: holding B for 1.5 s (from the pad, independent of the WebView), no heartbeat from this page for 60 s
+//   and 15 min of inactivity end the process.
+// Input: the Gamepad API (standard mapping, X/Y swapped in Deck mode as in fidbek.js) AND keys from the Steam Input layout "Tikety"
+// (deck/tikety/tikety_deck.py): Enter = A, Escape = B (tap/hold recognised by keydown/keyup), F4 = X, F6 = Y, F7/F8 = L1/R1, F2 = L2, F9 = R2, F5 = View, F10 = ≡, arrows = D-pad.
 (function () {
   'use strict';
   var POLL_MS = window.DIKTILO_TK_POLL_MS || 700, LIST_TIMEOUT_MS = window.DIKTILO_TK_LIST_TIMEOUT_MS || 45000, REPLY_TIMEOUT_MS = window.DIKTILO_TK_TIMEOUT_MS || 90000;
@@ -32,20 +32,20 @@
 
   var S = {
     items: [], i: 0, e: 0, screen: 'list', exiting: false, busy: false, input: false,
-    checked: {},    // id uwagi -> {nr: bool} (propozycje; domyślnie wszystkie zaznaczone)
-    edits: {},      // id uwagi -> {nr: {title, description}} (poprawki propozycji przed założeniem)
-    shots: {},      // id uwagi -> {available, podglad} | 'loading'
+    checked: {},    // note id -> {nr: bool} (proposals; all selected by default)
+    edits: {},      // note id -> {nr: {title, description}} (proposal corrections before creating)
+    shots: {},      // note id -> {available, podglad (preview)} | 'loading'
     edit: null,     // {item, kind: 'proposal'|'ticket', nr, ticket, key, orig: {title, description}}
     rec: 'idle', myRec: false, recField: null, refreshedAt: null,
-    hidden: {},     // id odrzuconych uwag (znacznik w katalogu stanu; filtruje też listę z serwera)
-    confirm: null,  // {item}: otwarte pytanie „Odrzucić tę uwagę?”
-    hold: null      // {src, t0, timer, fired}: trwa przytrzymanie B
+    hidden: {},     // ids of dismissed notes (a marker in the state directory; also filters the list from the server)
+    confirm: null,  // {item}: the open question „Odrzucić tę uwagę?” ("Dismiss this note?")
+    hold: null      // {src, t0, timer, fired}: a hold of B is in progress
   };
 
   var i18nOk = false, i18nReady = I18n.load('pl').then(function () { i18nOk = true; }, function () { i18nOk = true; });
   function kbOpen() { return !!(window.Keyboard && Keyboard.isOpen()); }
 
-  // ---------- pomocnicze ----------
+    // ---------- helpers ----------
   var MONTHS = ['sty', 'lut', 'mar', 'kwi', 'maj', 'cze', 'lip', 'sie', 'wrz', 'paź', 'lis', 'gru'];
   function when(t) {
     if (!t) return '';
@@ -67,7 +67,7 @@
   function cleanDesc(s) { return String(s || '').replace(/\r/g, '').split('\n').map(function (l) { return l.replace(/\s+$/, ''); }).join('\n').replace(/\n{3,}/g, '\n\n').trim(); }
   function ticketsWord(n) { return n === 1 ? 'tiket' : (n % 10 >= 2 && n % 10 <= 4 && (n % 100 < 10 || n % 100 >= 20)) ? 'tikety' : 'tiketów'; }
 
-  // ---------- model uwagi ----------
+    // ---------- note model ----------
   function cur() { return S.items[S.i] || null; }
   function pendingProposals(it) { return !!(it && it.propozycje && it.propozycje.length && !it.zatwierdzone && !(it.tikety && it.tikety.length) && it.stan === 'gotowe'); }
   function entries(it) {
@@ -100,14 +100,14 @@
     return { kind: 'wait', text: 'Bez tiketu' };
   }
 
-  // ---------- rysowanie listy ----------
+    // ---------- drawing the list ----------
   function render() {
     var n = S.items.length;
     root.dataset.empty = n ? 'false' : 'true'; emptyEl.hidden = !!n;
     countEl.textContent = n ? (S.i + 1) + ' / ' + n : '';
     if (!n) { listEl.textContent = ''; entriesEl.textContent = ''; renderHint(); return; }
     S.i = Math.max(0, Math.min(S.i, n - 1));
-    // okno wierszy wokół kursora (bez przewijania)
+        // window of rows around the cursor (no scrolling)
     var start = Math.max(0, Math.min(S.i - Math.floor(ROWS / 2), n - ROWS)), end = Math.min(n, start + ROWS);
     listEl.textContent = '';
     for (var k = start; k < end; k++) {
@@ -180,8 +180,8 @@
       .then(function () { if (cur() === it && S.screen === 'list') loadShot(it); });
   }
 
-  // dolna linia: mapa skrótów bieżącego ekranu. Pozycja = przyciski + opis; KAŻDY przycisk ma własny opis, a przy kilku przyciskach w jednej
-  // pozycji stoi między nimi jawny znak: „/” (alternatywa) albo „+” (akord) — dwa chipy obok siebie bez znaku wyglądały jak akord.
+    // bottom line: the shortcut map of the current screen. An entry = buttons + description; EVERY button has its own description, and when there are several buttons in one
+    // entry an explicit sign stands between them: "/" (alternative) or "+" (chord) — two chips side by side without a sign looked like a chord.
   function hintItems() {
     var EXIT = ['B', 'przytrzymaj: wyjście'];
     if (S.screen === 'edit') return [['≡', 'zapisz'], ['L2', S.rec === 'recording' && S.myRec ? 'zakończ dyktowanie' : 'dyktuj'], ['X', 'klawiatura'], ['↑↓', 'pole'], ['View', 'wróć'], EXIT];
@@ -205,7 +205,7 @@
     });
   }
 
-  // ---------- nawigacja ----------
+    // ---------- navigation ----------
   function select(i, e) { S.i = i; S.e = e === 'last' ? Math.max(0, entries(S.items[i]).length - 1) : e || 0; setMsg('', ''); render(); }
   function moveItem(d) { if (!S.items.length) return; var n = Math.max(0, Math.min(S.items.length - 1, S.i + d)); if (n !== S.i) select(n, 0); }
   function moveEntry(d) {
@@ -220,7 +220,7 @@
     var m = checkedMap(it); m[nr] = !m[nr]; setMsg('', ''); render();
   }
 
-  // ---------- odpytywanie odpowiedzi serwera ----------
+    // ---------- polling the server's replies ----------
   function poll(id, timeout, done, failed, late) {
     var t0 = Date.now();
     (function again() {
@@ -236,7 +236,7 @@
     })();
   }
 
-  // ---------- lista: lokalna od razu, potem z serwera ----------
+    // ---------- list: local immediately, then from the server ----------
   function setSrc(kind, s) { root.dataset.src = kind; srcEl.textContent = s; }
   function setItems(list) {
     var keep = cur() && cur().id;
@@ -262,7 +262,7 @@
     }, function (e) { S.refreshing = false; setSrc('error', 'Nie wysłałem prośby o listę: ' + errText(e)); });
   }
 
-  // ---------- zatwierdzanie propozycji ----------
+    // ---------- approving proposals ----------
   function approve() {
     var it = cur();
     if (!pendingProposals(it)) { var en = entries(it)[S.e]; if (en && en.kind === 'ticket') openEdit(); return; }
@@ -286,7 +286,7 @@
     }, function (e) { S.busy = false; setMsg('error', errText(e)); });
   }
 
-  // ---------- odrzucanie błędnie nagranej uwagi (≡ na liście) ----------
+    // ---------- dismissing a wrongly recorded note (≡ on the list) ----------
   function confirmOpen() { return !!S.confirm; }
   function openDiscard() {
     var it = cur();
@@ -331,15 +331,15 @@
     });
   }
 
-  // ---------- edycja ----------
+    // ---------- editing ----------
   function draftLoad(key) {
     try { var d = JSON.parse(localStorage.getItem(DRAFT_KEY) || 'null'); return d && d.key === key && Date.now() - d.t < DRAFT_TTL_MS ? d : null; } catch (e) { return null; }
   }
   function draftSave() {
     if (!S.edit) return;
-    try { localStorage.setItem(DRAFT_KEY, JSON.stringify({ key: S.edit.key, title: eTitle.value, description: eDesc.value, t: Date.now() })); } catch (e) { /* bez magazynu: szkic tylko w pamięci */ }
+    try { localStorage.setItem(DRAFT_KEY, JSON.stringify({ key: S.edit.key, title: eTitle.value, description: eDesc.value, t: Date.now() })); } catch (e) { /* no storage: the draft only in memory */ }
   }
-  function draftDrop() { try { localStorage.removeItem(DRAFT_KEY); } catch (e) { /* bez magazynu */ } }
+  function draftDrop() { try { localStorage.removeItem(DRAFT_KEY); } catch (e) { /* no storage */ } }
 
   function openEdit(opts) {
     var it = cur(), en = entries(it)[S.e];
@@ -411,7 +411,7 @@
     Keyboard.open(field, { doneKey: 'View', extraHint: { keys: ['B'], text: 'Zamknij' }, onClose: function () { root.classList.remove('kbd-open'); draftSave(); renderHint(); } });
   }
 
-  // ---------- dyktowanie (usługa diktilo przez most `ctl`: `start plik`, wynik zdarzeniem `result`) ----------
+    // ---------- dictation (the diktilo service through the `ctl` bridge: `start plik`, the result as a `result` event) ----------
   function renderRec() {
     var recording = S.rec === 'recording', processing = S.rec === 'processing';
     recBtn.setAttribute('aria-pressed', recording && S.myRec ? 'true' : 'false');
@@ -433,7 +433,7 @@
     t = (t || '').trim(); if (!t || !field) return;
     if (field === eTitle) t = t.replace(/[.!?…]+$/, '');
     var v = field.value; field.value = v && !/\s$/.test(v) ? v + ' ' + t : v + t;
-    field.focus(); try { field.setSelectionRange(field.value.length, field.value.length); } catch (e) { /* bez karetki */ }
+    field.focus(); try { field.setSelectionRange(field.value.length, field.value.length); } catch (e) { /* no caret */ }
     draftSave();
   }
   Bridge.on('state', function (s) { S.rec = s.state; if (S.rec === 'idle' || S.rec === 'error') { if (S.rec === 'error') S.myRec = false; } renderRec(); if (S.screen === 'edit') renderHint(); });
@@ -444,7 +444,7 @@
   });
   Bridge.on('error', function (e) { if (S.myRec) { S.myRec = false; liveEl.textContent = ''; setMsg('error', e.message || 'Błąd rozpoznawania.'); renderRec(); } });
 
-  // ---------- podgląd zrzutu ----------
+    // ---------- screenshot preview ----------
   function previewOpen() { return !preview.hidden; }
   function togglePreview() {
     if (previewOpen()) { preview.hidden = true; return; }
@@ -452,20 +452,20 @@
     preview.hidden = false;
   }
 
-  // ---------- wyjście: ZAWSZE MOŻNA, ale tylko przytrzymaniem B ----------
+    // ---------- exit: ALWAYS POSSIBLE, but only by holding B ----------
   function exit() {
     if (S.exiting) return;
     S.exiting = true;
     holdStop(); holdEl.hidden = true; confirmEl.hidden = true;
-    try { if (S.edit) draftSave(); } catch (e) { /* szkic nie blokuje wyjścia */ }
-    try { if (kbOpen()) Keyboard.close(false); } catch (e) { /* nic */ }
-    try { if (S.myRec && (S.rec === 'recording' || S.rec === 'processing')) Bridge.cancelRecording().catch(function () {}); } catch (e) { /* nic */ }
+    try { if (S.edit) draftSave(); } catch (e) { /* the draft does not block exit */ }
+    try { if (kbOpen()) Keyboard.close(false); } catch (e) { /* nothing */ }
+    try { if (S.myRec && (S.rec === 'recording' || S.rec === 'processing')) Bridge.cancelRecording().catch(function () {}); } catch (e) { /* nothing */ }
     bye.hidden = false;
-    // powłoka (Rust) kończy proces po tej komendzie; gdyby most zawiódł, strażnik zrobi to po braku pulsu
-    try { Bridge.tiketyWyjdz().catch(function () {}); } catch (e) { /* nic */ }
+        // the shell (Rust) ends the process after this command; should the bridge fail, the guard does it after the missing heartbeat
+    try { Bridge.tiketyWyjdz().catch(function () {}); } catch (e) { /* nothing */ }
   }
-  // B (przycisk pada 1 albo Escape z układu Steam Input): stuknięcie = krok wstecz, przytrzymanie HOLD_MS = wyjście. Obsługa stoi PRZED
-  // wszystkim innym, więc działa w każdym stanie (klawiatura, wysyłka, błąd, podgląd, pytanie). Pasek pojawia się po HOLD_SHOW_MS.
+    // B (pad button 1 or Escape from the Steam Input layout): a tap = a step back, a hold of HOLD_MS = exit. The handling comes BEFORE
+    // everything else, so it works in every state (keyboard, sending, error, preview, question). The bar appears after HOLD_SHOW_MS.
   function holdStop() { if (S.hold && S.hold.timer) clearInterval(S.hold.timer); S.hold = null; }
   function holdHide() { holdEl.hidden = true; holdBar.style.transform = 'scaleX(0)'; }
   function bDown(src) {
@@ -484,7 +484,7 @@
     if (!h.fired) dispatch('step');
   }
   function bCancel() { if (S.hold) { holdStop(); holdHide(); } }
-  // stuknięcie B: cofa o jeden krok; na liście niczego nie zamyka, tylko przypomina, jak wyjść
+    // a tap of B: goes back one step; on the list it closes nothing, only reminds how to exit
   function stepBack() {
     if (S.confirm) { if (!S.busy) closeConfirm(); return; }
     if (previewOpen()) { togglePreview(); return; }
@@ -496,21 +496,21 @@
     setMsg('', 'Wyjście z aplikacji: przytrzymaj B przez ' + (HOLD_MS / 1000).toLocaleString('pl-PL') + ' s.');
   }
 
-  // ---------- akcje (pad i klawisze z układu Steam Input) ----------
+    // ---------- actions (pad and keys from the Steam Input layout) ----------
   function dispatch(a) {
     S.input = true;
     if (a === 'exit') return exit();
     if (S.exiting) return;
     html.classList.add('padnav');
     if (a === 'step') return stepBack();
-    if (confirmOpen()) {   // pytanie o odrzucenie: A tak; View i B (stepBack) nie; reszta przycisków nic nie robi
+    if (confirmOpen()) {   // the dismissal question: A yes; View and B (stepBack) no; the other buttons do nothing
       if (a === 'activate') discard(); else if (a === 'back' && !S.busy) closeConfirm();
       return;
     }
     if (previewOpen()) { if (a === 'shot' || a === 'back') togglePreview(); return; }
     if (S.screen === 'edit') {
       if (kbOpen()) {
-        // klawiatura ekranowa: jej mapowanie (A wpisz, X usuń, Y spacja, L1/R1 wielkie/znaki, L2/R2 kursor); View = gotowe, ≡ = gotowe + zapisz
+                // on-screen keyboard: its mapping (A type, X delete, Y space, L1/R1 capitals/symbols, L2/R2 cursor); View = done, ≡ = done + save
         var kmap = { activate: 'activate', edit: 'delete', shot: 'space', prevItem: 'prevScreen', nextItem: 'nextScreen', dictate: 'prevPage', toggle: 'nextPage' };
         if (a === 'back') { Keyboard.close(true); return; }
         if (a === 'save') { Keyboard.close(false); save(); return; }
@@ -548,24 +548,24 @@
     row[Math.max(0, Math.min(row.length - 1, i + (dir === 'right' ? 1 : -1)))].focus();
   }
 
-  // klawisze: układ Steam Input „Tikety” wysyła je zamiast przycisków pada; na pulpicie działają też z klawiatury
+    // keys: the Steam Input layout "Tikety" sends them instead of pad buttons; on the desktop they also work from the keyboard
   var KEYS = { F4: 'edit', F6: 'shot', F7: 'prevItem', F8: 'nextItem', F2: 'dictate', F9: 'toggle', F5: 'back', F10: 'save', PageUp: 'prevItem', PageDown: 'nextItem' };
   var ARROWS = { ArrowUp: 'up', ArrowDown: 'down', ArrowLeft: 'left', ArrowRight: 'right' };
   document.addEventListener('keydown', function (e) {
     S.input = true;
-    if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); if (!e.repeat) bDown('key'); return; }   // B: zawsze, przed czymkolwiek innym
+    if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); if (!e.repeat) bDown('key'); return; }   // B: always, before anything else
     if (e.altKey || e.metaKey) return;
     if (e.key === 'Enter' && e.ctrlKey) { e.preventDefault(); dispatch('save'); return; }
     if (e.ctrlKey) return;
     var a = KEYS[e.key];
     var inField = document.activeElement === eTitle || document.activeElement === eDesc;
     if (!a && ARROWS[e.key]) {
-      // w polu na pulpicie strzałki przesuwają kursor; na Decku (D-pad z układu) i przy klawiaturze ekranowej to nawigacja
+            // in a field on the desktop the arrows move the cursor; on the Deck (D-pad from the layout) and with the on-screen keyboard it is navigation
       if (inField && !isDeck && !kbOpen()) return;
       a = ARROWS[e.key];
     }
     if (!a && e.key === 'Enter') {
-      if (inField && !isDeck && !kbOpen() && document.activeElement === eDesc) return;   // pulpit: nowa linia w opisie
+      if (inField && !isDeck && !kbOpen() && document.activeElement === eDesc) return;   // desktop: a new line in the description
       a = 'activate';
     }
     if (!a) return;
@@ -581,8 +581,8 @@
   $('tk-confirm-yes').addEventListener('click', discard); $('tk-confirm-no').addEventListener('click', function () { if (!S.busy) closeConfirm(); });
   shotBtn.addEventListener('click', togglePreview); preview.addEventListener('click', togglePreview);
 
-  // Pad przez Gamepad API (bez układu Steam Input albo na pulpicie): 0 A, 1 B, 2 X, 3 Y, 4 L1, 5 R1, 6 L2, 7 R2, 8 View, 9 ≡, 12-15 D-pad, lewa gałka.
-  // Na Decku X i Y przychodzą zamienione (obserwacja z fidbek.js, TASK-72). B (1): stuknięcie = wstecz, przytrzymanie = wyjście (osobno od BTN). L3+R3 = diagnostyka.
+    // The pad through the Gamepad API (without a Steam Input layout or on the desktop): 0 A, 1 B, 2 X, 3 Y, 4 L1, 5 R1, 6 L2, 7 R2, 8 View, 9 ≡, 12-15 D-pad, left stick.
+    // On the Deck X and Y arrive swapped (an observation from fidbek.js, TASK-72). B (1): a tap = back, a hold = exit (separate from BTN). L3+R3 = diagnostics.
   var BTN = { 0: 'activate', 4: 'prevItem', 5: 'nextItem', 6: 'dictate', 7: 'toggle', 8: 'back', 9: 'save' };
   BTN[isDeck ? 3 : 2] = 'edit'; BTN[isDeck ? 2 : 3] = 'shot';
   var STICK = { up: [1, -1], down: [1, 1], left: [0, -1], right: [0, 1] }, DPAD = { up: 12, down: 13, left: 14, right: 15 };
@@ -608,12 +608,12 @@
       diagWas = sticks;
       if (diagOn) { var idx = []; pads.forEach(function (p) { for (var i = 0; i < p.buttons.length; i++) if (pressed(p.buttons[i])) idx.push(i); }); diag.textContent = 'Przyciski: ' + (idx.join(', ') || '—'); }
       Object.keys(now).forEach(function (a) {
-        if (prime) { held[a] = ts + DELAY; return; }   // przycisk trzymany przy starcie pętli (np. A ze Steama) nie odpala akcji
+        if (prime) { held[a] = ts + DELAY; return; }   // a button held at loop start (e.g. A from Steam) does not fire an action
         if (held[a] == null) { held[a] = ts + DELAY; dispatch(a); }
         else if ((STICK[a] || (a === 'edit' && kbOpen())) && ts >= held[a]) { held[a] = ts + REPEAT; dispatch(a); }
       });
       Object.keys(held).forEach(function (a) { if (!now[a]) delete held[a]; });
-      // B: przy starcie pętli już wciśnięty (np. po skrócie Steam) nie liczy się; potem wciśnięcie startuje przytrzymanie, puszczenie = stuknięcie
+            // B: already pressed at loop start (e.g. after a Steam shortcut) does not count; afterwards a press starts the hold, a release = a tap
       if (!prime) { if (bNow && !bPad) bDown('pad'); else if (!bNow && bPad) bUp('pad'); }
       bPad = bNow;
       prime = false;
@@ -622,11 +622,11 @@
   }
   if (navigator.getGamepads) window.requestAnimationFrame(padLoop);
 
-  // puls dla strażnika w Rust: strona żyje (i czy user coś robił — bezczynność 15 min kończy aplikację)
+    // heartbeat for the guard in Rust: the page is alive (and whether the user did anything — 15 minutes of inactivity ends the app)
   function pulse() { var input = S.input; S.input = false; Bridge.tiketyPuls(input).catch(function () {}); }
   setInterval(pulse, PULSE_MS);
 
-  // ---------- start ----------
+    // ---------- start ----------
   pulse();
   renderHint();
   Bridge.tiketyLista().then(function (r) {
@@ -637,6 +637,6 @@
     .then(refresh);
   Bridge.getState().then(function (s) { S.rec = s.state; renderRec(); }, function () {});
 
-  // testy i diagnostyka (bez wpływu na działanie)
+    // tests and diagnostics (no effect on behaviour)
   window.Tikety = { state: function () { return S; }, dispatch: dispatch };
 })();

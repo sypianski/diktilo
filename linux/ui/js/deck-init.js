@@ -1,6 +1,6 @@
-// Tryb układu Deck (TASK-65.5): klasa .deck na <html> przed pierwszym malowaniem (osobny plik przez CSP).
-// Źródła (pierwsze wygrywa): parametr URL ?ui=deck|desktop (podgląd/MOCK, testy), window.__DIKTILO_UI__
-// (skrypt startowy powłoki Tauri: pod gamescope albo DIKTILO_UI=deck). Bez nich = desktop bez zmian.
+// Deck layout mode (TASK-65.5): the .deck class on <html> before the first paint (a separate file because of CSP).
+// Sources (the first one wins): URL parameter ?ui=deck|desktop (preview/MOCK, tests), window.__DIKTILO_UI__
+// (startup script of the Tauri shell: under gamescope or DIKTILO_UI=deck). Without them = desktop unchanged.
 (function () {
   var mode = null;
   try { mode = new URLSearchParams(location.search).get('ui'); } catch (e) { /* stary silnik: bez parametru */ }

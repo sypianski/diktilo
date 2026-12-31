@@ -1,5 +1,5 @@
-//! Portal GlobalShortcuts (TASK-41): budowanie żądań i parsowanie odpowiedzi/sygnałów
-//! bez D-Bus. Test na żywo (`#[ignore]`) wymaga sesji graficznej z portalem (Deck).
+//! GlobalShortcuts portal (TASK-41): building requests and parsing responses/signals
+//! without D-Bus. The live test (`#[ignore]`) requires a graphical session with the portal (Deck).
 
 use std::collections::HashMap;
 
@@ -91,7 +91,7 @@ fn session_handle_string_or_object_path() {
 fn bound_shortcuts_parsed_from_results() {
     let props: HashMap<&str, Value> =
         HashMap::from([("trigger_description", Value::from("Ctrl+Alt+Space"))]);
-    // jak po deserializacji a(sa{sv}) z D-Bus
+    // as after deserializing a(sa{sv}) from D-Bus
     let res = HashMap::from([(
         "shortcuts".to_string(),
         ov(Value::from(vec![(SHORTCUT_ID, props)])),
@@ -120,8 +120,8 @@ fn signals_map_to_events_only_for_our_session_and_id() {
     assert_eq!(signal_to_event("ShortcutsChanged", s, s, SHORTCUT_ID), None);
 }
 
-/// B5: argumenty `Registry.Register` — app-id zgodny z `diktilo.desktop`, puste opcje,
-/// sygnatura `(sa{sv})`.
+/// B5: arguments of `Registry.Register` — app-id matching `diktilo.desktop`, empty options,
+/// signature `(sa{sv})`.
 #[test]
 fn registry_register_args_match_desktop_file_id() {
     let (id, opts) = registry_register_args();
@@ -133,7 +133,7 @@ fn registry_register_args_match_desktop_file_id() {
         <(&str, HashMap<&str, Value>) as Type>::SIGNATURE.to_string(),
         "(sa{sv})"
     );
-    // install-deck.sh instaluje `<APP_ID>.desktop` — nazwa pliku to app-id portalu.
+    // install-deck.sh installs `<APP_ID>.desktop` — the file name is the portal's app-id.
     let script = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../scripts/install-deck.sh"
@@ -142,8 +142,8 @@ fn registry_register_args_match_desktop_file_id() {
     assert!(script.contains(&format!("{APP_ID}.desktop")));
 }
 
-/// B5: odpowiedź BindShortcuts bez naszego skrótu (np. KDE bez app-id → pusta lista)
-/// to błąd, a nie tylko ostrzeżenie w logu.
+/// B5: a BindShortcuts response without our shortcut (e.g. KDE without an app-id → empty list)
+/// is an error, not just a warning in the log.
 #[test]
 fn bind_response_without_our_shortcut_is_error() {
     let empty: HashMap<String, OwnedValue> = HashMap::new();
@@ -164,8 +164,8 @@ fn bind_response_without_our_shortcut_is_error() {
     assert_eq!(require_bound(&ours).unwrap(), None);
 }
 
-/// B5: portal, który zawiódł (np. nie przypisał skrótu), w trybie `auto` oznacza
-/// spadek na evdev; `portal` nie spada; błąd obu = zbiorczy komunikat.
+/// B5: a portal that failed (e.g. did not bind the shortcut) means, in `auto` mode, a
+/// fallback to evdev; `portal` does not fall back; both failing = a combined message.
 #[tokio::test]
 async fn select_backend_falls_back_to_evdev_when_portal_errs() {
     use diktilo_core::error::Error;
@@ -191,7 +191,7 @@ async fn select_backend_falls_back_to_evdev_when_portal_errs() {
         "auto ma spaść na evdev po błędzie portalu"
     );
 
-    // pref=portal nie próbuje evdev
+    // pref=portal does not try evdev
     let called = std::sync::atomic::AtomicBool::new(false);
     let r = select_backend_with(BackendPreference::Portal, portal_err, || {
         called.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -200,7 +200,7 @@ async fn select_backend_falls_back_to_evdev_when_portal_errs() {
     .await;
     assert!(r.is_err() && !called.load(std::sync::atomic::Ordering::SeqCst));
 
-    // oba padły → błąd z obiema przyczynami
+    // both failed → an error with both causes
     let e = select_backend_with(BackendPreference::Auto, portal_err, evdev_err)
         .await
         .err()
@@ -209,9 +209,9 @@ async fn select_backend_falls_back_to_evdev_when_portal_errs() {
     assert!(e.contains("portal:") && e.contains("evdev:"), "{e}");
 }
 
-/// Na Decku (Desktop Mode, terminal):
-/// `cargo test --test hotkey_portal portal_live -- --ignored --nocapture`, potem
-/// wciśnij/puść skrót (domyślnie F9; `DIKTILO_HOTKEY` nadpisuje) w ciągu 30 s.
+/// On the Deck (Desktop Mode, terminal):
+/// `cargo test --test hotkey_portal portal_live -- --ignored --nocapture`, then
+/// press/release the shortcut (default F9; `DIKTILO_HOTKEY` overrides) within 30 s.
 #[tokio::test]
 #[ignore = "wymaga sesji D-Bus z portalem GlobalShortcuts (Steam Deck, KDE)"]
 async fn portal_live() {

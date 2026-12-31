@@ -1,17 +1,17 @@
-//! Fidbek z oknem po stronie okna Tauri (komendy `fidbek_*` i maszyna pokazywania formularza).
+//! Feedback with a window on the Tauri window side (the `fidbek_*` commands and the form-showing state machine).
 //!
-//! Demon (`diktilo-core::fidbek`, `fidbek_okno = true`) robi zrzut ekranu i zapisuje plik
-//! oczekującego fidbeku (`diktilo_core::fidbek_okno`). Okno:
-//! - [`Watch`] (czysta maszyna, wołana z powłoki co ~300 ms) decyduje, kiedy przełączyć okno
-//!   główne na formularz (`fidbek.html`) i kiedy z niego wyjść (wrócić do `index.html` albo — gdy
-//!   proces wystartował tylko po to — zakończyć aplikację, żeby Steam wrócił do poprzedniej gry);
-//! - komendy [`pending`], [`send`], [`reply`], [`close`] obsługują formularz. UI przekazuje
-//!   wyłącznie tekst, przełącznik zrzutu i pole „uruchom sesję”; ścieżki (zrzut, korzeń biblioteki) liczy Rust.
+//! The daemon (`diktilo-core::fidbek`, `fidbek_okno = true`) takes a screenshot and writes the file of
+//! the pending feedback (`diktilo_core::fidbek_okno`). The window:
+//! - [`Watch`] (a pure state machine, called from the shell every ~300 ms) decides when to switch the main
+//!   window to the form (`fidbek.html`) and when to leave it (go back to `index.html` or — when the
+//!   process was started only for that — quit the app, so Steam returns to the previous game);
+//! - the commands [`pending`], [`send`], [`reply`], [`close`] serve the form. The UI passes
+//!   only the text, the screenshot toggle and the „uruchom sesję” ("start session") field; the paths (screenshot, library root) are computed by Rust.
 //!
-//! Popup (TASK-90): po [`send`] okno zamyka się od razu, a na odpowiedź serwera czeka demon (znacznik
-//! [`fidbek_okno::mark_sent`]) i pokazuje ją jako krótkie powiadomienie. Wyjście z formularza działa zawsze:
-//! B/Escape w UI, przytrzymanie B czytane z pada w Rust (powłoka) i [`Watch`], który wychodzi, gdy oczekująca
-//! uwaga zniknie (wysłana, wygasła po TTL, skasowana).
+//! Popup (TASK-90): after [`send`] the window closes immediately, and the daemon waits for the server's reply (the
+//! [`fidbek_okno::mark_sent`] marker) and shows it as a brief notification. Leaving the form always works:
+//! B/Escape in the UI, holding B read from the gamepad in Rust (the shell) and [`Watch`], which leaves when the pending
+//! note disappears (sent, expired by TTL, deleted).
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,34 +23,34 @@ use diktilo_core::fidbek_okno::{self, Pending};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-/// Największy zrzut pokazywany w podglądzie (większy: formularz działa bez miniatury).
+/// Largest screenshot shown in the preview (larger: the form works without a thumbnail).
 const MAX_PREVIEW_BYTES: u64 = 4 * 1024 * 1024;
 
-/// Argumenty `fidbek_send`.
+/// Arguments of `fidbek_send`.
 #[derive(Debug, Deserialize)]
 pub struct SendArgs {
     pub text: String,
-    /// Przełącznik „załącz zrzut ekranu”.
+    /// The „załącz zrzut ekranu” ("attach a screenshot") toggle.
     pub with_shot: bool,
-    /// Pole „od razu uruchom sesję w projekcie” (TASK-90): prośba dostaje `sesja: true` — serwer po założeniu
-    /// tiketu uruchamia sesję Claude Code w repo aplikacji. Brak = `false` (pole nie trafia do prośby).
+    /// The „od razu uruchom sesję w projekcie” ("start a session in the project right away") field (TASK-90): the request gets `sesja: true` — after creating
+    /// the ticket the server starts a Claude Code session in the app's repo. Missing = `false` (the field does not go into the request).
     #[serde(default)]
     pub sesja: bool,
 }
 
-/// Argumenty `fidbek_approve`.
+/// Arguments of `fidbek_approve`.
 #[derive(Debug, Deserialize)]
 pub struct ApproveArgs {
-    /// Id uwagi (`fidbek_send` → `{id}`), na którą serwer odpowiedział propozycjami.
+    /// Id of the note (`fidbek_send` → `{id}`) to which the server replied with proposals.
     pub id: String,
-    /// Numery wybranych propozycji (od 0).
+    /// Numbers of the chosen proposals (from 0).
     pub chosen: Vec<usize>,
-    /// Jak [`SendArgs::sesja`]: `sesja: true` w prośbie `fidbek_zatwierdz`.
+    /// Like [`SendArgs::sesja`]: `sesja: true` in the `fidbek_zatwierdz` request.
     #[serde(default)]
     pub sesja: bool,
 }
 
-/// Wspólna flaga „formularz poprosił o zamknięcie” (ustawia `fidbek_close`, odbiera powłoka).
+/// Shared flag „the form asked to close” (set by `fidbek_close`, taken by the shell).
 #[derive(Debug, Default)]
 pub struct Gate {
     close: AtomicBool,
@@ -61,29 +61,29 @@ impl Gate {
         self.close.store(true, Ordering::SeqCst);
     }
 
-    /// Zwraca `true` raz po każdej prośbie o zamknięcie.
+    /// Returns `true` once after each close request.
     pub fn take_close(&self) -> bool {
         self.close.swap(false, Ordering::SeqCst)
     }
 }
 
-/// Co powłoka ma zrobić z oknem po kolejnym odczycie stanu.
+/// What the shell should do with the window after the next state read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     None,
-    /// Pokaż formularz (nowy fidbek): przełącz okno główne na `fidbek.html` i daj mu fokus.
+    /// Show the form (new feedback): switch the main window to `fidbek.html` and give it focus.
     ShowForm,
-    /// Formularz skończył. `exit` = proces powstał tylko dla fidbeku: zakończ aplikację;
-    /// inaczej wróć do `index.html`.
+    /// The form is done. `exit` = the process was created only for feedback: quit the app;
+    /// otherwise return to `index.html`.
     Leave { exit: bool },
 }
 
-/// Ile kolejnych odczytów bez oczekującego fidbeku przy otwartym formularzu wystarczy, żeby z niego wyjść
-/// (~2 s przy odczycie co 300 ms). Zwłoka, bo po wysyłce plik znika chwilę przed prośbą o zamknięcie z UI.
+/// How many consecutive reads without pending feedback with the form open are enough to leave it
+/// (~2 s at a read every 300 ms). A grace period, because after sending the file disappears a moment before the close request from the UI.
 pub const MISSING_TICKS_TO_LEAVE: u32 = 7;
 
-/// Maszyna pokazywania formularza. Nie robi I/O; wejście to id oczekującego fidbeku (jeśli jest)
-/// i flaga prośby o zamknięcie.
+/// Form-showing state machine. Does no I/O; the input is the id of the pending feedback (if any)
+/// and the close-request flag.
 #[derive(Debug)]
 pub struct Watch {
     shown: Option<String>,
@@ -92,8 +92,8 @@ pub struct Watch {
 }
 
 impl Watch {
-    /// `pending_at_start`: w chwili startu procesu fidbek już czekał, więc aplikacja została
-    /// uruchomiona dla niego (skrót Steam z demona) i po formularzu ma się zamknąć.
+    /// `pending_at_start`: at process start the feedback was already waiting, so the app was
+    /// launched for it (a Steam shortcut from the daemon) and should close after the form.
     pub fn new(pending_at_start: bool) -> Self {
         Self {
             shown: None,
@@ -102,14 +102,14 @@ impl Watch {
         }
     }
 
-    /// Czy formularz jest teraz pokazany (powłoka: przytrzymanie B z pada zamyka go tylko wtedy).
+    /// Whether the form is shown now (shell: holding B on the gamepad closes it only then).
     pub fn is_shown(&self) -> bool {
         self.shown.is_some()
     }
 
     pub fn tick(&mut self, pending_id: Option<&str>, close_requested: bool) -> Action {
         self.missing = if pending_id.is_none() && self.shown.is_some() { self.missing + 1 } else { 0 };
-        // formularz otwarty, a uwagi już nie ma (wysłana, wygasła, skasowana) — wychodzimy, nawet gdy UI milczy
+        // the form is open and the note is gone (sent, expired, deleted) — we leave even when the UI is silent
         if (close_requested || self.missing >= MISSING_TICKS_TO_LEAVE) && self.shown.is_some() {
             self.shown = None;
             self.missing = 0;
@@ -137,7 +137,7 @@ fn failed(msg: impl Into<String>) -> CommandError {
     CommandError::Failed(msg.into())
 }
 
-/// Odczyt oczekującego fidbeku w katalogu `dir` (powłoka: id do [`Watch::tick`]).
+/// Reads the pending feedback in the directory `dir` (shell: the id for [`Watch::tick`]).
 pub fn pending_id(dir: &Path) -> Option<String> {
     fidbek_okno::read_pending(dir, now()).map(|p| p.id)
 }
@@ -157,12 +157,12 @@ fn view(dir: &Path, p: &Pending) -> Value {
         "widok": widok,
         "zrzut": shot.is_some(),
         "podglad": preview,
-        // "przeglad" = okno pokazuje od razu propozycje tej uwagi (bez formularza); brak pola = zwykły formularz
+        // "przeglad" ("review") = the window immediately shows this note's proposals (no form); a missing field = the ordinary form
         "tryb": p.tryb,
     })
 }
 
-/// `fidbek_pending`: dane formularza albo `{"active": false}`.
+/// `fidbek_pending`: the form data or `{"active": false}`.
 pub fn pending(dir: &Path) -> Value {
     match fidbek_okno::read_pending(dir, now()) {
         Some(p) => view(dir, &p),
@@ -170,12 +170,12 @@ pub fn pending(dir: &Path) -> Value {
     }
 }
 
-/// `fidbek_send`: zapisuje prośbę (z zrzutem tylko przy `with_shot`, z `sesja: true` przy [`SendArgs::sesja`]) w
-/// `<root>/.spektilo`, zostawia znacznik wysłania dla demona ([`fidbek_okno::mark_sent`]), potem kończy fidbek
-/// lokalnie (kasuje plik oczekujący i zrzut). Zwraca `{"id": …}`.
+/// `fidbek_send`: writes the request (with a screenshot only when `with_shot`, with `sesja: true` when [`SendArgs::sesja`]) to
+/// `<root>/.spektilo`, leaves the sent marker for the daemon ([`fidbek_okno::mark_sent`]), then ends the feedback
+/// locally (deletes the pending file and the screenshot). Returns `{"id": …}`.
 ///
-/// Popup (TASK-90) wysyła **zwykły** fidbek, bez `tryb: "propozycje"`: serwer od razu zakłada tikety, a user dostaje
-/// tylko powiadomienie o sukcesie albo błędzie (przegląd i poprawki — aplikacja Tikety).
+/// The popup (TASK-90) sends **ordinary** feedback, without `tryb: "propozycje"`: the server creates the tickets right away, and the user gets
+/// only a notification about success or error (review and fixes — the Tikety app).
 pub fn send(dir: &Path, root: &Path, a: &SendArgs) -> Result<Value, CommandError> {
     let text = a.text.trim();
     if text.chars().count() < MIN_TEXT_CHARS {
@@ -190,7 +190,7 @@ pub fn send(dir: &Path, root: &Path, a: &SendArgs) -> Result<Value, CommandError
     let sent = fidbek::send_request_extra(root, &ctx, text, false, None, session_field(a.sesja));
     match sent {
         Ok(id) => {
-            // bez znacznika demon nie pokaże wyniku, ale tiket i tak powstanie — nie blokujemy wysyłki
+            // without the marker the daemon will not show the result, but the ticket will be created anyway — we do not block sending
             if let Err(e) = fidbek_okno::mark_sent(dir, &id) {
                 tracing::warn!("fidbek: znacznik wysłania: {e}");
             }
@@ -201,7 +201,7 @@ pub fn send(dir: &Path, root: &Path, a: &SendArgs) -> Result<Value, CommandError
     }
 }
 
-/// Pole `sesja` prośby: obiekt `{"sesja": true}` albo nic (serwer bez obsługi pola je pomija).
+/// The `sesja` field of the request: the object `{"sesja": true}` or nothing (a server that does not support the field ignores it).
 fn session_field(on: bool) -> Value {
     if on {
         json!({ "sesja": true })
@@ -210,8 +210,8 @@ fn session_field(on: bool) -> Value {
     }
 }
 
-/// `fidbek_reply`: stan odpowiedzi serwera — `waiting` (pliku jeszcze nie ma), `pending`,
-/// `done` (z `text`) albo `failed` (z `text`).
+/// `fidbek_reply`: the server's reply state — `waiting` (the file is not there yet), `pending`,
+/// `done` (with `text`) or `failed` (with `text`).
 pub fn reply(root: &Path, id: &str) -> Value {
     match fidbek_okno::check_reply(root, id) {
         None => json!({ "state": "waiting" }),
@@ -225,8 +225,8 @@ pub fn reply(root: &Path, id: &str) -> Value {
     }
 }
 
-/// `fidbek_approve`: prosi serwer o założenie wybranych tiketów. Zwraca `{"id": …}` — pod tym id
-/// (nie pod id uwagi) `fidbek_reply` poda numery założonych tiketów.
+/// `fidbek_approve`: asks the server to create the chosen tickets. Returns `{"id": …}` — under this id
+/// (not under the note's id) `fidbek_reply` will give the numbers of the created tickets.
 pub fn approve(root: &Path, a: &ApproveArgs) -> Result<Value, CommandError> {
     if a.chosen.is_empty() {
         return Err(CommandError::Invalid(vec![FieldError::new("chosen", "wybierz co najmniej jeden tiket")]));
@@ -240,7 +240,7 @@ pub fn approve(root: &Path, a: &ApproveArgs) -> Result<Value, CommandError> {
         .map_err(failed)
 }
 
-/// `fidbek_dismiss`: odrzuca uwagę z kolejki przeglądu (znacznik w katalogu stanu; serwer nie zakłada tiketów).
+/// `fidbek_dismiss`: rejects a note from the review queue (a marker in the state directory; the server does not create tickets).
 pub fn dismiss(dir: &Path, id: &str) -> Result<(), CommandError> {
     if !fidbek_okno::valid_id(id) {
         return Err(CommandError::Invalid(vec![FieldError::new("id", "złe id uwagi")]));
@@ -248,8 +248,8 @@ pub fn dismiss(dir: &Path, id: &str) -> Result<(), CommandError> {
     fidbek_okno::review_dismiss(dir, id).map_err(|e| failed(format!("odrzucenie uwagi: {e}")))
 }
 
-/// `fidbek_close`: anuluje albo kończy formularz — kasuje oczekujący fidbek (jeśli został) i
-/// prosi powłokę o wyjście z formularza.
+/// `fidbek_close`: cancels or ends the form — deletes the pending feedback (if left) and
+/// asks the shell to leave the form.
 pub fn close(dir: &Path, gate: &Gate) {
     fidbek_okno::clear_pending(dir);
     gate.request_close();
@@ -257,7 +257,7 @@ pub fn close(dir: &Path, gate: &Gate) {
 
 const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
-/// Standardowy base64 z dopełnieniem (miniatura zrzutu jako `data:` URL; bez nowej zależności).
+/// Standard base64 with padding (the screenshot thumbnail as a `data:` URL; no new dependency).
 pub fn base64(data: &[u8]) -> String {
     let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
     for chunk in data.chunks(3) {
@@ -317,13 +317,13 @@ mod tests {
         assert_eq!(w.tick(None, false), Action::None);
         assert_eq!(w.tick(Some("1-deck-aa"), false), Action::ShowForm);
         assert_eq!(w.tick(Some("1-deck-aa"), false), Action::None);
-        // nowy fidbek, gdy formularz jeszcze otwarty → przeładowanie
+        // new feedback while the form is still open → reload
         assert_eq!(w.tick(Some("2-deck-bb"), false), Action::ShowForm);
     }
 
     #[test]
     fn watch_leaves_when_pending_disappears_even_without_ui_close() {
-        // UI zamarło (np. Gamepad API nie działa pod gamescope), a uwaga wygasła albo została wysłana
+        // the UI froze (e.g. the Gamepad API does not work under gamescope), and the note expired or was sent
         let mut w = Watch::new(true);
         assert_eq!(w.tick(Some("1-deck-aa"), false), Action::ShowForm);
         assert!(w.is_shown());
@@ -332,11 +332,11 @@ mod tests {
         }
         assert_eq!(w.tick(None, false), Action::Leave { exit: true });
         assert!(!w.is_shown());
-        // bez formularza brak uwagi nic nie robi
+        // without the form a missing note does nothing
         for _ in 0..MISSING_TICKS_TO_LEAVE * 2 {
             assert_eq!(w.tick(None, false), Action::None);
         }
-        // licznik zeruje się, gdy uwaga wraca (chwilowo nieczytelny plik nie zamyka formularza)
+        // the counter resets when the note returns (a momentarily unreadable file does not close the form)
         let mut w = Watch::new(false);
         w.tick(Some("2-deck-bb"), false);
         for _ in 1..MISSING_TICKS_TO_LEAVE {
@@ -351,13 +351,13 @@ mod tests {
         let mut w = Watch::new(false);
         w.tick(Some("1-deck-aa"), false);
         assert_eq!(w.tick(None, true), Action::Leave { exit: false });
-        // prośba o zamknięcie bez otwartego formularza nic nie robi
+        // a close request without an open form does nothing
         assert_eq!(w.tick(None, true), Action::None);
 
         let mut w = Watch::new(true);
         assert_eq!(w.tick(Some("1-deck-aa"), false), Action::ShowForm);
         assert_eq!(w.tick(None, true), Action::Leave { exit: true });
-        // wyjście z aplikacji tylko raz: następny fidbek w tym samym procesie wraca do index.html
+        // quitting the app only once: the next feedback in the same process returns to index.html
         w.tick(Some("2-deck-bb"), false);
         assert_eq!(w.tick(None, true), Action::Leave { exit: false });
     }
@@ -406,7 +406,7 @@ mod tests {
             let shot = root.join(".spektilo/fidbek").join(format!("{id}-zrzut.png"));
             assert_eq!(shot.exists(), with_shot);
             assert_eq!(body.get("zrzut").is_some(), with_shot);
-            // znacznik dla demona (on pokaże wynik), fidbek zakończony lokalnie; drugie wysłanie nie przejdzie
+            // the marker for the daemon (it will show the result), feedback ended locally; a second send will not go through
             assert!(fidbek_okno::sent_marker_path(&d, id).unwrap().is_file());
             assert!(fidbek_okno::read_pending(&d, now()).is_none());
             assert!(send(&d, &root, &SendArgs { text: "jeszcze raz".into(), with_shot, sesja: false }).is_err());
@@ -426,7 +426,7 @@ mod tests {
         assert_eq!(body["sesja"], true);
         assert_eq!(body["typ"], "fidbek");
         assert!(body.get("zrzut").is_none());
-        // argumenty z UI: brak pola = false (stare UI nadal działa)
+        // arguments from the UI: a missing field = false (the old UI still works)
         let a: SendArgs = serde_json::from_value(json!({"text": "abc", "with_shot": true})).unwrap();
         assert!(!a.sesja);
         let a: ApproveArgs = serde_json::from_value(json!({"id": "1-deck-aa", "chosen": [0], "sesja": true})).unwrap();
@@ -456,7 +456,7 @@ mod tests {
     #[test]
     fn send_without_library_folder_fails_and_keeps_pending() {
         let d = tmp("nolib");
-        let root = tmp("nolib-root"); // bez .spektilo
+        let root = tmp("nolib-root"); // without .spektilo
         fidbek_okno::write_pending(&d, &fresh_ctx(&d, "8-deck-ee", true)).unwrap();
         let err = send(&d, &root, &SendArgs { text: "uwaga do wysłania".into(), with_shot: true, sesja: false }).unwrap_err();
         assert!(matches!(err, CommandError::Failed(_)));
@@ -509,7 +509,7 @@ mod tests {
         let body: Value =
             serde_json::from_slice(&std::fs::read(root.join(".spektilo/petoj/11-deck-ab-zatw.json")).unwrap()).unwrap();
         assert_eq!(body["sesja"], true);
-        // pusty wybór i obcy id nie zapisują nic
+        // an empty choice and a foreign id write nothing
         assert!(matches!(approve(&root, &ApproveArgs { id: id.into(), chosen: vec![], sesja: false }), Err(CommandError::Invalid(_))));
         assert!(approve(&root, &ApproveArgs { id: "../x".into(), chosen: vec![0], sesja: false }).is_err());
     }

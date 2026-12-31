@@ -1,20 +1,20 @@
-//! Fidbek z oknem: most między demonem a oknem `diktilo-okno`.
+//! Feedback with a window: the bridge between the daemon and the `diktilo-okno` window.
 //!
-//! Przy `fidbek_okno = true` skrót (Deck L5+R5, pad L3+R3) nie nagrywa uwagi na przytrzymanie.
-//! Demon robi zrzut ekranu (PRZED otwarciem okna, żeby okno nie zasłaniało treści), zapisuje
-//! plik „oczekującego fidbeku” w katalogu stanu ([`write_pending`]) i otwiera okno
-//! ([`launch`]). Okno widzi plik, pokazuje formularz (pole tekstowe, przełącznik zrzutu) i sam
-//! wysyła prośbę przez [`fidbek::send_request`] — tą samą ścieżką co nagranie głosowe, więc
-//! format prośby i odpowiedź serwera są identyczne.
+//! With `fidbek_okno = true` the shortcut (Deck L5+R5, pad L3+R3) does not record a note on hold.
+//! The daemon takes a screenshot (BEFORE opening the window, so the window does not cover the content), writes
+//! a "pending feedback" file in the state directory ([`write_pending`]) and opens the window
+//! ([`launch`]). The window sees the file, shows a form (text field, screenshot toggle) and itself
+//! sends the request via [`fidbek::send_request`] — the same path as a voice recording, so the
+//! request format and the server's reply are identical.
 //!
-//! **Tryb przeglądu** (`fidbek_przelacznik`, TASK-79): krótkie wciśnięcie skrótu nagrywa uwagę bez okna, a dłuższe
-//! przytrzymanie otwiera okno z propozycjami tiketów z ostatniej uwagi. Demon prowadzi kolejkę wysłanych uwag
-//! ([`review_push`], plik [`REVIEW_FILE`]); przy przytrzymaniu wybiera najnowszą nierozstrzygniętą ([`review_pick`]) i zapisuje
-//! plik oczekujący z `tryb = "przeglad"` — okno nie pokazuje wtedy formularza, tylko od razu czeka na propozycje tej uwagi.
-//! Odrzucenie przez okno zostawia znacznik ([`review_dismiss`]), więc kolejka ma jednego pisarza (demona).
+//! **Review mode** (`fidbek_przelacznik`, TASK-79): a short press of the shortcut records a note without a window, while a longer
+//! hold opens a window with ticket proposals from the last note. The daemon keeps a queue of sent notes
+//! ([`review_push`], file [`REVIEW_FILE`]); on hold it picks the newest unresolved one ([`review_pick`]) and writes
+//! the pending file with `tryb = "przeglad"` — the window then shows no form, but waits straight away for the proposals for that note.
+//! A dismissal by the window leaves a marker ([`review_dismiss`]), so the queue has a single writer (the daemon).
 //!
-//! Plik niesie tylko dane do podglądu (id, aplikacja, opis ekranu); ścieżki zrzutu i korzenia
-//! biblioteki okno liczy samo (z id i configu), więc skompromitowany plik nie wskaże obcego pliku.
+//! The file carries only data for the preview (id, app, screen description); the paths of the screenshot and of the library
+//! root are computed by the window itself (from the id and config), so a compromised file cannot point at a foreign file.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -25,36 +25,36 @@ use serde_json::Value;
 use crate::fidbek::{self, Ctx, Reply};
 use crate::spawn_util::spawn_retry;
 
-/// Nazwa pliku oczekującego fidbeku w katalogu stanu.
+/// Name of the pending feedback file in the state directory.
 pub const PENDING_FILE: &str = "fidbek-okno.json";
-/// Po tylu sekundach od utworzenia plik uchodzi za porzucony (okno go nie pokaże).
+/// After this many seconds since creation the file counts as abandoned (the window will not show it).
 pub const PENDING_TTL_SECS: u64 = 600;
-/// Domyślne polecenie otwierające okno (desktop; na Decku nadpisuje je `fidbek_okno_cmd`).
+/// Default command that opens the window (desktop; on the Deck `fidbek_okno_cmd` overrides it).
 pub const DEFAULT_COMMAND: &str = "diktilo-okno";
-/// Górny limit pliku oczekującego (ma kilkaset bajtów).
+/// Upper size limit of the pending file (it is a few hundred bytes).
 const MAX_PENDING_BYTES: u64 = 64 * 1024;
 
-/// Zawartość pliku oczekującego fidbeku.
+/// Contents of the pending feedback file.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Pending {
     pub id: String,
-    /// Sekundy epoki w chwili skrótu.
+        /// Epoch seconds at the moment of the shortcut.
     pub t: u64,
-    /// Slug aplikacji z okna z fokusem.
+        /// App slug from the focused window.
     pub app: String,
-    /// Opis ekranu (`widok`, `okno`, `tytul_okna`) — idzie do prośby bez zmian.
+        /// Screen description (`widok`, `okno`, `tytul_okna`) — goes into the request unchanged.
     pub ekran: Value,
-    /// Czy demon zdołał zrobić zrzut (plik leży w katalogu stanu pod [`shot_path`]).
+        /// Whether the daemon managed to take a screenshot (the file is in the state directory under [`shot_path`]).
     pub zrzut: bool,
-    /// `Some("przeglad")` = okno ma pokazać propozycje uwagi `id` (bez formularza); `None` = formularz.
+        /// `Some("przeglad")` = the window is to show the proposals for note `id` (no form); `None` = form.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tryb: Option<String>,
 }
 
-/// Wartość `Pending::tryb` dla okna przeglądu propozycji.
+/// Value of `Pending::tryb` for the proposal review window.
 pub const MODE_REVIEW: &str = "przeglad";
 
-/// Id prośby: `<sekundy>-deck-<hex>` — tylko `[0-9a-z-]`, żeby nie dało się go użyć w ścieżce.
+/// Request id: `<seconds>-deck-<hex>` — only `[0-9a-z-]`, so that it cannot be used in a path.
 pub fn valid_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 64
@@ -65,12 +65,12 @@ pub fn pending_path(dir: &Path) -> PathBuf {
     dir.join(PENDING_FILE)
 }
 
-/// Zrzut ekranu zrobiony przez demona (`fidbek::take_screenshot`).
+/// Screenshot taken by the daemon (`fidbek::take_screenshot`).
 pub fn shot_path(dir: &Path, id: &str) -> Option<PathBuf> {
     valid_id(id).then(|| dir.join(format!("zrzut-{id}.png")))
 }
 
-/// Zapisuje plik oczekującego fidbeku (atomowo, `0600`).
+/// Writes the pending feedback file (atomically, `0600`).
 pub fn write_pending(dir: &Path, ctx: &Ctx) -> std::io::Result<()> {
     let pending = Pending {
         id: ctx.id.clone(),
@@ -85,18 +85,18 @@ pub fn write_pending(dir: &Path, ctx: &Ctx) -> std::io::Result<()> {
     crate::paths::write_atomic_private(&pending_path(dir), &bytes)
 }
 
-/// Plik kolejki wysłanych uwag (tylko demon go pisze).
+/// File of the queue of sent notes (only the daemon writes it).
 pub const REVIEW_FILE: &str = "fidbek-przeglad.json";
-/// Uwaga starsza niż to nie trafia do przeglądu.
+/// A note older than this does not go to review.
 pub const REVIEW_TTL_SECS: u64 = 24 * 3600;
-/// Tyle ostatnich uwag pamięta kolejka.
+/// The queue remembers this many of the latest notes.
 const REVIEW_KEEP: usize = 20;
 
-/// Wysłana uwaga czekająca na przegląd propozycji.
+/// A sent note waiting for a review of proposals.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ReviewEntry {
     pub id: String,
-    /// Sekundy epoki wysłania.
+        /// Epoch seconds of sending.
     pub t: u64,
     pub app: String,
 }
@@ -119,7 +119,7 @@ fn read_review(dir: &Path) -> ReviewFile {
         .unwrap_or_default()
 }
 
-/// Dopisuje wysłaną uwagę do kolejki przeglądu (atomowo, `0600`; zostaje [`REVIEW_KEEP`] ostatnich ważnych).
+/// Appends a sent note to the review queue (atomically, `0600`; the last [`REVIEW_KEEP`] valid ones are kept).
 pub fn review_push(dir: &Path, entry: ReviewEntry, now: u64) -> std::io::Result<()> {
     let mut file = read_review(dir);
     file.entries
@@ -136,36 +136,36 @@ fn dismissed_path(dir: &Path, id: &str) -> Option<PathBuf> {
     valid_id(id).then(|| dir.join(format!("odrzucone-{id}")))
 }
 
-/// Oznacza uwagę jako odrzuconą (puste pliki-znaczniki: okno i demon nie piszą wspólnego pliku).
+/// Marks a note as dismissed (empty marker files: the window and the daemon do not write a shared file).
 pub fn review_dismiss(dir: &Path, id: &str) -> std::io::Result<()> {
     let path = dismissed_path(dir, id).ok_or_else(|| std::io::Error::other("złe id uwagi"))?;
     crate::paths::ensure_private_dir(dir)?;
     crate::paths::write_atomic_private(&path, b"")
 }
 
-/// Znacznik „okno wysłało uwagę `id`” (TASK-90): pusty plik `fidbek-okno-wyslane-<id>` w katalogu stanu. Okno
-/// zamyka się zaraz po wysyłce, więc na odpowiedź serwera czeka demon — po tym znaczniku wie, że ma ją pokazać
-/// jako krótkie powiadomienie (i potem go skasować). Anulowanie formularza nie zostawia znacznika.
+/// Marker "the window sent note `id`" (TASK-90): an empty file `fidbek-okno-wyslane-<id>` in the state directory. The window
+/// closes right after sending, so the daemon waits for the server's reply — from this marker it knows it should show it
+/// as a short notification (and then delete it). Cancelling the form leaves no marker.
 pub fn sent_marker_path(dir: &Path, id: &str) -> Option<PathBuf> {
     valid_id(id).then(|| dir.join(format!("{SENT_MARKER_PREFIX}{id}")))
 }
 
-/// Przedrostek nazwy znacznika [`sent_marker_path`].
+/// Prefix of the marker name [`sent_marker_path`].
 pub const SENT_MARKER_PREFIX: &str = "fidbek-okno-wyslane-";
 
-/// Zapisuje znacznik [`sent_marker_path`] (atomowo, `0600`).
+/// Writes the marker [`sent_marker_path`] (atomically, `0600`).
 pub fn mark_sent(dir: &Path, id: &str) -> std::io::Result<()> {
     let path = sent_marker_path(dir, id).ok_or_else(|| std::io::Error::other("złe id uwagi"))?;
     crate::paths::ensure_private_dir(dir)?;
     crate::paths::write_atomic_private(&path, b"")
 }
 
-/// Czy uwaga ma znacznik odrzucenia (`review_dismiss`) — wspólny dla przeglądu w nakładce i aplikacji Tikety.
+/// Whether a note has a dismissal marker (`review_dismiss`) — shared by the review in the overlay and the Tikety app.
 pub fn is_dismissed(dir: &Path, id: &str) -> bool {
     dismissed_path(dir, id).is_some_and(|p| p.exists())
 }
 
-/// Id wszystkich odrzuconych uwag z katalogu stanu (po znacznikach `odrzucone-<id>`), posortowane.
+/// Ids of all dismissed notes from the state directory (by `odrzucone-<id>` markers), sorted.
 pub fn dismissed_ids(dir: &Path) -> Vec<String> {
     let mut ids: Vec<String> = std::fs::read_dir(dir)
         .map(|rd| {
@@ -179,8 +179,8 @@ pub fn dismissed_ids(dir: &Path) -> Vec<String> {
     ids
 }
 
-/// Najnowsza uwaga do przeglądu: nie wygasła, nie została odrzucona ani zatwierdzona, a serwer nie odpowiedział
-/// jej jeszcze samym tiketem (`Done`/`Failed`) — czyli czeka na propozycje albo je ma.
+/// The newest note for review: not expired, not dismissed or approved, and the server has not yet answered
+/// it with a ticket itself (`Done`/`Failed`) — that is, it is waiting for proposals or has them.
 pub fn review_pick(dir: &Path, root: &Path, now: u64) -> Option<ReviewEntry> {
     read_review(dir).entries.into_iter().rev().find(|e| {
         valid_id(&e.id)
@@ -191,7 +191,7 @@ pub fn review_pick(dir: &Path, root: &Path, now: u64) -> Option<ReviewEntry> {
     })
 }
 
-/// Zapisuje plik oczekujący trybu przeglądu dla uwagi `entry` (okno pokaże jej propozycje).
+/// Writes the pending file of review mode for note `entry` (the window will show its proposals).
 pub fn write_review_pending(dir: &Path, entry: &ReviewEntry, now: u64) -> std::io::Result<()> {
     let pending = Pending {
         id: entry.id.clone(),
@@ -206,8 +206,8 @@ pub fn write_review_pending(dir: &Path, entry: &ReviewEntry, now: u64) -> std::i
     crate::paths::write_atomic_private(&pending_path(dir), &bytes)
 }
 
-/// Oczekujący fidbek, jeśli jest i nie wygasł (`now` = sekundy epoki). Brak, zły JSON, złe id,
-/// zbyt duży plik albo przeterminowanie = `None`.
+/// The pending feedback, if it exists and has not expired (`now` = epoch seconds). Missing, bad JSON, bad id,
+/// too large a file or expiry = `None`.
 pub fn read_pending(dir: &Path, now: u64) -> Option<Pending> {
     let path = pending_path(dir);
     let meta = std::fs::symlink_metadata(&path).ok()?;
@@ -218,8 +218,8 @@ pub fn read_pending(dir: &Path, now: u64) -> Option<Pending> {
     (valid_id(&pending.id) && pending.t.saturating_add(PENDING_TTL_SECS) >= now).then_some(pending)
 }
 
-/// Kończy fidbek: kasuje plik oczekujący, a lokalny zrzut odkłada do archiwum podglądu ([`archive_shot`]; kopia
-/// w folderze Syncthinga jest osobna). Id zrzutu bierze z pliku (jeśli czytelny), więc działa też na przeterminowanym pliku.
+/// Ends the feedback: deletes the pending file and moves the local screenshot to the preview archive ([`archive_shot`]; the copy
+/// in the Syncthing folder is separate). Takes the screenshot id from the file (if readable), so it also works on an expired file.
 pub fn clear_pending(dir: &Path) {
     let path = pending_path(dir);
     if let Some(id) = std::fs::read(&path)
@@ -234,21 +234,21 @@ pub fn clear_pending(dir: &Path) {
     let _ = std::fs::remove_file(path);
 }
 
-/// Katalog archiwum zrzutów (podgląd w aplikacji Tikety, TASK-86): `<katalog stanu>/zrzuty/`.
+/// Screenshot archive directory (preview in the Tikety app, TASK-86): `<state directory>/zrzuty/`.
 pub const SHOT_ARCHIVE_DIR: &str = "zrzuty";
-/// Ile zrzutów trzyma archiwum (najnowsze) i jak długo.
+/// How many screenshots the archive keeps (the newest) and for how long.
 pub const SHOT_ARCHIVE_KEEP: usize = 30;
 pub const SHOT_ARCHIVE_TTL_SECS: u64 = 7 * 24 * 3600;
 
-/// Zrzut uwagi `id` w archiwum katalogu stanu `dir` (`None` = złe id).
+/// Screenshot of note `id` in the archive of state directory `dir` (`None` = bad id).
 pub fn archived_shot_path(dir: &Path, id: &str) -> Option<PathBuf> {
     valid_id(id).then(|| dir.join(SHOT_ARCHIVE_DIR).join(format!("{id}.png")))
 }
 
-/// Przenosi lokalny zrzut `shot` (zwykle `<katalog stanu>/zrzut-<id>.png`) do `<ten sam katalog>/zrzuty/<id>.png`, żeby
-/// aplikacja Tikety mogła go później pokazać (serwer zabiera kopię z folderu Syncthinga). Katalog prywatny, najwyżej
-/// [`SHOT_ARCHIVE_KEEP`] najnowszych plików i nie starszych niż [`SHOT_ARCHIVE_TTL_SECS`]. Błąd przeniesienia = zrzut skasowany
-/// (jak przed TASK-86), nigdy panika.
+/// Moves the local screenshot `shot` (usually `<state directory>/zrzut-<id>.png`) to `<same directory>/zrzuty/<id>.png`, so that
+/// the Tikety app can show it later (the server takes the copy from the Syncthing folder). The directory is private, at most
+/// [`SHOT_ARCHIVE_KEEP`] newest files and none older than [`SHOT_ARCHIVE_TTL_SECS`]. A move error = the screenshot is deleted
+/// (as before TASK-86), never a panic.
 pub fn archive_shot(shot: &Path, id: &str) {
     let Some(dir) = shot.parent() else {
         let _ = std::fs::remove_file(shot);
@@ -264,7 +264,7 @@ pub fn archive_shot(shot: &Path, id: &str) {
     prune_shot_archive(&dir.join(SHOT_ARCHIVE_DIR), std::time::SystemTime::now());
 }
 
-/// Sprząta archiwum: zostawia [`SHOT_ARCHIVE_KEEP`] najnowszych `*.png` nie starszych niż TTL.
+/// Cleans up the archive: keeps the [`SHOT_ARCHIVE_KEEP`] newest `*.png` no older than the TTL.
 pub fn prune_shot_archive(archive: &Path, now: std::time::SystemTime) {
     let Ok(rd) = std::fs::read_dir(archive) else { return };
     let mut files: Vec<(std::time::SystemTime, PathBuf)> = rd
@@ -282,8 +282,8 @@ pub fn prune_shot_archive(archive: &Path, now: std::time::SystemTime) {
     }
 }
 
-/// Kontekst prośby z pliku oczekującego. `with_shot` = czy user zostawił przełącznik na „tak”;
-/// zrzut jest dołączany tylko wtedy, gdy demon go zrobił i plik nadal leży w katalogu stanu.
+/// Request context from the pending file. `with_shot` = whether the user left the toggle on "yes";
+/// the screenshot is attached only if the daemon took it and the file is still in the state directory.
 pub fn ctx_for_send(dir: &Path, pending: &Pending, with_shot: bool) -> Ctx {
     let shot = shot_path(dir, &pending.id)
         .filter(|p| with_shot && pending.zrzut && p.is_file());
@@ -296,8 +296,8 @@ pub fn ctx_for_send(dir: &Path, pending: &Pending, with_shot: bool) -> Ctx {
     }
 }
 
-/// Jednorazowy odczyt odpowiedzi serwera (bez czekania). `None` = pliku jeszcze nie ma albo jest
-/// niepełny (Syncthing dopisuje); `Some(Reply::Pending)` = serwer przyjął, pracuje.
+/// A one-off read of the server's reply (without waiting). `None` = the file does not exist yet or is
+/// incomplete (Syncthing is still writing); `Some(Reply::Pending)` = the server accepted, working on it.
 pub fn check_reply(root: &Path, id: &str) -> Option<Reply> {
     if !valid_id(id) {
         return None;
@@ -306,13 +306,13 @@ pub fn check_reply(root: &Path, id: &str) -> Option<Reply> {
     fidbek::parse_reply(&text).ok()
 }
 
-/// Polecenie otwarcia okna jako argv (bez powłoki): `fidbek_okno_cmd` albo [`DEFAULT_COMMAND`].
+/// The window-opening command as argv (no shell): `fidbek_okno_cmd` or [`DEFAULT_COMMAND`].
 pub fn window_argv(cmd: Option<&str>) -> Vec<String> {
     let raw = cmd.map(str::trim).filter(|c| !c.is_empty()).unwrap_or(DEFAULT_COMMAND);
     raw.split_whitespace().map(str::to_owned).collect()
 }
 
-/// Uruchamia okno (odłączone: stdio puste, dziecko odbierane w tle, żeby nie zostać zombie).
+/// Launches the window (detached: empty stdio, the child reaped in the background so it does not become a zombie).
 pub fn launch(argv: &[String]) -> std::io::Result<()> {
     let (program, args) = argv
         .split_first()
@@ -399,7 +399,7 @@ mod tests {
         for (i, id) in ["100-deck-aa", "200-deck-bb", "300-deck-cc"].iter().enumerate() {
             review_push(&d, entry(id, 100 * (i as u64 + 1)), 400).unwrap();
         }
-        // brak odpowiedzi = czeka na propozycje: najnowsza
+        // no reply = waiting for proposals: the newest
         assert_eq!(review_pick(&d, &root, 400).unwrap().id, "300-deck-cc");
         review_dismiss(&d, "300-deck-cc").unwrap();
         assert_eq!(review_pick(&d, &root, 400).unwrap().id, "200-deck-bb", "odrzucona znika z kolejki");
@@ -505,9 +505,9 @@ mod tests {
         clear_pending(&d);
         assert!(!pending_path(&d).exists());
         assert!(!shot_path(&d, "7-deck-cc").unwrap().exists());
-        // TASK-86: zrzut czeka w archiwum na podgląd w aplikacji Tikety
+                // TASK-86: the screenshot waits in the archive for the preview in the Tikety app
         assert!(archived_shot_path(&d, "7-deck-cc").unwrap().is_file());
-        clear_pending(&d); // drugi raz: bez paniki
+        clear_pending(&d); // a second time: no panic
     }
 
     #[test]
@@ -528,7 +528,7 @@ mod tests {
         assert!(arch.join(format!("{}-deck-aa.png", SHOT_ARCHIVE_KEEP - 1)).exists());
         assert!(!arch.join(format!("{}-deck-aa.png", SHOT_ARCHIVE_KEEP)).exists());
         assert!(arch.join("notatka.txt").exists(), "tylko *.png");
-        // starsze niż TTL znikają, nawet gdy jest ich mało
+                // older than the TTL disappear even when there are few of them
         prune_shot_archive(&arch, now + std::time::Duration::from_secs(SHOT_ARCHIVE_TTL_SECS + 3600));
         assert!(!arch.join("0-deck-aa.png").exists());
         assert!(archived_shot_path(&d, "../x").is_none());
@@ -545,7 +545,7 @@ mod tests {
         assert_eq!(check_reply(&d, id), Some(Reply::Pending));
         std::fs::write(&path, r#"{"stan":"gotowe","opis":"TASK-12 — Tytuł"}"#).unwrap();
         assert_eq!(check_reply(&d, id), Some(Reply::Done("TASK-12 — Tytuł".into())));
-        std::fs::write(&path, r#"{"stan":"gotowe""#).unwrap(); // niepełny plik
+        std::fs::write(&path, r#"{"stan":"gotowe""#).unwrap(); // incomplete file
         assert!(check_reply(&d, id).is_none());
         assert!(check_reply(&d, "../x").is_none());
     }

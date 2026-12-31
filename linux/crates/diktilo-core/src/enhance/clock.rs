@@ -1,9 +1,9 @@
-//! Zegar wstrzykiwany do prewarmu — testy throttlingu są deterministyczne i natychmiastowe.
+//! A clock injected into prewarm — throttling tests are deterministic and instant.
 //!
-//! Świadomie NIE `tokio::time::pause` (feature `test-util`): przy zatrzymanym czasie
-//! tokio auto-przesuwa zegar, gdy runtime czeka na I/O, więc timeouty reqwest i timer
-//! drenażu odpalałyby się „same” w trakcie rozmowy z mockiem HTTP po TCP — kolejność
-//! zdarzeń przestałaby być deterministyczna. [`ManualClock`] przesuwa się tylko jawnie.
+//! Deliberately NOT `tokio::time::pause` (the `test-util` feature): with time paused
+//! tokio auto-advances the clock when the runtime waits on I/O, so the reqwest timeouts and the
+//! drain timer would fire "by themselves" during a conversation with the HTTP mock over TCP — the order
+//! of events would stop being deterministic. [`ManualClock`] advances only explicitly.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -14,13 +14,13 @@ use tokio::sync::watch;
 
 pub type SleepFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
 
-/// Źródło czasu: `now()` do throttlingu i `sleep()` do opóźnionego drenażu.
+/// Time source: `now()` for throttling and `sleep()` for the delayed drain.
 pub trait Clock: Send + Sync + 'static {
     fn now(&self) -> Instant;
     fn sleep(&self, d: Duration) -> SleepFuture;
 }
 
-/// Zegar produkcyjny: `Instant::now()` + `tokio::time::sleep`.
+/// Production clock: `Instant::now()` + `tokio::time::sleep`.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SystemClock;
 
@@ -33,8 +33,8 @@ impl Clock for SystemClock {
     }
 }
 
-/// Zegar ręczny do testów: czas stoi, dopóki nie wywołasz [`ManualClock::advance`];
-/// `sleep()` kończy się dokładnie wtedy, gdy przesunięcie osiągnie cel.
+/// A manual clock for tests: time stands still until you call [`ManualClock::advance`];
+/// `sleep()` ends exactly when the advance reaches the target.
 #[derive(Debug, Clone)]
 pub struct ManualClock {
     base: Instant,
@@ -55,7 +55,7 @@ impl ManualClock {
         }
     }
 
-    /// Przesuwa czas i budzi oczekujące `sleep()`.
+        /// Advances time and wakes pending `sleep()`s.
     pub fn advance(&self, d: Duration) {
         self.offset.send_modify(|o| *o += d);
     }

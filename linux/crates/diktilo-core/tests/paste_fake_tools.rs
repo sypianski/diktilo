@@ -1,5 +1,5 @@
-//! TASK-42: testy wklejania z fałszywymi narzędziami (skrypty sh zapisujące argv i stdin).
-//! Środowisko i katalog narzędzi są przekazywane jawnie — testy nie dotykają zmiennych procesu.
+//! TASK-42: paste tests with fake tools (sh scripts recording argv and stdin).
+//! The environment and the tool directory are passed explicitly — the tests do not touch process variables.
 
 use std::collections::HashMap;
 use std::os::unix::fs::PermissionsExt;
@@ -29,7 +29,7 @@ impl Fake {
         Fake { dir }
     }
 
-    /// Instaluje fałszywe narzędzie kończące się kodem `exit_code`.
+    /// Installs a fake tool that exits with the code `exit_code`.
     fn tool(&self, name: &str, exit_code: i32) {
         let calls = self.dir.join("calls");
         let script = format!(
@@ -41,8 +41,8 @@ impl Fake {
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
-    /// Instaluje narzędzie, które zawiesza się na 60 s (B6). `exec`, żeby `kill`
-    /// trafiał w `sleep`, a nie zostawiał osieroconego potomka.
+    /// Installs a tool that hangs for 60 s (B6). `exec`, so that `kill`
+    /// hits `sleep` rather than leaving an orphaned child.
     fn hanging_tool(&self, name: &str) {
         let p = self.dir.join("bin").join(name);
         std::fs::write(&p, "#!/bin/sh\nexec sleep 60\n").unwrap();
@@ -76,7 +76,7 @@ fn read_call(argv_path: &Path) -> Call {
         .split(|b| *b == 0)
         .map(|s| String::from_utf8(s.to_vec()).unwrap())
         .collect();
-    argv.pop(); // końcowy NUL
+    argv.pop(); // trailing NUL
     let stdin = std::fs::read_to_string(argv_path.with_extension("stdin")).unwrap();
     Call { tool, argv, stdin }
 }
@@ -274,9 +274,9 @@ async fn long_text_passes_through_intact() {
     assert_eq!(typed, text);
 }
 
-/// B6: zawieszone narzędzie nie może blokować wklejania w nieskończoność — po limicie
-/// jest zabijane, błąd zawiera „timeout”, schowek zostaje ustawiony, a następne
-/// narzędzie z łańcucha (ydotool) nadal się próbuje.
+/// B6: a hung tool must not block pasting forever — after the limit
+/// it is killed, the error contains "timeout", the clipboard stays set, and the next
+/// tool in the chain (ydotool) is still tried.
 #[tokio::test]
 async fn hanging_wtype_times_out_clipboard_kept_ydotool_tried() {
     let f = Fake::new("hang");
@@ -307,8 +307,8 @@ async fn hanging_wtype_times_out_clipboard_kept_ydotool_tried() {
     );
 }
 
-/// B6: gdy zawiesza się jedyne narzędzie wklejania, wynik to `Ok` z samym schowkiem
-/// (ClipboardOnly-like), nie zawieszenie.
+/// B6: when the only paste tool hangs, the result is `Ok` with the clipboard alone
+/// (ClipboardOnly-like), not a hang.
 #[tokio::test]
 async fn hanging_only_paste_tool_yields_clipboard_outcome() {
     let f = Fake::new("hang-only");

@@ -1,8 +1,8 @@
-//! Tryby (profile wyjścia) i cele zapisu (TASK-47) — odpowiednik `OutputProfile.swift` /
-//! `SaveTarget.swift` z macOS, w uproszczeniu do potrzeb Linuksa.
+//! Modes (output profiles) and save targets (TASK-47) — the counterpart of `OutputProfile.swift` /
+//! `SaveTarget.swift` from macOS, simplified to Linux needs.
 //!
-//! Plik: `~/.config/diktilo/tryby.toml` ([`crate::paths::modes_path`]), zapis atomowy `0600`.
-//! Brak pliku = jeden wbudowany tryb „Wklej” (domyślny).
+//! File: `~/.config/diktilo/tryby.toml` ([`crate::paths::modes_path`]), atomic write `0600`.
+//! No file = a single built-in mode „Wklej” ("Paste", the default).
 //!
 //! ```toml
 //! default_mode = "wklej"
@@ -17,7 +17,7 @@
 //! id = "notatka"
 //! name = "Notatka"
 //! output = "file"
-//! save_target = "notatki"     # cel zapisu o pasującym rodzaju
+//! save_target = "notatki"     # a save target of the matching kind
 //! llm_prompt = "Zrób z tego notatkę w punktach."
 //! language = "pl"
 //!
@@ -31,8 +31,8 @@
 //! append = false
 //! ```
 //!
-//! **Wykonanie** celów zapisu ([`deliver_to_target`]) to na razie stub — model, walidacja
-//! i CRUD działają; renderowanie nazwy pliku ([`render_filename`]) jest gotowe.
+//! **Execution** of save targets ([`deliver_to_target`]) is a stub for now — the model, validation
+//! and CRUD work; filename rendering ([`render_filename`]) is ready.
 
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
@@ -43,24 +43,24 @@ use crate::error::{CommandError, FieldError};
 use crate::paths;
 use crate::util::{self, Civil};
 
-/// Dokąd trafia tekst w danym trybie.
+/// Where the text goes in a given mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OutputKind {
-    /// Wpisanie/wklejenie do aktywnego okna (jak dotąd demon).
+    /// Typing/pasting into the active window (as the daemon did so far).
     Paste,
-    /// Tylko schowek.
+    /// Clipboard only.
     Clipboard,
-    /// Plik — cel zapisu typu `file`.
+    /// File — a save target of type `file`.
     File,
-    /// Polecenie (argv bez powłoki) z tekstem na stdin — cel typu `command`.
+    /// Command (argv without a shell) with the text on stdin — a target of type `command`.
     Command,
-    /// URL z tekstem — cel typu `url`.
+    /// URL with the text — a target of type `url`.
     Url,
 }
 
 impl OutputKind {
-    /// Czy tryb wymaga celu zapisu (i jakiego rodzaju).
+    /// Whether the mode requires a save target (and of what kind).
     pub fn target_kind(self) -> Option<TargetKind> {
         match self {
             OutputKind::Paste | OutputKind::Clipboard => None,
@@ -75,32 +75,32 @@ fn yes() -> bool {
     true
 }
 
-/// Tryb = profil wyjścia.
+/// Mode = output profile.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OutputProfile {
-    /// Identyfikator: `[a-z0-9_-]`, 1–64 znaki, unikalny.
+    /// Identifier: `[a-z0-9_-]`, 1–64 characters, unique.
     pub id: String,
     pub name: String,
-    /// Ikona (emoji albo nazwa ikony), ≤ 32 znaki.
+    /// Icon (emoji or an icon name), ≤ 32 characters.
     #[serde(default)]
     pub icon: String,
     pub output: OutputKind,
-    /// Id celu zapisu — wymagany dla `file`/`command`/`url`, zakazany dla `paste`/`clipboard`.
+    /// Id of the save target — required for `file`/`command`/`url`, forbidden for `paste`/`clipboard`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub save_target: Option<String>,
-    /// Poprawka LLM włączona (domyślnie tak).
+    /// LLM enhancement enabled (yes by default).
     #[serde(default = "yes")]
     pub enhance: bool,
-    /// Własny prompt LLM tego trybu (`None` = prompt z configu).
+    /// This mode's own LLM prompt (`None` = the prompt from the config).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub llm_prompt: Option<String>,
-    /// Język dyktowania (`None` = z configu).
+    /// Dictation language (`None` = from the config).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub language: Option<String>,
 }
 
 impl OutputProfile {
-    /// Wbudowany tryb domyślny.
+    /// Built-in default mode.
     pub fn builtin_paste() -> Self {
         Self {
             id: "wklej".into(),
@@ -115,7 +115,7 @@ impl OutputProfile {
     }
 }
 
-/// Format pliku celu `file`.
+/// Format of the `file` target file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FileFormat {
@@ -133,7 +133,7 @@ impl FileFormat {
     }
 }
 
-/// Rodzaj celu zapisu (bez parametrów).
+/// Kind of a save target (without parameters).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TargetKind {
@@ -142,27 +142,27 @@ pub enum TargetKind {
     Url,
 }
 
-/// Strategia celu zapisu.
+/// Save target strategy.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SaveTargetKind {
-    /// Plik w katalogu `directory` (`/…` albo `~/…`) o nazwie z szablonu
-    /// (`{date}`, `{time}`, `{datetime}`, `{slug}`) + rozszerzenie formatu.
+    /// A file in the directory `directory` (`/…` or `~/…`) named from the template
+    /// (`{date}`, `{time}`, `{datetime}`, `{slug}`) + the format extension.
     File {
         directory: String,
         filename_template: String,
         #[serde(default)]
         format: FileFormat,
-        /// Dopisywanie do istniejącego pliku zamiast nowego.
+        /// Appending to an existing file instead of a new one.
         #[serde(default)]
         append: bool,
     },
-    /// Polecenie uruchamiane BEZ powłoki: napis dzielony na argv (pierwszy token = program,
-    /// reszta = argumenty), tekst przez stdin — nigdy `sh -c` ani tekst w argv. Utworzenie/zmiana
-    /// celu wymaga natywnego potwierdzenia (poza WebView). Walidacja: niepusty, max 4096,
-    /// bez znaków sterujących (np. nowej linii). Wykonanie (`deliver_to_target`) to wciąż stub.
+    /// A command run WITHOUT a shell: the string is split into argv (the first token = the program,
+    /// the rest = arguments), the text via stdin — never `sh -c` nor the text in argv. Creating/changing
+    /// a target requires native confirmation (outside the WebView). Validation: non-empty, max 4096,
+    /// no control characters (e.g. a newline). Execution (`deliver_to_target`) is still a stub.
     Command { command: String },
-    /// URL `http(s)://` z `{text}` (tekst zakodowany procentowo).
+    /// A `http(s)://` URL with `{text}` (the text percent-encoded).
     Url { template: String },
 }
 
@@ -176,7 +176,7 @@ impl SaveTargetKind {
     }
 }
 
-/// Cel zapisu.
+/// Save target.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SaveTarget {
     pub id: String,
@@ -187,10 +187,10 @@ pub struct SaveTarget {
     pub kind: SaveTargetKind,
 }
 
-/// Zawartość `tryby.toml`.
+/// Contents of `tryby.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModesFile {
-    /// Id trybu domyślnego (musi istnieć, gdy są tryby).
+    /// Id of the default mode (must exist when there are modes).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_mode: Option<String>,
     #[serde(default)]
@@ -218,7 +218,7 @@ fn valid_id(id: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
 }
 
-/// Język: `None`, `"auto"` albo kod ISO 639 (2–3 małe litery ASCII).
+/// Language: `None`, `"auto"` or an ISO 639 code (2–3 lowercase ASCII letters).
 pub fn valid_language(lang: Option<&str>) -> bool {
     match lang {
         None | Some("auto") => true,
@@ -248,12 +248,12 @@ fn check_common(errs: &mut Vec<FieldError>, prefix: &str, id: &str, name: &str, 
     }
 }
 
-/// Katalog domowy do rozwijania `~` (wydzielone dla testów).
+/// Home directory for expanding `~` (factored out for tests).
 fn home() -> PathBuf {
     dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"))
 }
 
-/// Rozwija `~`/`~/…` względem `home`.
+/// Expands `~`/`~/…` relative to `home`.
 pub fn expand_home(dir: &str, home: &Path) -> PathBuf {
     if dir == "~" {
         home.to_path_buf()
@@ -264,7 +264,7 @@ pub fn expand_home(dir: &str, home: &Path) -> PathBuf {
     }
 }
 
-/// Walidacja celu zapisu względem katalogu domowego `home`.
+/// Validation of a save target relative to the home directory `home`.
 pub fn validate_target(t: &SaveTarget, home: &Path) -> Vec<FieldError> {
     let mut errs = Vec::new();
     let p = format!("targets[{}]", t.id);
@@ -347,7 +347,7 @@ pub fn validate_target(t: &SaveTarget, home: &Path) -> Vec<FieldError> {
 }
 
 impl ModesFile {
-    /// Pełna walidacja: pola, unikalność id, odwołania do celów, tryb domyślny.
+    /// Full validation: fields, id uniqueness, target references, default mode.
     pub fn validate(&self) -> Vec<FieldError> {
         self.validate_with_home(&home())
     }
@@ -422,7 +422,7 @@ impl ModesFile {
         errs
     }
 
-    /// Tryb domyślny (jeśli jest).
+    /// Default mode (if any).
     pub fn default_profile(&self) -> Option<&OutputProfile> {
         let d = self.default_mode.as_deref()?;
         self.modes.iter().find(|m| m.id == d)
@@ -437,8 +437,8 @@ impl ModesFile {
     }
 }
 
-/// Renderuje nazwę pliku z szablonu: `{date}` = `2026-10-07`, `{time}` = `14-05-09`,
-/// `{datetime}` = `2026-10-07_14-05-09`, `{slug}` = początek tekstu ([`util::slug`], ≤40)
+/// Renders a filename from a template: `{date}` = `2026-10-07`, `{time}` = `14-05-09`,
+/// `{datetime}` = `2026-10-07_14-05-09`, `{slug}` = the start of the text ([`util::slug`], ≤40)
 /// + `.md`/`.txt`.
 pub fn render_filename(template: &str, now: &Civil, text: &str, format: FileFormat) -> String {
     let date = now.date();
@@ -452,7 +452,7 @@ pub fn render_filename(template: &str, now: &Civil, text: &str, format: FileForm
     format!("{name}.{}", format.extension())
 }
 
-/// Wykonanie celu zapisu — **stub** (TASK-47: tylko model i CRUD).
+/// Executing a save target — a **stub** (TASK-47: only the model and CRUD).
 pub fn deliver_to_target(target: &SaveTarget, _text: &str) -> Result<(), CommandError> {
     Err(CommandError::Failed(format!(
         "wykonanie celu zapisu „{}” nie jest jeszcze zaimplementowane",
@@ -460,7 +460,7 @@ pub fn deliver_to_target(target: &SaveTarget, _text: &str) -> Result<(), Command
     )))
 }
 
-/// Magazyn trybów w pliku TOML (wczytaj → zmień → waliduj → zapisz atomowo `0600`).
+/// Modes store in a TOML file (load → change → validate → save atomically `0600`).
 #[derive(Debug)]
 pub struct ModesStore {
     path: PathBuf,
@@ -487,7 +487,7 @@ impl ModesStore {
         &self.path
     }
 
-    /// Wczytuje plik; brak pliku = [`ModesFile::default`].
+    /// Loads the file; no file = [`ModesFile::default`].
     pub fn load(&self) -> Result<ModesFile, CommandError> {
         match std::fs::read_to_string(&self.path) {
             Ok(s) => Ok(ModesFile::from_toml(&s)?),
@@ -496,7 +496,7 @@ impl ModesStore {
         }
     }
 
-    /// Waliduje i zapisuje całość.
+    /// Validates and saves the whole.
     pub fn save(&self, file: &ModesFile) -> Result<(), CommandError> {
         invalid(file.validate())?;
         paths::write_atomic_private(&self.path, file.to_toml()?.as_bytes())?;
@@ -514,7 +514,7 @@ impl ModesStore {
         Ok(file)
     }
 
-    /// Dodaje tryb; pusty `id` → wygenerowany. Pierwszy tryb zostaje domyślnym.
+    /// Adds a mode; an empty `id` → generated. The first mode becomes the default.
     pub fn add_mode(&self, mut p: OutputProfile) -> Result<ModesFile, CommandError> {
         if p.id.is_empty() {
             p.id = util::new_id().to_ascii_lowercase();
@@ -534,7 +534,7 @@ impl ModesStore {
         })
     }
 
-    /// Zastępuje tryb o tym samym id.
+    /// Replaces the mode with the same id.
     pub fn update_mode(&self, p: OutputProfile) -> Result<ModesFile, CommandError> {
         self.modify(|f| {
             let slot = f
@@ -547,7 +547,7 @@ impl ModesStore {
         })
     }
 
-    /// Usuwa tryb; gdy był domyślny, domyślnym zostaje pierwszy pozostały.
+    /// Removes a mode; when it was the default, the first remaining one becomes the default.
     pub fn remove_mode(&self, id: &str) -> Result<ModesFile, CommandError> {
         self.modify(|f| {
             let before = f.modes.len();
@@ -572,7 +572,7 @@ impl ModesStore {
         })
     }
 
-    /// Dodaje cel zapisu; pusty `id` → wygenerowany.
+    /// Adds a save target; an empty `id` → generated.
     pub fn add_target(&self, mut t: SaveTarget) -> Result<ModesFile, CommandError> {
         if t.id.is_empty() {
             t.id = util::new_id().to_ascii_lowercase();
@@ -601,7 +601,7 @@ impl ModesStore {
         })
     }
 
-    /// Usuwa cel zapisu — błąd, gdy używa go jakiś tryb.
+    /// Removes a save target — an error when some mode uses it.
     pub fn remove_target(&self, id: &str) -> Result<ModesFile, CommandError> {
         self.modify(|f| {
             if let Some(m) = f

@@ -1,23 +1,23 @@
-// Ekran Ustawienia (TASK-53): wszystkie pola Config z config.rs, walidacja po stronie UI + bledy z set_config, klucze API tylko jako pola hasla.
-// Tryb Deck (TASK-66.5): piec grup (Wyglad, Serwer, Skrot i nagrywanie, Wklejanie i sygnalizacja, Zaawansowane) jako pionowe zakladki,
-// podpowiedzi pod przyciskiem "?", stan zapisu stale w naglowku, klucze API jako stan slowem + Zmien/Usun, mikrofon jako okienko wyboru.
+// Settings screen (TASK-53): all Config fields from config.rs, UI-side validation + errors from set_config, API keys only as password fields.
+// Deck mode (TASK-66.5): five groups (Wyglad (Appearance), Serwer (Server), Skrot i nagrywanie (Shortcut and recording), Wklejanie i sygnalizacja (Pasting and signalling), Zaawansowane (Advanced)) as vertical tabs,
+// hints under the "?" button, save state permanently in the header, API keys as a state in words + Zmien/Usun (Change/Delete), the microphone as a picker popup.
 (function () {
   var h = UI.h, t = I18n.t, F = Forms;
-  // pola znane: wszystko inne (np. engine, pad_enabled, local_*) renderuje sie generycznie w "Dodatkowe"
+    // known fields: everything else (e.g. engine, pad_enabled, local_*) is rendered generically in "Dodatkowe" (Extra)
   var KNOWN = ['speaches_url', 'model', 'speaches_api_key', 'language', 'hotkey', 'hotkey_mode', 'hotkey_backend', 'hotkey_max_recording_secs', 'hotkey_debounce_ms',
     'audio_device', 'llm_endpoint', 'llm_model', 'llm_api_key', 'prewarm_enabled', 'llm_system_prompt', 'text_formatting', 'filler_words', 'replacements',
-    'vocabulary',   // edytowane na ekranie Tryby > Slownik (TASK-59.9); w Ustawieniach nie jest renderowane
+    'vocabulary',   // edited on the Tryby > Slownik (Modes > Vocabulary) screen (TASK-59.9); not rendered in Settings
     'paste_mode', 'paste_shortcut', 'feedback'];
-  var NOT_CONFIG = ['version', 'finish_chips', 'default_mode'];   // dodatki UI w get_config MOCK, nie pola Config
-  var DECK_HIDDEN = ['hotkey_kind', 'hotkey_label'];   // dodatki UI z okna (TASK-65.3): na Decku nie sa polami (desktop pokazuje je jak dotad w "Dodatkowe")
-  // = config::PROTECTED_FIELDS (F1/TASK-57): wskazuja program do uruchomienia; rdzen odrzuca zmiane z GUI
+  var NOT_CONFIG = ['version', 'finish_chips', 'default_mode'];   // UI additions in the MOCK get_config, not Config fields
+  var DECK_HIDDEN = ['hotkey_kind', 'hotkey_label'];   // UI additions from the window (TASK-65.3): on the Deck they are not fields (the desktop shows them as before in "Dodatkowe" (Extra))
+    // = config::PROTECTED_FIELDS (F1/TASK-57): they point to a program to run; the core rejects a change from the GUI
   var PROTECTED = ['local_server_path', 'vocabulary_file', 'app_bridge_dir'];
 
   function Settings() {
     var deck = !!(window.Deck && Deck.on);
     var root = h('section', { class: 'screen', 'aria-labelledby': 'set-h' });
     var body = h('div', { class: 'form-stack' });
-    // Deck: stan zapisu stale w naglowku ("✓ Wszystkie zmiany zapisane, HH:MM" / "✕ N pol nie zapisanych"); desktop: tylko toast po zapisie
+        // Deck: save state permanently in the header ("✓ Wszystkie zmiany zapisane, HH:MM" (All changes saved) / "✕ N pol nie zapisanych" (N fields not saved)); desktop: only a toast after saving
     var status = deck ? h('div', { class: 'save-state', role: 'status', 'aria-live': 'polite' }) : null;
     root.append(h('div', { class: 'screen-header' }, h('h1', { class: 'screen-title', id: 'set-h', text: t('settings.title') }), status), body);
     var cfg = null, rows = {}, hkLabel = null, bad = {}, savedAt = null;
@@ -38,12 +38,12 @@
       var c = Object.assign({}, cfg); c[key] = val;
       return Validate.validateConfig(c).filter(function (e) { return e.field === key; });
     }
-    // Etykieta skrotu liczona przez rdzen (hotkey_label) zmienia sie z hotkey i hotkey_backend
+        // The shortcut label computed by the core (hotkey_label) changes with hotkey and hotkey_backend
     function refreshLabel() {
       if (!hkLabel) return;
       Bridge.getConfig().then(function (c) { if (c.hotkey_label) hkLabel.textContent = c.hotkey_label; });
     }
-    // Zapis jednego pola: najpierw walidacja UI, potem set_config (rdzen moze zwrocic wlasne bledy pol).
+        // Saving one field: first UI validation, then set_config (the core may return its own field errors).
     function commit(key, val) {
       var r = rows[key], le = localErrors(key, val);
       if (le.length) { r.setError(le[0].message); return Promise.resolve(false); }
@@ -60,11 +60,11 @@
         r.setError(mine ? mine.message : res.message); return false;
       });
     }
-    function live(key, ctl, parse) {   // natychmiastowa informacja o bledzie podczas pisania
+    function live(key, ctl, parse) {   // immediate error feedback while typing
       ctl.addEventListener('input', function () { var le = localErrors(key, parse(ctl.value)); rows[key].setError(le.length ? le[0].message : null); });
     }
     function nullable(v) { v = v.trim(); return v === '' ? null : v; }
-    // Rejestr wierszy; setError liczy pola z bledem (stan w naglowku Decka) i rozwija zwinieta grupe, w ktorej jest blad
+        // Row registry; setError counts fields with an error (state in the Deck header) and expands the collapsed group that contains the error
     function reg(key, title, hint, control, opts) {
       var r = F.row(title, hint, control, Object.assign({ key: key, help: deck }, opts || {})), inner = r.setError;
       r.setError = function (msg) {
@@ -77,7 +77,7 @@
     function label(key) { return t('cfg.' + key); }
     function hint(key) { var k = 'cfg.' + key + '.hint'; var v = t(k); return v === k ? '' : v; }
 
-    // --- fabryki pol ---
+        // --- field factories ---
     function text(key, o) {
       o = o || {}; var parse = o.nullable ? nullable : function (v) { return v.trim(); };
       var ph = t('cfg.' + key + '.ph'), ctl = F.input({ type: o.type, value: cfg[key], label: label(key), placeholder: ph === 'cfg.' + key + '.ph' ? o.placeholder : ph, list: o.list });
@@ -103,9 +103,9 @@
       wrap.append(ctl, clear);
       return reg(key, label(key), hint(key), wrap, { labelFor: ctl });
     }
-    // Deck: stan slowem ("Klucz zapisany" / "Brak klucza") + "Zmien" / "Usun klucz"; pole do wklejenia to ukryty input, ktorego echo pokazuje
-    // wspolna klawiatura ekranowa (A na "Zmien"). Semantyka jak na desktopie: wartosc idzie przez commit (walidacja, "***" po zapisie), rdzen
-    // zachowuje klucz przy "***", a zmiana adresu przy "***" jest odrzucana po stronie rdzenia. Usuniecie klucza wymaga drugiego A (potwierdzenie).
+        // Deck: state in words ("Klucz zapisany" (Key saved) / "Brak klucza" (No key)) + "Zmien" (Change) / "Usun klucz" (Delete key); the paste field is a hidden input whose echo is shown by
+        // the shared on-screen keyboard (A on "Zmien"). Semantics as on the desktop: the value goes through commit (validation, "***" after saving), the core
+        // keeps the key on "***", and an address change on "***" is rejected on the core side. Deleting the key needs a second A (confirmation).
     function secretDeck(key) {
       var group = h('div', { class: 'secret-group' }), armed = 0;
       var state = h('span', { class: 'chip secret-state', 'aria-live': 'polite' });
@@ -175,13 +175,13 @@
       function stop() { capturing = false; btn.querySelector('span').textContent = t('cfg.hotkey.capture'); document.removeEventListener('keydown', onKey, true); ctl.focus(); }
       ctl.addEventListener('change', function () { commit(key, ctl.value.trim()); }); live(key, ctl, function (v) { return v.trim(); });
       var group = h('div', { class: 'input-group setting-field' }, ctl);
-      if (!deck) {   // "Przechwyc" nasluchuje klawiatury fizycznej - na Decku (pad, klawiatura ekranowa) go nie ma
+      if (!deck) {   // "Przechwyc" (Capture) listens to the physical keyboard - on the Deck (pad, on-screen keyboard) there is none
         btn = UI.button(t('cfg.hotkey.capture'), { small: true, onclick: function () { capturing ? stop() : start(); } });
         btn.addEventListener('blur', function () { if (capturing) stop(); });
         group.append(btn);
       }
       var r = reg(key, label(key), hint(key), group, { labelFor: ctl });
-      if (deck && cfg.hotkey_label) {   // Deck: widoczny skrot w ludzkiej postaci (kombinacja pada albo klawisze), liczony przez rdzen
+      if (deck && cfg.hotkey_label) {   // Deck: the shortcut visible in human form (a pad combo or keys), computed by the core
         hkLabel = h('small', { class: 'hotkey-label', text: cfg.hotkey_label });
         var txt = r.el.querySelector('.setting-text'); txt.insertBefore(hkLabel, txt.querySelector('.field-error'));
       }
@@ -205,8 +205,8 @@
       draw();
       return reg(key, label(key), hint(key), h('div', { class: 'stack-control' }, box, h('div', { class: 'stack-foot' }, addBtn)), { stack: true, labelFor: null });
     }
-    // Pole tylko do odczytu: chronione (program do uruchomienia) albo nieznane tej wersji okna.
-    // Bez obslugi zmiany — wartosc zmienia sie tylko recznie w pliku configu.
+        // Read-only field: protected (a program to run) or unknown to this version of the window.
+        // No change handling — the value changes only manually in the config file.
     function readonly(key) {
       var v = cfg[key], known = t('cfg.' + key) !== 'cfg.' + key, title = known ? label(key) : key;
       if (v !== null && typeof v === 'object') v = JSON.stringify(v);
@@ -214,7 +214,7 @@
       ctl.setAttribute('aria-readonly', 'true');
       return reg(key, title, PROTECTED.indexOf(key) >= 0 ? t('cfg.protected.hint') : t('cfg.extra.hint'), ctl);
     }
-    // Pola spoza glownych sekcji: znane dostaja wlasna kontrolke, chronione i nieznane sa tylko do odczytu.
+        // Fields outside the main sections: known ones get their own control, protected and unknown ones are read-only.
     function extra(key) {
       if (PROTECTED.indexOf(key) >= 0 || !(key in EXTRA)) return readonly(key);
       return EXTRA[key]();
@@ -229,10 +229,10 @@
       pad_buttons_file: function () { return text('pad_buttons_file', { nullable: true }); }
     };
 
-    // --- Deck: mikrofon (decyzja 7a) ---
-    // Z Bridge.caps.audio (MOCK; w Tauri dopiero gdy rdzen dostanie list_audio_devices/mic_test): wiersz "Mikrofon" = przycisk z nazwa biezacego
-    // urzadzenia i "›"; A otwiera okienko pośrodku (jak lista wyboru z padnav.js): urzadzenia, miernik poziomu, "Testuj". Bez caps: zwykle pole
-    // tekstowe audio_device (walidacja isSafeAudioDevice w commit), puste = domyslny mikrofon.
+        // --- Deck: microphone (decision 7a) ---
+        // From Bridge.caps.audio (MOCK; in Tauri only once the core gets list_audio_devices/mic_test): the "Mikrofon" (Microphone) row = a button with the name of the current
+        // device and "›"; A opens a popup in the middle (like the picker list from padnav.js): devices, a level meter, "Testuj" (Test). Without caps: a plain
+        // text field audio_device (isSafeAudioDevice validation in commit), empty = the default microphone.
     function micRow() {
       var key = 'audio_device';
       if (!Bridge.caps.audio) {
@@ -259,7 +259,7 @@
         h('h2', { class: 'mic-title', text: t('settings.mic.title') }), list, meter, result, h('div', { class: 'mic-actions' }, testBtn, doneBtn));
       var wrap = h('div', { class: 'pad-picker-wrap' }, box);
       var entries = [{ id: null, name: t('settings.mic.default') }].concat(devices);
-      if (cfg[key] && !devices.some(function (d) { return d.id === cfg[key]; })) entries.push({ id: cfg[key], name: cfg[key] });   // urzadzenie z configu spoza listy
+      if (cfg[key] && !devices.some(function (d) { return d.id === cfg[key]; })) entries.push({ id: cfg[key], name: cfg[key] });   // a device from the config outside the list
       function mark() {
         list.querySelectorAll('.pad-option').forEach(function (b) { b.setAttribute('aria-selected', String((b.dataset.value || null) === (cfg[key] || null))); });
       }
@@ -295,7 +295,7 @@
       else { document.body.appendChild(wrap); (box.querySelector('[aria-selected="true"]') || box.querySelector('button')).focus(); }
     }
 
-    // --- wyglad (lokalny, nie Config) ---
+        // --- appearance (local, not Config) ---
     var theme = (function () { try { return localStorage.getItem('diktilo.theme') || 'auto'; } catch (e) { return 'auto'; } })();
     var themeCtl = UI.segmented([
       { value: 'auto', label: t('settings.theme.auto'), icon: 'auto' }, { value: 'light', label: t('settings.theme.light'), icon: 'sun' }, { value: 'dark', label: t('settings.theme.dark'), icon: 'moon' }
@@ -304,7 +304,7 @@
     var appearance = F.card(t('settings.appearance'), [F.row(t('settings.theme'), '', themeCtl), F.row(t('settings.language'), '', langSel)]);
     if (!deck) body.append(appearance);
 
-    // Deck: zwijana grupa pol ("Zaawansowane nagrywanie ▾"): przycisk w wierszu + ciało z wierszami; blad pola w zwinietej grupie ja rozwija
+        // Deck: a collapsible group of fields ("Zaawansowane nagrywanie ▾" (Advanced recording)): a button in the row + a body with rows; a field error in a collapsed group expands it
     function collapsible(title, rs) {
       var bodyEl = h('div', { class: 'adv-body', id: 'adv-' + rs[0].el.dataset.field, hidden: true }, rs.map(function (r) { return r.el; }));
       var chev = h('span', { class: 'adv-chev', 'aria-hidden': 'true', text: '▾' });
@@ -322,11 +322,11 @@
       var adv = collapsible(t('settings.advRec'), [number('hotkey_max_recording_secs', 1, 3600), number('hotkey_debounce_ms', 0, 1000)]);
       var llm = [sub(t('settings.llm')), text('llm_endpoint', { type: 'url' }), text('llm_model'), secret('llm_api_key'), sw('prewarm_enabled'), prompt()];
       var tx = [sub(t('settings.text')), sw('text_formatting'), lines('filler_words'), replacements()];
-      // opis funkcji "Własne tryby" (karta zniknela z ekranu Tryby, TASK-66.4): krotki, widoczny tekst; przelacznik zostaje na ekranie Tryby
+            // description of the "Własne tryby" (Custom modes) feature (the card disappeared from the Tryby (Modes) screen, TASK-66.4): short, visible text; the toggle stays on the Tryby screen
       var modes = [sub(t('settings.modes')), h('div', { class: 'setting-row info-row' }, h('div', { class: 'setting-text' },
         h('p', { text: t('feat.modes.summary') }), h('p', { class: 'muted', text: t('feat.modes.info') }), h('p', { class: 'muted', text: t('settings.modes.where') })))];
       var rest = Object.keys(cfg).filter(function (k) { return KNOWN.indexOf(k) < 0 && NOT_CONFIG.indexOf(k) < 0 && DECK_HIDDEN.indexOf(k) < 0; });
-      var order = Object.keys(EXTRA).concat(PROTECTED);   // znane najpierw (stala kolejnosc), potem nieznane
+      var order = Object.keys(EXTRA).concat(PROTECTED);   // known first (fixed order), then unknown
       rest.sort(function (a, b) { var ia = order.indexOf(a), ib = order.indexOf(b); return (ia < 0 ? 1e3 : ia) - (ib < 0 ? 1e3 : ib); });
       var extras = rest.map(extra).filter(Boolean);
       return [
@@ -361,14 +361,14 @@
       syncShortcut(cfg.paste_mode);
       if (!deck) {
         var rest = Object.keys(cfg).filter(function (k) { return KNOWN.indexOf(k) < 0 && NOT_CONFIG.indexOf(k) < 0; });
-        var order = Object.keys(EXTRA).concat(PROTECTED);   // znane najpierw (stala kolejnosc), potem nieznane
+        var order = Object.keys(EXTRA).concat(PROTECTED);   // known first (fixed order), then unknown
         rest.sort(function (a, b) { var ia = order.indexOf(a), ib = order.indexOf(b); return (ia < 0 ? 1e3 : ia) - (ib < 0 ? 1e3 : ib); });
         var extras = rest.map(extra).filter(Boolean);
         if (extras.length) sections.push(F.card(t('settings.extra'), extras));
       }
       body.append.apply(body, sections);
       body.append(h('p', { class: 'muted', text: t('settings.footer') }));
-      // Deck (TASK-65.5/66.5): grupy jako pionowe zakladki z pelnymi nazwami, kazda dzielona na strony (bez przewijania)
+            // Deck (TASK-65.5/66.5): groups as vertical tabs with full names, each split into pages (no scrolling)
       if (deck) {
         var tabs = Deck.tabs(Array.prototype.filter.call(body.children, function (el) { return el.classList.contains('form-section'); }), { label: t('settings.title'), key: 'settings' });
         body.replaceChildren(tabs.el); root._tabs = tabs;

@@ -1,16 +1,16 @@
-//! Etykieta skrótu dla UI (TASK-65.3): „czym dyktować" wynika z RZECZYWISTEGO backendu
-//! (`hotkey_backend`), a nie z pola `hotkey`, które dla pada jest nieużywane (`HotkeySpec`
-//! jest ignorowany — przyciski pochodzą z `przyciski.json`).
+//! Shortcut label for the UI (TASK-65.3): "what to dictate with" comes from the ACTUAL backend
+//! (`hotkey_backend`), not from the `hotkey` field, which is unused for the gamepad (`HotkeySpec`
+//! is ignored — the buttons come from `przyciski.json`).
 //!
-//! - `pad`: kombinacja przycisków z [`ButtonMap`] (plik z `pad_buttons_file`, brak pliku =
-//!   wbudowane domyślne) po ludzku, z wyjątkami per aplikacja, np.
-//!   „View + Menu na padzie” (od 0.2.48 bez wyjątków; wyjątek z `przyciski.json` pokazuje się jako
-//!   „View + Menu na padzie, w Konsole: L2”);
-//! - `auto` / `portal` / `evdev`: skrót z `hotkey` („Ctrl + Alt + Space");
-//! - nic do naciśnięcia (pusty `hotkey`, pad bez żadnego przycisku): [`HotkeyKind::None`].
+//! - `pad`: the button combination from [`ButtonMap`] (file from `pad_buttons_file`, no file =
+//!   built-in defaults) in human form, with per-application exceptions, e.g.
+//!   "View + Menu na padzie" ("View + Menu on the gamepad"; since 0.2.48 without exceptions; an exception from `przyciski.json` shows up as
+//!   "View + Menu na padzie, w Konsole: L2" ("…, in Konsole: L2"));
+//! - `auto` / `portal` / `evdev`: the shortcut from `hotkey` ("Ctrl + Alt + Space");
+//! - nothing to press (empty `hotkey`, gamepad with no button): [`HotkeyKind::None`].
 //!
-//! Zwraca wyłącznie wyliczony tekst — treść `przyciski.json` (pole chronione) nie opuszcza
-//! rdzenia.
+//! Returns only the computed text — the content of `przyciski.json` (a protected field) does not leave the
+//! core.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -20,18 +20,18 @@ use super::pad::{btn_name, ButtonMap, PadKind, PadOptions};
 use super::BackendPreference;
 use crate::config::Config;
 
-/// Podpowiedź, gdy nie ma czego nacisnąć.
+/// Hint when there is nothing to press.
 pub const NO_HOTKEY_LABEL: &str = "brak skrótu — ustaw w Ustawieniach";
 
-/// Rodzaj skrótu (do dobrania sformułowania w UI).
+/// Kind of shortcut (to pick the wording in the UI).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HotkeyKind {
-    /// Przyciski pada.
+    /// Gamepad buttons.
     Pad,
-    /// Klawisz(e) klawiatury (evdev / portal).
+    /// Keyboard key(s) (evdev / portal).
     Key,
-    /// Brak skrótu.
+    /// No shortcut.
     None,
 }
 
@@ -45,14 +45,14 @@ impl HotkeyKind {
     }
 }
 
-/// Etykieta skrótu wyliczona z configu.
+/// Shortcut label computed from the config.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HotkeyLabel {
     pub kind: HotkeyKind,
     pub label: String,
 }
 
-/// Nazwa przycisku pada po ludzku (układ Decka; DualSense ma te same pozycje: A = ✕ itd.).
+/// Gamepad button name in human form (Deck layout; DualSense has the same positions: A = ✕ etc.).
 pub fn button_label(code: u16) -> String {
     let name = btn_name(code).unwrap_or("?");
     match name {
@@ -86,7 +86,7 @@ fn combo_label(combo: &BTreeSet<u16>) -> String {
         .join(" + ")
 }
 
-/// Nazwa aplikacji (klasa okna) po ludzku.
+/// Application name (window class) in human form.
 fn app_label(class: &str) -> String {
     match class {
         "konsole" => "Konsole".into(),
@@ -100,13 +100,13 @@ fn app_label(class: &str) -> String {
     }
 }
 
-/// Ile różnych wyjątków per aplikacja pokazać, zanim etykieta urwie się na „…".
+/// How many different per-application exceptions to show before the label is cut off with "…".
 const MAX_APP_GROUPS: usize = 2;
 
-/// Etykieta pada z mapy przycisków; `None` = pad nie ma żadnej kombinacji (ani domyślnej,
-/// ani w żadnej aplikacji). Aplikacje z pustą kombinacją (pad wyłączony) są pomijane.
+/// Gamepad label from the button map; `None` = the gamepad has no combination at all (neither the default
+/// nor in any application). Applications with an empty combination (gamepad disabled) are skipped.
 pub fn pad_label(map: &ButtonMap) -> Option<String> {
-    // kombinacja → aplikacje, które używają innej niż domyślna (posortowane)
+    // combination → applications that use one other than the default (sorted)
     let mut groups: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for (app, combo) in &map.apps {
         if !combo.is_empty() && *combo != map.default {
@@ -117,7 +117,7 @@ pub fn pad_label(map: &ButtonMap) -> Option<String> {
         }
     }
     let mut parts = Vec::new();
-    // PC-020: Deck dyktuje stuknięciem View, zwykły pad Select + Start — gdy domyślne się różnią, etykieta mówi o obu
+    // PC-020: the Deck dictates with a View tap, a regular gamepad with Select + Start — when the defaults differ, the label mentions both
     let deck = match map.tap_button(None, PadKind::Deck) {
         Some(code) => format!("stuknięcie {}", button_label(code)),
         None => combo_label(&map.deck_default),
@@ -154,17 +154,17 @@ pub fn pad_label(map: &ButtonMap) -> Option<String> {
     Some(out)
 }
 
-/// Etykieta skrótu klawiaturowego; `None` = pusty `hotkey`.
+/// Keyboard shortcut label; `None` = empty `hotkey`.
 pub fn key_label(hotkey: &str) -> Option<String> {
     let h = hotkey.trim();
     if h.is_empty() {
         return None;
     }
-    // zapis użytkownika zostaje, jak w configu — tylko człony rozdzielone „ + "
+    // the user's notation stays as in the config — only the parts are separated with " + "
     Some(h.split('+').map(str::trim).collect::<Vec<_>>().join(" + "))
 }
 
-/// Etykieta skrótu dla `cfg`; dla pada czyta plik przycisków jak demon
+/// Shortcut label for `cfg`; for the gamepad it reads the buttons file like the daemon
 /// ([`PadOptions::from_config`] + [`ButtonMap::load`]).
 pub fn hotkey_label(cfg: &Config) -> HotkeyLabel {
     let none = || HotkeyLabel {
@@ -197,14 +197,14 @@ mod tests {
     #[test]
     fn deck_buttons_file_is_described_in_human_terms() {
         let map = ButtonMap::from_json(DECK_JSON).unwrap();
-        // mpv/luajit wyłączone — pomijane, Konsole i Herdr bez wyjątku (od 0.2.48)
+        // mpv/luajit disabled — skipped, Konsole and Herdr without an exception (since 0.2.48)
         assert_eq!(pad_label(&map).as_deref(), Some("View + Menu na padzie"));
     }
 
     #[test]
     fn a_stale_konsole_l2_entry_in_the_file_is_still_shown() {
-        // stary przyciski.json z Decka (do 0.2.47) miał L2 w Konsole i Herdr: ten wpis wygrywa z wbudowanym,
-        // więc etykieta ma go pokazać, zamiast udawać View + Menu
+        // an old przyciski.json from the Deck (up to 0.2.47) had L2 in Konsole and Herdr: this entry wins over the built-in one,
+        // so the label must show it instead of pretending View + Menu
         let map = ButtonMap::from_json(
             r#"{"domyslnie": ["BTN_SELECT", "BTN_START"],
                 "aplikacje": {"konsole": ["BTN_TL2"], "herdr-app": ["BTN_TL2"], "mpv": []}}"#,
@@ -218,7 +218,7 @@ mod tests {
 
     #[test]
     fn builtin_defaults_when_no_file() {
-        // PC-020: Deck stuknięcie View, zwykły pad Select + Start (View + Menu)
+        // PC-020: the Deck taps View, a regular gamepad Select + Start (View + Menu)
         assert_eq!(
             pad_label(&ButtonMap::default()).as_deref(),
             Some("stuknięcie View na Decku, View + Menu na padzie")
@@ -263,7 +263,7 @@ mod tests {
             Some("Ctrl + Alt + Space")
         );
         assert_eq!(key_label("  ").as_deref(), None);
-        // niepoprawny skrót nie znika — użytkownik widzi, co jest w configu
+        // an invalid shortcut does not vanish — the user sees what is in the config
         assert_eq!(key_label("Hyper+X").as_deref(), Some("Hyper + X"));
         assert_eq!(
             key_label("ctrl + alt+Space").as_deref(),

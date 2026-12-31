@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="pl" class="tl-page">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; font-src 'self'; connect-src 'self'">
+<meta name="color-scheme" content="light dark">
+<title>Tiketilo</title>
+<link rel="icon" href="assets/icon-128.png">
+<link rel="stylesheet" href="css/fonts.css">
+<link rel="stylesheet" href="css/tokens.css">
+<link rel="stylesheet" href="css/tiketilo.css">
+<script src="js/theme-init.js"></script>
+<script src="js/deck-init.js"></script>
+</head>
+<body>
+<!-- Okno tiketilo (TASK-13): ta strona jest tylko poczekalnią. Powłoka (src-tauri/src/main.rs) sama sprawdza, czy usługa
+     tiketilo odpowiada, i przechodzi na jej stronę; tu pokazuje „Łączę…” albo czytelny błąd z numerem próby
+     (window.tiketiloStatus woła powłoka). Wyjście: przytrzymanie B 1,5 s czyta powłoka z pada, nie ta strona. -->
+<main class="tl" id="tl" data-state="laczenie">
+  <h1 class="tl-title">Tiketilo</h1>
+  <p class="tl-lead" id="tl-lead" role="status" aria-live="polite">Łączę z usługą tiketilo…</p>
+  <p class="tl-reason" id="tl-reason"></p>
+  <p class="tl-meta" id="tl-meta"></p>
+  <p class="tl-hint"><kbd>B</kbd> przytrzymaj 1,5 s, żeby wyjść</p>
+</main>
+<script src="js/tiketilo.js"></script>
+</body>
+</html>
