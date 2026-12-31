@@ -12,6 +12,9 @@ IN=dist/public
 for f in diktilo whisper-server THIRD-PARTY-NOTICES.txt; do
     [ -s "$IN/$f" ] || { echo "package-deck: no $IN/$f (scripts/build-public.sh)" >&2; exit 1; }
 done
+[ "$(sed -n 's/^commit //p' "$IN/BUILD" 2>/dev/null)" = "$(git rev-parse HEAD)" ] ||
+    { echo "package-deck: $IN was not built from HEAD (scripts/build-public.sh)" >&2; exit 1; }
+(cd "$IN" && grep -v '^commit ' BUILD | sha256sum --quiet --strict -c -) || { echo "package-deck: $IN changed after the build" >&2; exit 1; }
 LC_ALL=C grep -aqF "$version" "$IN/diktilo" || { echo "package-deck: $IN/diktilo is not version $version" >&2; exit 1; }
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/diktilo-package.XXXXXX")

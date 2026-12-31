@@ -1,6 +1,6 @@
 //! Local engine: whisper.cpp (`whisper-server`) as an alternative to speaches — TASK-48.
 //!
-//! A port of the `Whisper` class from `~/aparati/steamdeck/diktilo-deck/diktilo.py`:
+//! A port of the `Whisper` class from the old Python client (`diktilo.py`):
 //! - the `whisper-server` process starts at the first recording ([`LocalEngine::ensure_started`]
 //!   called already at the start of recording — the model loads while the user speaks);
 //! - readiness = `GET /health` → 200 (the server loads the model BEFORE `listen`, so the answer

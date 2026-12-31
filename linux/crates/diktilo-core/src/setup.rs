@@ -18,6 +18,10 @@ pub const BUNDLED_SERVER: &str = "../lib/diktilo/whisper-server";
 /// Environment variable with the API key of the user's server (not an argument: those are visible in `ps`).
 pub const SERVER_KEY_ENV: &str = "DIKTILO_SERVER_API_KEY";
 
+/// `recordings_keep` written for a new installation: the public build keeps no voice recordings unless the user asks
+/// for it. A config without the field still means 10 ([`Config::default`]), so older installations do not change.
+pub const NEW_RECORDINGS_KEEP: u32 = if crate::config::BUILTIN_SPEACHES_URL.is_some() { 10 } else { 0 };
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Model {
     Turbo,
@@ -197,6 +201,8 @@ pub struct Plan {
     pub whisper_server: Option<PathBuf>,
     /// `local_model`: only for models other than the default one (that one is looked up by the program itself).
     pub model_path: Option<PathBuf>,
+    /// `recordings_keep`: how many voice recordings stay on the disk.
+    pub recordings_keep: u32,
 }
 
 impl Plan {
@@ -245,6 +251,12 @@ impl Plan {
             UiLanguage::En => "ui_language = \"en\"",
             UiLanguage::Auto => "ui_language = \"auto\"",
         });
+        line("");
+        line(tr(
+            "# Ile ostatnich nagrań głosu zachowywać na dysku (~/.local/share/diktilo/nagrania). 0 = żadnych.",
+            "# How many last voice recordings to keep on the disk (~/.local/share/diktilo/nagrania). 0 = none.",
+        ));
+        line(&format!("recordings_keep = {}", self.recordings_keep));
         line("");
         match self.device {
             Device::Deck => {
@@ -365,6 +377,7 @@ pub fn make_plan(
         device,
         whisper_server,
         model_path: None,
+        recordings_keep: NEW_RECORDINGS_KEEP,
     };
 
     if engine == Engine::Local {
@@ -560,6 +573,12 @@ pub async fn run(o: &Options, path: &Path, env: &CacheEnv, con: &mut Console<'_>
         plan.model_path = snapshot.filter(|_| plan.model != Model::Turbo);
     }
 
+    // `--force` replaces the settings of an existing installation, but does not silently stop keeping recordings
+    if path.exists() {
+        if let Ok(old) = Config::load_from(path) {
+            plan.recordings_keep = old.recordings_keep;
+        }
+    }
     let text = plan.to_toml();
     let cfg = Config::from_toml(&text)?;
     if let Some(e) = cfg.validate().first() {
@@ -656,6 +675,10 @@ mod tests {
         assert!(LocalConfig::from_config(&c).uses_default_model());
         assert_eq!(c.hotkey_backend, crate::hotkey::BackendPreference::Pad);
         assert_eq!(c.paste_mode, crate::paste::PasteMode::XdotoolGamescope);
+        assert_eq!(c.recordings_keep, NEW_RECORDINGS_KEEP);
+        if crate::config::BUILTIN_SPEACHES_URL.is_none() {
+            assert_eq!(c.recordings_keep, 0, "a new public installation keeps no voice recordings");
+        }
         assert!(c.overlay && c.llm_endpoint.is_empty() && !c.fidbek && !c.tiketilo_okno);
     }
 
@@ -709,7 +732,9 @@ mod tests {
         o = Options { force: true, engine: Some(Engine::Speaches), server: Some("http://127.0.0.1:2".into()), ..o };
         run(&o, &path, &env, &mut Console { input: &mut &b""[..], output: &mut sink }).await.unwrap();
         assert_eq!(std::fs::read_to_string(dir.join("config.toml.bak")).unwrap(), old);
-        assert_eq!(Config::load_from(&path).unwrap().speaches_url, "http://127.0.0.1:2");
+        let new = Config::load_from(&path).unwrap();
+        assert_eq!(new.speaches_url, "http://127.0.0.1:2");
+        assert_eq!(new.recordings_keep, 10, "the old config had no value, which means 10");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

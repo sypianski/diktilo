@@ -1,6 +1,6 @@
 //! Herdr layout from the VPS: the focused pane, its rectangle in cells and the rows of the `❯` field.
 //!
-//! Herdr runs on the VPS (`ssh ibn` in Konsole on the Deck), so the layout is fetched with a single query to
+//! Herdr runs on a remote server (`ssh my-server` in Konsole on the Deck), so the layout is fetched with a single query to
 //! its shell (a long-lived session, and if it fails a one-off `ssh <host> bash -c '…'`):
 //! `herdr pane layout` (no arguments: the globally focused pane, its rectangle and area) +
 //! the visible lines of that pane with colours (`herdr pane read --format ansi`). The response is JSON,
@@ -556,22 +556,22 @@ mod tests {
     #[test]
     fn query_runs_one_ssh_with_a_bash_wrapped_script() {
         let f = Fake(Default::default());
-        assert!(query_with(&f, "ibn", None).is_some());
+        assert!(query_with(&f, "my-server", None).is_some());
         let calls = f.0.borrow();
         assert_eq!(calls.len(), 1);
-        assert!(calls[0].starts_with("ssh -o BatchMode=yes -o ConnectTimeout=2 -- ibn bash -c '"));
+        assert!(calls[0].starts_with("ssh -o BatchMode=yes -o ConnectTimeout=2 -- my-server bash -c '"));
         assert!(!REMOTE_SCRIPT.contains('\''), "apostrof zepsułby bash -c '…' pod fishem");
     }
 
     #[test]
     fn query_shares_one_connection_when_there_is_a_private_runtime_dir() {
         let f = Fake(Default::default());
-        assert!(query_with(&f, "ibn", Some("/run/user/1000")).is_some());
+        assert!(query_with(&f, "my-server", Some("/run/user/1000")).is_some());
         let call = f.0.borrow()[0].clone();
         assert!(call.starts_with("ssh -o BatchMode=yes -o ConnectTimeout=2 -o ControlMaster=auto "));
         assert!(call.contains("-o ControlPath=/run/user/1000/diktilo-herdr-%C "));
         assert!(call.contains("-o ControlPersist=3600"));
-        assert!(call.contains(" -- ibn bash -c '"), "opcje przed `--`, host po nim");
+        assert!(call.contains(" -- my-server bash -c '"), "opcje przed `--`, host po nim");
     }
 
     #[test]
@@ -623,23 +623,23 @@ mod tests {
         };
         let script = format!("echo '{}'; echo ---; echo tekst", json());
         for _ in 0..2 {
-            let l = query_session(&slot, "ibn", &open, &script).unwrap().unwrap();
+            let l = query_session(&slot, "my-server", &open, &script).unwrap().unwrap();
             assert_eq!(l.pane, CellRect { x: 0, y: 0, w: 77, h: 34 });
         }
         assert_eq!(opened.get(), 1, "druga odpowiedź z tej samej sesji");
-        assert_eq!(query_session(&slot, "ibn", &open, "echo nic").unwrap(), None, "to nie Herdr");
+        assert_eq!(query_session(&slot, "my-server", &open, "echo nic").unwrap(), None, "to nie Herdr");
         assert_eq!(opened.get(), 1, "nieczytelna odpowiedź nie psuje sesji");
         assert!(session_ready(&slot));
         *slot.lock().unwrap() = None;
         assert!(!session_ready(&slot), "po zerwaniu nie ma sesji i można otworzyć nową");
-        assert!(query_session(&slot, "ibn", &|_| None, &script).is_err(), "brak sesji → zapytanie jednorazowe");
+        assert!(query_session(&slot, "my-server", &|_| None, &script).is_err(), "brak sesji → zapytanie jednorazowe");
         assert_eq!(query_session(&slot, "-oProxyCommand=x", &open, &script).unwrap(), None);
     }
 
     #[test]
     fn suspicious_hosts_never_reach_ssh() {
         let f = Fake(Default::default());
-        for h in ["", "-oProxyCommand=x", "a b", "ibn\n"] {
+        for h in ["", "-oProxyCommand=x", "a b", "my-server\n"] {
             assert!(query(&f, h).is_none(), "{h:?}");
         }
         assert!(f.0.borrow().is_empty());

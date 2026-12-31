@@ -83,8 +83,23 @@ if ! "$BIN" setup ${ARGS[@]+"${ARGS[@]}"}; then
     exit 4
 fi
 
+stays_up() { # `restart` succeeds as soon as the process exists; an early failure shows a moment later
+    local i
+    for i in 1 2 3 4 5; do
+        sleep 1
+        systemctl --user is-active --quiet diktilo.service || return 1
+    done
+}
 if [ "$SERVICE" = 1 ]; then
+    # earlier failed starts must not count against this one (StartLimitBurst)
+    if command -v systemctl >/dev/null; then systemctl --user reset-failed diktilo.service 2>/dev/null || true; fi
     if command -v systemctl >/dev/null && systemctl --user enable diktilo.service && systemctl --user restart diktilo.service; then
+        if ! stays_up; then
+            printf 'install: the files are in place, but the service stops right after the start. Its last messages:\n' >&2
+            journalctl --user-unit diktilo.service -n 12 --no-pager -o cat >&2 2>/dev/null || true
+            printf 'install: after fixing the cause run: systemctl --user restart diktilo.service\n' >&2
+            exit 1
+        fi
         printf 'The service is running and will start with every session. Log: journalctl --user -u diktilo -f\n'
     else
         printf 'install: the service was not started; try: systemctl --user enable --now diktilo.service\n' >&2

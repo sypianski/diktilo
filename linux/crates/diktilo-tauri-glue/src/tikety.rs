@@ -9,7 +9,7 @@
 //!
 //! Data: the local list from `<root>/.spektilo/respondoj/` (immediately, also offline) and a refresh from the server with a
 //! `fidbek_lista` request (current ticket titles, descriptions and statuses). Changes: `fidbek_zatwierdz` with `zmiany` (proposals before
-//! creation) and `fidbek_popraw` (ticket already created). Protocol: `~/utensili/yt/docs/prosby.md`.
+//! creation) and `fidbek_popraw` (ticket already created). Protocol: `docs/prosby.md` of the ticket server.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};

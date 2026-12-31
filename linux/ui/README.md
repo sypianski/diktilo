@@ -236,7 +236,7 @@ Motyw: `prefers-color-scheme` + przełącznik w Ustawieniach (Systemowy/Jasny/Ci
 
 **Deck, „Auto” (TASK-80):** pod gamescope `prefers-color-scheme` w WebKitGTK zawsze mówi „jasny”, więc w trybie Deck „Auto” nie patrzy na system, tylko na tło terminala:
 `js/theme-follow.js` pyta rdzeń (`Bridge.terminalTheme()` → `{dark: true|false|null}`), który czyta domyślny profil Konsole (`konsolerc` → `<profil>.profile` → `ColorScheme=` → tło schematu;
-`theme::default_terminal_is_dark`). Ten profil przestawia `sunilo` o wschodzie i zachodzie słońca (`~/aparati/steamdeck/sunilo-deck`), więc okno zmienia się razem z Konsole, Herdrem i nakładką.
+`theme::default_terminal_is_dark`). Ten profil przestawia `sunilo` o wschodzie i zachodzie słońca, więc okno zmienia się razem z Konsole, Herdrem i nakładką.
 Odświeżanie: start, co 60 s, przy powrocie fokusu/widoczności i po wyborze „Auto” w Ustawieniach. Ostatnia odpowiedź jest w `localStorage` (`diktilo.termdark`), żeby `theme-init.js` ustawił motyw przed pierwszym
 malowaniem. `null` (brak Konsole, brak schematu, MOCK) = zostaje motyw systemowy. Jawny Jasny/Ciemny zawsze wygrywa. Podgląd w przeglądarce: `?ui=deck&term=dark|light`.
 

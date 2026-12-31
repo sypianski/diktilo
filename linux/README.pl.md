@@ -25,7 +25,7 @@ trybu dewelopera; aktualizacje SteamOS nie usuwają programu, bo wszystko leży 
    ```
 
 3. Odpowiedz na trzy pytania: gdzie rozpoznawać mowę, który model pobrać i w jakim języku dyktujesz.
-   - **Na tym urządzeniu**: nagrania nie opuszczają Decka. Model (574 MB) pobiera się raz z Hugging Face.
+   - **Na tym urządzeniu**: nagrania nie opuszczają Decka (co zostaje na jego dysku: [Twoje dane](#twoje-dane)). Model (574 MB) pobiera się raz z Hugging Face.
    - **Na moim serwerze**: podaj adres serwera zgodnego z OpenAI, na przykład
      [speaches](https://github.com/speaches-ai/speaches) w sieci domowej albo VPN.
 
@@ -53,11 +53,27 @@ Jeśli system nie znajduje `diktilo`, użyj pełnej ścieżki: `~/.local/bin/dik
 Poprawianie tekstu modelem językowym jest wyłączone. Żeby je włączyć, ustaw `llm_endpoint`, `llm_model` i
 `llm_api_key`: rozpoznany tekst jest wtedy wysyłany pod ten adres.
 
+## Twoje dane
+
+Diktilo trzyma na dysku, z dostępem tylko dla ciebie:
+
+- `~/.local/share/diktilo/historia.jsonl`: każdy podyktowany tekst;
+- `~/.local/state/diktilo-gui/`: nagranie, którego nie udało się rozpoznać (`nagranie-*.wav`), albo tekst, którego nie
+  udało się wpisać (`tekst-*.txt`), żeby nic nie przepadło. Zostają, dopóki ich nie usuniesz;
+- `~/.local/share/diktilo/nagrania/`: nagrania głosu, tylko jeśli to włączysz: przy `recordings_keep = 10` w
+  ustawieniach zostaje 10 ostatnich (najwyżej 60 MB) i można je rozpoznać ponownie poleceniem `diktilo retranscribe`.
+
+Nowa instalacja nie zachowuje nagrań głosu poza nieudanymi. Diktilo zainstalowane przed wersją 0.2.58 zachowywało 10
+ostatnich i po aktualizacji robi to dalej; żeby przestało, ustaw `recordings_keep = 0` i usuń `nagrania/`.
+
+Dziennik (`journalctl`) nie zawiera podyktowanego tekstu.
+
 ## Aktualizacja i usuwanie
 
 Aktualizacja: pobierz nową paczkę i uruchom jej `./install.sh`. Ustawienia i model zostają.
 
-Usuwanie: `~/.local/lib/diktilo/uninstall.sh`. Ustawienia i historia zostają, `--purge` usuwa także je. Model zostaje
+Usuwanie: `~/.local/lib/diktilo/uninstall.sh`. Zatrzymuje usługę. Ustawienia, historia
+podyktowanych tekstów i ewentualne nagrania głosu zostają na dysku, `--purge` usuwa także je. Model zostaje
 w `~/.cache/huggingface`, wspólnym z innymi programami, a skrypt wypisuje jego ścieżkę.
 
 ## Inny komputer z Linuksem
@@ -71,7 +87,7 @@ a wpisywanie tekstu `xdotool` (X11) lub `wtype` / `ydotool` (Wayland).
 ```bash
 cargo test --workspace
 scripts/build-public.sh     # diktilo + whisper-server dla x86_64 (macOS albo Linux; zig, cmake, ninja, glslc)
-scripts/package-deck.sh     # dist/release/*.tar.gz + SHA-256
+scripts/package-deck.sh     # dist/release/*.tar.gz + SHA-256 (Linux, w klonie gita)
 ```
 
 Okno (`src-tauri/`) to osobny program i nie wchodzi do paczki.

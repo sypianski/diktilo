@@ -77,7 +77,7 @@ enum Recheck {
 /// Settings for fitting to the text field in Herdr (from the config: `overlay_herdr_*`).
 #[derive(Debug, Clone, Default)]
 pub struct Options {
-    /// SSH host with Herdr (e.g. `ibn`); `None` = always a plain pill at the top.
+    /// SSH host with Herdr (e.g. `my-server`); `None` = always a plain pill at the top.
     pub herdr_host: Option<String>,
     /// Offset of the Herdr chrome in cells (columns, rows); `None` = from the size difference.
     pub chrome: Option<[u32; 2]>,

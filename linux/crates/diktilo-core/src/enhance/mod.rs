@@ -174,13 +174,18 @@ impl LlmClient {
         let status = resp.status();
         if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();
-            return Err(crate::realtime::http_status_error(&self.url, status, &body));
+            return Err(crate::realtime::http_status_error(
+                &self.url,
+                status,
+                &body,
+                &[text, &self.system_prompt, self.api_key.as_deref().unwrap_or("")],
+            ));
         }
         let v: Value = resp.json().await.map_err(|e| Error::Http(e.to_string()))?;
         let content = v
             .pointer("/choices/0/message/content")
             .and_then(Value::as_str)
-            .ok_or_else(|| Error::Http(format!("brak choices[0].message.content: {v}")))?;
+            .ok_or_else(|| Error::Http("brak choices[0].message.content w odpowiedzi LLM".into()))?;
         Ok(filter_llm_output(content))
     }
 }

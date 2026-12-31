@@ -148,7 +148,8 @@ pub struct Config {
     /// Key bounce debounce threshold [ms].
     pub hotkey_debounce_ms: u64,
     /// How many recent recordings to keep as WAV next to `historia.jsonl` (`nagrania/<id>.wav`,
-    /// TASK-70 AC5; `diktilo retranscribe <id>`). 0 = do not save.
+    /// TASK-70 AC5; `diktilo retranscribe <id>`). 0 = do not save (recordings that are already there stay).
+    /// No field = 10, as in installations from before 0.2.58; `diktilo setup` writes 0 in the public build.
     pub recordings_keep: u32,
     /// Total limit of the recordings directory [MB]; the oldest are removed on a rotating basis.
     pub recordings_max_mb: u64,
@@ -174,7 +175,7 @@ pub struct Config {
     /// transcribing, green = done, purple = error), next to `feedback`. Disabled by default.
     #[serde(default)]
     pub overlay: bool,
-    /// SSH host with Herdr (e.g. `ibn`): in Konsole the overlay then sits on the Claude Code text field
+    /// SSH host with Herdr (e.g. `my-server`): in Konsole the overlay then sits on the Claude Code text field
     /// in the focused pane instead of at the top of the screen. Protected field (where `ssh` connects).
     #[serde(default)]
     pub overlay_herdr_host: Option<String>,

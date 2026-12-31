@@ -493,6 +493,63 @@ async fn no_paste_tools_rescues_text_to_file() {
     h.shutdown().await;
 }
 
+/// Everything the daemon logs in this test binary (tests run in parallel, so look for unique text only).
+#[derive(Clone, Default)]
+struct LogBuf(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogBuf {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The dictated text never reaches the journal, also when typing, the clipboard and the LLM fail (TASK-98).
+#[tokio::test]
+async fn dictated_text_is_not_logged_when_everything_fails() {
+    let log = LogBuf::default();
+    let writer = log.clone();
+    tracing_subscriber::fmt()
+        .with_max_level(tracing_subscriber::filter::LevelFilter::DEBUG)
+        .with_writer(move || writer.clone())
+        .with_ansi(false)
+        .init();
+    let speaches = SpeachesMock::spawn(vec![Script {
+        live: Some((N / 2, "poufnehaslo na żywo i jeszcze trochę słów".into())),
+        final_text: "poufnehaslo do ocalenia".into(),
+    }])
+    .await;
+    let llm = LlmMock::spawn(|_| Reply::NoContent).await;
+    let mut h = start(
+        "log-privacy",
+        Opts {
+            speaches: speaches.base.clone(),
+            llm: llm.endpoint.clone(),
+            tools: vec![],
+            ..Opts::default()
+        },
+    );
+    h.inj.press().await;
+    wait_samples(&speaches, N).await;
+    h.inj.release().await;
+    let r = h.report().await;
+    assert!(r.paste.as_ref().unwrap().is_err());
+    assert!(matches!(r.enhance.as_ref().unwrap().source, EnhanceSource::Failed(_)));
+    // the real notifier logs too; `true` stands in for notify-send
+    let failed = h.notes.all().last().unwrap().clone();
+    assert!(matches!(&failed, Notification::PasteFailed { preview, .. } if preview.contains("poufnehaslo")));
+    diktilo_core::app::Notifier::notify(&diktilo_core::app::NotifySend::with_program("true"), &failed);
+    h.shutdown().await;
+    let text = String::from_utf8_lossy(&log.0.lock().unwrap()).into_owned();
+    assert!(text.contains("nie udało się wkleić ani skopiować"), "log działa: {text}");
+    assert!(text.contains("enhancement nieudany") && text.contains("powiadomienie"), "{text}");
+    let leak: Vec<&str> = text.lines().filter(|l| l.contains("poufnehaslo")).collect();
+    assert!(leak.is_empty(), "{leak:#?}");
+}
+
 /// (d) A press during processing: a new recording starts right away, pasting
 /// in recording order.
 #[tokio::test]

@@ -127,7 +127,7 @@ fi
 
 # (d) systemd user unit (NOT enabled without --enable-service)
 # NOTE: on the Deck a DIFFERENT daemon with a similar name also runs — diktilo-deck
-# (Python; voice-over in ludilo, sources in ~/aparati/steamdeck/diktilo-deck),
+# (Python; voice-over in ludilo),
 # unit diktilo-deck.service. It is not this program. On 2026-10-07 this installer
 # overwrote its unit (then still diktilo.service) and ludilo's voice-over
 # stopped working (ludilo TASK-24). Do not write a unit here under the name
@@ -136,7 +136,7 @@ run mkdir -p -- "$UNIT_DIR"
 if [ -f "$UNIT" ] && grep -q 'diktilo\.py' "$UNIT"; then
     say "UWAGA: $UNIT uruchamia demona Pythona (diktilo.py = diktilo-deck, komentarz głosowy ludilo)."
     say "       Nadpisanie wyłączy komentarz głosowy w ludilo. Przerwij (Ctrl-C), jeśli go używasz:"
-    say "       zainstaluj najpierw diktilo-deck pod nazwą diktilo-deck.service (aparati/steamdeck/diktilo-deck/install.sh)."
+    say "       zainstaluj najpierw diktilo-deck pod nazwą diktilo-deck.service."
     if [ -t 0 ] && [ "$DRY" = 0 ]; then sleep 5; fi
 fi
 if [ "$DRY" = 1 ]; then

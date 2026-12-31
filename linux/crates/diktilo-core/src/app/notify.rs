@@ -354,9 +354,21 @@ impl Notifier for NotifySend {
     }
 }
 
+/// Details of an error for the journal. Unlike [`Notification::body`] it never contains the dictated text: the
+/// journal is kept for a long time and users paste it into bug reports.
+fn log_details(n: &Notification) -> String {
+    match n {
+        Notification::PasteFailed { error, saved, .. } => match saved {
+            Some(p) => format!("{error}; {}", p.display()),
+            None => error.clone(),
+        },
+        other => other.body(),
+    }
+}
+
 fn log_notification(n: &Notification) {
     if n.is_error() {
-        tracing::warn!(summary = %n.summary(), body = %n.body(), "powiadomienie");
+        tracing::warn!(summary = %n.summary(), details = %log_details(n), "powiadomienie");
     } else {
         tracing::info!(summary = %n.summary(), "powiadomienie");
     }

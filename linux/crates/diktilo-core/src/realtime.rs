@@ -332,16 +332,26 @@ pub fn parse_server_message(text: &str) -> Option<ServerEvent> {
                 .and_then(Value::as_str)
                 .unwrap_or("Realtime server error");
             if msg.contains("is not supported") {
-                tracing::info!("ignoruję ostrzeżenie o nieobsługiwanym polu: {msg}");
+                tracing::info!("ignoruję ostrzeżenie serwera o nieobsługiwanym polu");
                 None
             } else if msg.contains("buffer too small") || msg.contains("buffer is empty") {
                 Some(ServerEvent::BufferEmpty)
             } else {
-                Some(ServerEvent::Error(msg.to_owned()))
+                // only the code: the message may quote a transcript, and the batch fallback reports its own reason
+                let code = ["/error/code", "/error/type"]
+                    .iter()
+                    .filter_map(|p| v.pointer(p).and_then(Value::as_str))
+                    .find(|c| is_error_code(c));
+                Some(ServerEvent::Error(code.unwrap_or("realtime error").to_owned()))
             }
         }
         _ => None,
     }
+}
+
+/// An identifier like `invalid_request_error`, not a sentence.
+fn is_error_code(s: &str) -> bool {
+    (1..=64).contains(&s.len()) && s.contains('_') && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
 
 /// WAV (RIFF, PCM16 LE, mono) from samples — for the batch fallback.
@@ -372,15 +382,46 @@ pub fn encode_wav(pcm: &[i16], sample_rate: u32) -> Vec<u8> {
 
 /// Error for an HTTP response other than 2xx. A redirect (3xx) has its own message: API clients
 /// (speaches, LLM, local server) do not follow redirects, so that the API key does not
-/// end up at another address (F2, TASK-57).
-pub(crate) fn http_status_error(url: &str, status: reqwest::StatusCode, body: &str) -> Error {
+/// end up at another address (F2, TASK-57). `sent` = what the request contained and the message must not repeat:
+/// dictated text, prompt, API key.
+pub(crate) fn http_status_error(url: &str, status: reqwest::StatusCode, body: &str, sent: &[&str]) -> Error {
     if status.is_redirection() {
         return Error::Http(format!(
             "{url}: serwer odpowiedział przekierowaniem (HTTP {status}) — diktilo nie podąża za \
              przekierowaniami (klucz API); wpisz w configu adres docelowy"
         ));
     }
-    Error::Http(format!("{url}: HTTP {status}: {body}"))
+    match server_reason(body).filter(|r| !sent.iter().any(|s| repeats(r, s))) {
+        Some(reason) => Error::Http(format!("{url}: HTTP {status}: {reason}")),
+        None => Error::Http(format!("{url}: HTTP {status}")),
+    }
+}
+
+/// Longest part of a server's own error message that we repeat.
+const MAX_REASON_CHARS: usize = 200;
+
+/// The reason given by the server in an error response (OpenAI: `error.message`, whisper-server: `error`,
+/// FastAPI: `detail`). Nothing else is quoted: the rest of a response may repeat the dictated text (e.g. the
+/// `input` of a validation error), and errors go to the journal and to notifications.
+fn server_reason(body: &str) -> Option<String> {
+    let v: Value = serde_json::from_str(body).ok()?;
+    let reason = ["/error/message", "/error", "/detail", "/message"]
+        .iter()
+        .find_map(|p| v.pointer(p).and_then(Value::as_str))?;
+    let reason = reason.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!reason.is_empty()).then(|| reason.chars().take(MAX_REASON_CHARS).collect())
+}
+
+/// Whether `reason` quotes `sent`: the whole of it, or any 12 characters in a row.
+fn repeats(reason: &str, sent: &str) -> bool {
+    const FRAGMENT: usize = 12;
+    let norm = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+    let (reason, sent) = (norm(reason), norm(sent));
+    let chars: Vec<char> = sent.chars().collect();
+    if chars.len() <= FRAGMENT {
+        return !sent.is_empty() && reason.contains(&sent);
+    }
+    chars.windows(FRAGMENT).any(|w| reason.contains(&w.iter().collect::<String>()))
 }
 
 /// Batch transcription: POST multipart (WAV 24 kHz mono + `model` [+ `language`])
@@ -415,13 +456,14 @@ pub async fn transcribe_batch(config: &RealtimeConfig, pcm: &[i16]) -> Result<St
     let status = resp.status();
     if !status.is_success() {
         let body = resp.text().await.unwrap_or_default();
-        return Err(http_status_error(&url, status, &body));
+        let sent = [config.prompt.as_deref().unwrap_or(""), config.api_key().unwrap_or("")];
+        return Err(http_status_error(&url, status, &body, &sent));
     }
     let v: Value = resp.json().await.map_err(|e| Error::Http(e.to_string()))?;
     v.get("text")
         .and_then(Value::as_str)
         .map(|t| t.trim().to_owned())
-        .ok_or_else(|| Error::Http(format!("brak pola `text` w odpowiedzi: {v}")))
+        .ok_or_else(|| Error::Http("brak pola `text` w odpowiedzi serwera".into()))
 }
 
 /// Whether an empty realtime result must be repeated with batch: speaches may return empty text
@@ -942,6 +984,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn http_errors_quote_only_the_servers_own_message() {
+        let err = |body: &str| http_status_error("http://x", reqwest::StatusCode::BAD_REQUEST, body, &[]).to_string();
+        assert!(err(r#"{"error":{"message":"model not\n found","metadata":{"flagged_input":"SEKRET"}}}"#)
+            .ends_with("HTTP 400 Bad Request: model not found"));
+        assert!(err(r#"{"error":"failed to read audio"}"#).ends_with(": failed to read audio"));
+        for body in [
+            r#"{"detail":[{"loc":["body"],"input":"SEKRET"}]}"#,
+            "<html>SEKRET</html>",
+            r#""SEKRET""#,
+            "",
+        ] {
+            assert!(err(body).ends_with("HTTP 400 Bad Request"), "{body}");
+        }
+        let long = format!(r#"{{"detail":"{}"}}"#, "ż".repeat(5000));
+        assert!(err(&long).chars().count() < 300);
+        // a message that quotes what we sent (moderation, wrong key) is dropped, others stay
+        let quoting = |msg: &str| {
+            let body = json!({"error": {"message": msg}}).to_string();
+            http_status_error("http://x", reqwest::StatusCode::FORBIDDEN, &body, &["Spotkajmy się jutro o ósmej", "tak", "sk-1234567890abcdef"])
+                .to_string()
+        };
+        for msg in ["flagged: \"spotkajmy  się jutro…\"", "input 'Tak' refused", "Incorrect API key: sk-1234567890abcdef"] {
+            assert!(quoting(msg).ends_with("HTTP 403 Forbidden"), "{msg}");
+        }
+        assert!(quoting("model not found").ends_with(": model not found"));
+    }
+
+    #[test]
     fn realtime_url_variants() {
         let m = "Systran/faster-whisper-small";
         let want = "ws://100.64.0.10:8000/v1/realtime?model=Systran/faster-whisper-small";
@@ -1024,8 +1094,10 @@ mod tests {
         let err = r#"{"type":"error","error":{"message":"boom"}}"#;
         assert_eq!(
             parse_server_message(err),
-            Some(ServerEvent::Error("boom".into()))
+            Some(ServerEvent::Error("realtime error".into()))
         );
+        let err = r#"{"type":"error","error":{"message":"SEKRET","code":"SEKRET x","type":"invalid_request_error"}}"#;
+        assert_eq!(parse_server_message(err), Some(ServerEvent::Error("invalid_request_error".into())));
         assert_eq!(parse_server_message(r#"{"type":"session.updated"}"#), None);
         assert_eq!(parse_server_message("nie json"), None);
     }

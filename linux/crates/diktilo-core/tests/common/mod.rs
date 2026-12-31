@@ -19,6 +19,8 @@ pub enum Reply {
     Echo,
         /// HTTP error code.
     Status(u16),
+    /// 200 with `content: null`, repeating the user's text elsewhere in the response.
+    NoContent,
         /// Hold until [`LlmMock::release`] (then `Echo`) or until the connection is closed
         /// by the client (→ [`Event::Aborted`]).
     Hold,
@@ -136,8 +138,9 @@ async fn serve_conn<F>(
             body,
             user: user.clone(),
         }));
+        let no_content = matches!(reply, Reply::NoContent);
         let status = match reply {
-            Reply::Echo => 200,
+            Reply::Echo | Reply::NoContent => 200,
             Reply::Status(code) => code,
             Reply::Hold => {
                 let mut probe = [0u8; 1];
@@ -151,7 +154,9 @@ async fn serve_conn<F>(
                 }
             }
         };
-        let resp_body = if status == 200 {
+        let resp_body = if no_content {
+            json!({"choices": [{"message": {"role": "assistant", "content": null, "refusal": user}}]}).to_string()
+        } else if status == 200 {
             json!({"choices": [{"message": {"role": "assistant", "content": echo(&user)}}]})
                 .to_string()
         } else {

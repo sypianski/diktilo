@@ -1,5 +1,5 @@
-//! Voice feedback on the Deck (TASK-64) — a port of `diktilo.py` (`~/aparati/steamdeck/diktilo-deck`,
-//! source: commit `d192637`).
+//! Voice feedback on the Deck (TASK-64) — a port from the old
+//! Python client (`diktilo.py`).
 //!
 //! Holding a button combination (Deck: L4+R4 per PC-006, regular gamepad: L2+R2+View+Menu) for [`HOLD`]:
 //! - the first hold takes a screenshot (`gamescopectl screenshot`, BEFORE the start signal)

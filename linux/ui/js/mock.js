@@ -30,7 +30,7 @@
       { id: 'dziennik', name: 'Dziennik (polecenie)', icon: '⌨️', output: 'command', save_target: 'dziennik-cli', enhance: false }
     ],
     targets: [
-      { id: 'obsidian-inbox', name: 'Obsidian: inbox', icon: '📓', type: 'file', directory: '~/vulti/vault2/inbox', filename_template: '{date}-{slug}', format: 'markdown', append: false },
+      { id: 'obsidian-inbox', name: 'Obsidian: inbox', icon: '📓', type: 'file', directory: '~/Notes/inbox', filename_template: '{date}-{slug}', format: 'markdown', append: false },
       { id: 'dziennik-cli', name: 'Dziennik (CLI)', icon: '⌨️', type: 'command', command: 'dziennik dodaj --stdin' },
       { id: 'webhook', name: 'Webhook domowy', icon: '🔗', type: 'url', template: 'https://hooks.example.net/diktilo?t={datetime}' }
     ]

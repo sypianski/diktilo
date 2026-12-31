@@ -3,6 +3,10 @@
 Description=Diktilo — dictation
 After=graphical-session.target
 PartOf=graphical-session.target
+# an error that a restart does not fix (no shortcut backend, another Diktilo running) must not repeat forever,
+# with a notification each time; the next session starts from zero after the interval
+StartLimitIntervalSec=180
+StartLimitBurst=5
 
 [Service]
 ExecStart=%h/.local/bin/diktilo run

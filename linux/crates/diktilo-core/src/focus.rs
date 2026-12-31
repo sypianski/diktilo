@@ -6,7 +6,7 @@
 //! has focus, any other appid = an application on `:1`. The class of the focused window is read by
 //! `xdotool getwindowfocus getwindowclassname` on the chosen display.
 //!
-//! A port of `focused_display()` / `focused_class()` from `~/aparati/steamdeck/diktilo-deck/diktilo.py`.
+//! A port of `focused_display()` / `focused_class()` from the old Python client (`diktilo.py`).
 //! Commands are run by an injectable [`CommandRunner`] (tests without X), each with a timeout of
 //! [`COMMAND_TIMEOUT`]. The single source of truth for choosing the display and window class: it is used
 //! by the per-application gamepad button selection (`hotkey::pad`) and the `xdotool_gamescope`

@@ -236,7 +236,8 @@ impl HistoryStore {
             }
             match serde_json::from_str::<HistoryRecord>(l) {
                 Ok(r) => out.push(r),
-                Err(e) => tracing::warn!(line = n + 1, "historia: pominięto uszkodzoną linię: {e}"),
+                // without `{e}`: serde quotes the offending value, which may be dictated text
+                Err(e) => tracing::warn!(line = n + 1, column = e.column(), kind = ?e.classify(), "historia: pominięto uszkodzoną linię"),
             }
         }
         out.reverse();

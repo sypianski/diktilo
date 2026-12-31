@@ -121,7 +121,7 @@
     if (s.prev && s.prev.isConnected && s.prev !== document.body) s.prev.focus({ preventScroll: true });
   }
   // a ≡ hold can arrive by two routes at once: the Gamepad API (padnav.js) and F1 from the Steam Input layout (if the window got
-  // with_sciagawka from ~/aparati/steamdeck/wspolne). The second route within 700 ms of the first is skipped, otherwise the cheat sheet would flicker.
+  // the F1 binding). The second route within 700 ms of the first is skipped, otherwise the cheat sheet would flicker.
   var last = { src: null, at: 0 };
   function toggle(src) {
     var now = Date.now(); src = src || 'api';

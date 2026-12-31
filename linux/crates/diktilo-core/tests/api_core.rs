@@ -134,6 +134,7 @@ fn old_config_keeps_segment_length_and_gets_new_defaults() {
     let c = Config::load_from(&path).unwrap();
     assert_eq!(c.hotkey_max_recording_secs, 120);
     assert_eq!(c.hotkey_max_total_secs, 1800);
+    // `diktilo setup` writes 0 for new public installations; a config without the field keeps 10 (TASK-98)
     assert_eq!((c.recordings_keep, c.recordings_max_mb), (10, 60));
     assert!(c.validate().is_empty());
     let _ = std::fs::remove_dir_all(&dir);

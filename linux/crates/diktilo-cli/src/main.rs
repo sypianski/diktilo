@@ -386,7 +386,7 @@ fn overlay_probe() -> anyhow::Result<()> {
     use diktilo_core::overlay::{anchor, herdr};
     let (_, cfg) = load_config()?;
     let Some(host) = cfg.overlay_herdr_host.as_deref() else {
-        anyhow::bail!("ustaw overlay_herdr_host w config.toml (np. \"ibn\")");
+        anyhow::bail!("ustaw overlay_herdr_host w config.toml (np. \"my-server\")");
     };
     println!("klasa okna z fokusem: {:?}", focus::focused_app_class_with(&SystemRunner));
     let grid = anchor::probe_grid(&SystemRunner, focus::APP_DISPLAY, cfg.overlay_grid_origin);

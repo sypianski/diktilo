@@ -1,6 +1,6 @@
 //! Gamepad backend (TASK-49): DualSense via evdev + the Steam Deck's built-in controller via
 //! raw hidraw reports. Port of the `Pads` class and `load_buttons()` from
-//! `~/aparati/steamdeck/diktilo-deck/diktilo.py`.
+//! the old Python client (`diktilo.py`).
 //!
 //! - **DualSense** (USB/Bluetooth): devices from `/proc/bus/input/devices` whose name
 //!   contains "DualSense", "Wireless Controller" or "8BitDo" (excluding "Motion Sensors"/"Touchpad");
@@ -142,7 +142,7 @@ pub const CHORD_WINDOW: Duration = Duration::from_millis(200);
 
 /// Longest tap (PC-020 in the steamdeck repo): View released sooner than this many ms is a tap =
 /// dictation; longer is a hold, which in the Steam Input layout opens the shortcut cheat sheet (PC-016). The same
-/// threshold as `LONG_S` in frapo (`~/utensili/konsoleto/konsole-deck/frapo/frapo.py`).
+/// threshold as `LONG_S` in frapo (`frapo.py`, the pad daemon of konsoleto).
 pub const TAP_MAX: Duration = Duration::from_millis(400);
 
 /// Hint for missing permissions to the pad devices.

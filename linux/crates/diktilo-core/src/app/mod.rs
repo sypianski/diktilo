@@ -980,7 +980,7 @@ async fn process(ctx: Arc<Ctx>, id: u64, mut rec: Recording) -> Processed {
     };
     // known hallucinated sentence on a silent recording ("Dziękuję za oglądanie", "Thanks for watching") → treat as an empty result
     let transcript = if crate::local_engine::is_hallucination(&transcript.text, &pcm) {
-        tracing::warn!(text = %transcript.text, "odrzucono zmyślone zdanie na cichym nagraniu");
+        tracing::warn!(chars = transcript.text.chars().count(), "odrzucono zmyślone zdanie na cichym nagraniu");
         Transcript {
             text: String::new(),
             ..transcript
@@ -1295,7 +1295,7 @@ async fn deliver(ctx: &Ctx, processed: Processed) -> JobReport {
                     report.paste = Some(Ok(o));
                 }
                 Err(e) => {
-                    tracing::warn!(text = %text, "nie udało się wkleić ani skopiować: {e}");
+                    tracing::warn!(chars = text.chars().count(), "nie udało się wkleić ani skopiować: {e}");
                     let saved = rescue(ctx, "tekst", "txt", text.as_bytes());
                     ctx.notify(Notification::PasteFailed {
                         error: e.to_string(),
@@ -1402,9 +1402,12 @@ fn events_for(n: &Notification) -> Vec<Event> {
 
 /// Text to paste: always ends with a space, so the next dictated phrase does not stick
 /// to the previous one. Empty text stays empty; the space is not duplicated.
+/// Control characters other than a new line and a tab are dropped: the text comes from a recognition server
+/// or an LLM and may land in a terminal, where e.g. ESC or Ctrl+C would act as a key press.
 fn for_paste(text: &str) -> String {
+    let text: String = text.chars().filter(|c| !c.is_control() || matches!(c, '\n' | '\t')).collect();
     if text.is_empty() || text.ends_with(' ') {
-        text.to_owned()
+        text
     } else {
         format!("{text} ")
     }
@@ -1489,6 +1492,12 @@ mod tests {
         assert_eq!(for_paste("ala ma kota"), "ala ma kota ");
         assert_eq!(for_paste("ala ma kota "), "ala ma kota ");
         assert_eq!(for_paste(""), "");
+    }
+
+    #[test]
+    fn for_paste_drops_control_characters() {
+        assert_eq!(for_paste("rm\u{1b}[A\u{3} -r\r\nżółć\t😀\u{9b}"), "rm[A -r\nżółć\t😀 ");
+        assert_eq!(for_paste("\u{1b}\u{7f}"), "");
     }
 
     #[test]

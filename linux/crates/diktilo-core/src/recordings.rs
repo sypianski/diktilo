@@ -92,10 +92,11 @@ impl RecordingStore {
             .ok_or_else(|| Error::Config(format!("niepoprawne id wpisu: {id:?}")))?;
         let bytes = std::fs::read(&path).map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
-                Error::Config(format!(
-                    "brak nagrania dla wpisu {id} (zachowywane jest tylko {} ostatnich)",
-                    self.keep
-                ))
+                Error::Config(if self.keep == 0 {
+                    format!("brak nagrania dla wpisu {id} (zachowywanie nagrań jest wyłączone: recordings_keep = 0)")
+                } else {
+                    format!("brak nagrania dla wpisu {id} (zachowywane jest tylko {} ostatnich)", self.keep)
+                })
             } else {
                 Error::Io(e)
             }
@@ -241,5 +242,12 @@ mod tests {
             ..Default::default()
         };
         assert!(RecordingStore::from_config(Path::new("/tmp/h.jsonl"), &cfg).is_none());
+        // recordings from before the change stay and can still be recognised again
+        let d = tmp("off");
+        RecordingStore::new(&d, 10, 1 << 20).save("01A", &pcm(100), 24_000).unwrap();
+        let off = RecordingStore::new(&d, 0, 1 << 20);
+        assert_eq!(off.load("01A").unwrap().1, pcm(100));
+        assert!(off.load("01B").unwrap_err().to_string().contains("recordings_keep = 0"));
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

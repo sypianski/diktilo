@@ -70,7 +70,7 @@ pub const DOMYSLNE_ZAWSZE_POLE: &[&str] = &["konsole"];
 /// Domyślne `nigdy_pole` (+ klasy z `DIKTILO_NO_TYPE`, domyślnie `mpv`).
 pub const DOMYSLNE_NIGDY_POLE: &[&str] = &["kodi", "mpv"];
 /// Domyślne `pytaj_atspi`: przeglądarki. Vivaldi na Decku: `vivaldi-stable` (zwykły pakiet)
-/// albo `vivaldi-flatpak` (flatpak, wg `aparati/steamdeck/rado`).
+/// albo `vivaldi-flatpak` (flatpak).
 pub const DOMYSLNE_PYTAJ_ATSPI: &[&str] = &[
     "vivaldi-stable",
     "vivaldi-flatpak",

@@ -90,8 +90,9 @@ hotkey_max_total_secs = 1800
 # Odporność na drgania styku [ms].
 hotkey_debounce_ms = 30
 # Ostatnie nagrania jako WAV obok historia.jsonl (~/.local/share/diktilo/nagrania/<id>.wav, 0600),
-# do ponownego rozpoznania: `diktilo retranscribe <id>`. 0 = nie zapisuj. Rotacja po liczbie i MB.
-recordings_keep = 10
+# do ponownego rozpoznania: `diktilo retranscribe <id>`. 0 = nie zapisuj (już zapisane zostają). Rotacja po liczbie i MB.
+# Nowa instalacja z publicznej paczki dostaje 0; brak tego pola = 10 (instalacje sprzed 0.2.58).
+recordings_keep = 0
 recordings_max_mb = 60
 
 # --- Poprawka tekstu przez LLM (OpenAI-compatible) ---------------------------
@@ -200,9 +201,9 @@ feedback = "notify"
 # rozpoznawanie, zielony = gotowe, fioletowy = błąd). Domyślnie wyłączony.
 overlay = false
 # W Konsole z Herdrem pigułka siada na polu tekstowym Claude Code (pane z fokusem) zamiast
-# u góry ekranu. Układ Herdra jedzie z VPS jednym `ssh` (BatchMode, limit 2 s), więc host musi
+# u góry ekranu. Układ Herdra jedzie z serwera jednym `ssh` (BatchMode, limit 2 s), więc host musi
 # mieć klucz bez hasła; brak odpowiedzi = zwykła pigułka u góry.
-# overlay_herdr_host = "ibn"
+# overlay_herdr_host = "my-server"
 # Przesunięcie chromu Herdra [kolumny, rzędy] (panel boczny, pasek) — domyślnie z różnicy
 # między siatką terminala a obszarem pane'ów; ustaw, gdy pigułka ląduje obok pola.
 # overlay_herdr_chrome = [37, 1]
